@@ -1,0 +1,15 @@
+{
+  "version": "v3-public-example-1",
+  "status": "example-template",
+  "description": "Generic sanitized persona template for yuyu-dsh-v3 public architecture showcase.",
+  "files": {
+    "character": "character.md",
+    "voice": "voice.md",
+    "style": "style.json",
+    "scenes": [
+      "scenes/desktop-private.md",
+      "scenes/wechat-private.md",
+      "scenes/wechat-group.md"
+    ]
+  }
+}

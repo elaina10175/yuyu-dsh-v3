@@ -1,0 +1,59 @@
+{
+  "name": "@yvyv/dsh-plugin-yuyu",
+  "version": "3.5.3",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "羽羽（Yuyu）本地拟人对话、范围化跨端记忆、对话节奏控制与可靠投递引擎参考实现（DSH 原生插件架构）。",
+  "engines": {
+    "node": ">=24.0.0",
+    "dsh": "0.2.2-rc.5"
+  },
+  "exports": {
+    ".": "./src/host/index.js",
+    "./agent": "./src/agent/index.js",
+    "./work-agent": "./src/agent/work-agent.js",
+    "./work-archive": "./src/agent/work-archive.js",
+    "./management": "./src/host/management.js",
+    "./client": "./src/client/index.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-workspace"
+      ],
+      "immediately": true
+    }
+  },
+  "files": [
+    "src/",
+    "transport/python/yuyu_transport/*.py",
+    "transport/python/worker_main.py",
+    "transport/python/verify_sources_main.py",
+    "persona/character.md",
+    "persona/voice.md",
+    "persona/style.json",
+    "persona/manifest.json",
+    "persona/scenes/",
+    "contracts/",
+    "migrations/",
+    "docs/core-migration/",
+    "locale/",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  }
+}

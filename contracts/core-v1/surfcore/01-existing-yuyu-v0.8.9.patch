@@ -1,0 +1,623 @@
+diff --git a/plugins/surfcore/lib/client.js b/plugins/surfcore/lib/client.js
+index bb1aa01..5c34b41 100644
+--- a/plugins/surfcore/lib/client.js
++++ b/plugins/surfcore/lib/client.js
+@@ -7828,10 +7828,395 @@ F("socialV2.voice.ffmpegPath", "ffmpeg 路径", "留空走 PATH", "text", { wide
+         err ? h("div", { className: "qbw-err", style: { marginTop: "8px" } }, err) : null);
+     }
+ 
++    // ── 羽羽 / 微信：固定角色、场景快照与保存版本 ───────────────────────────
++    function YuyuTab({ toast }) {
++      const [scene, setScene] = useState("wechat-private");
++      const [snap, setSnap] = useState(null);
++      const [core, setCore] = useState("");
++      const [tone, setTone] = useState("");
++      const [styleText, setStyleText] = useState("{}");
++      const [extra, setExtra] = useState("");
++      const [busy, setBusy] = useState(false);
++      const [err, setErr] = useState("");
++      const applySnap = (data) => {
++        setSnap(data);
++        setCore(data?.core ?? "");
++        setTone(data?.tone ?? "");
++        setStyleText(JSON.stringify(data?.style ?? {}, null, 2));
++        setExtra(data?.sceneText ?? "");
++      };
++      const load = async (nextScene = scene) => {
++        setErr("");
++        try { applySnap(await api(`/yuyu/persona?scene=${encodeURIComponent(nextScene)}`)); }
++        catch (e) { setErr(`读取失败：${e.message}${e.code ? `（${e.code}）` : ""}`); }
++      };
++      useEffect(() => { load(scene); }, [scene]);
++      const save = async () => {
++        let style;
++        try { style = JSON.parse(styleText || "{}"); }
++        catch { setErr("角色配置不是合法 JSON，先改好再保存。"); return; }
++        setBusy(true); setErr("");
++        try {
++          const r = await api("/yuyu/persona", { method: "POST", body: {
++            scene, core, tone, style, sceneText: extra, expectedRevision: snap?.revision ?? null,
++          } });
++          if (r?.applyError) {
++            setErr(`已保存（${String(r.savedRevision ?? "").slice(0, 10)}），但这一版还没有被微信采用：${r.applyError.message}。可点「重新载入」后再保存一次。`);
++          } else {
++            toast?.(`✓ 已保存并应用 ${String(r?.appliedRevision ?? "").slice(0, 10)}`);
++          }
++          await load(scene);
++        } catch (e) {
++          setErr(`保存失败：${e.message}${e.code ? `（${e.code}）` : ""}${e.code === "yuyu.revision-conflict" ? "。另开窗口改过这一版，先点「重新载入」。" : ""}`);
++        } finally { setBusy(false); }
++      };
++      const [memoryQuery, setMemoryQuery] = useState("");
++      const [memoryItems, setMemoryItems] = useState([]);
++      const [memoryScopes, setMemoryScopes] = useState([]);
++      const [memoryScope, setMemoryScope] = useState("");
++      const [memoryText, setMemoryText] = useState("");
++      const [memoryQuote, setMemoryQuote] = useState("");
++      const [memoryBusy, setMemoryBusy] = useState(false);
++      const [memoryMsg, setMemoryMsg] = useState("");
++      const [memoryDiag, setMemoryDiag] = useState(null);
++      const [episodeEnabled, setEpisodeEnabled] = useState(null);
++      const [episodeIdle, setEpisodeIdle] = useState("10");
++      const [groupMemory, setGroupMemory] = useState(null);
++      const [groupMemoryTurns, setGroupMemoryTurns] = useState("12");
++      const [groupMemoryChars, setGroupMemoryChars] = useState("900");
++      const [groupMemoryRecall, setGroupMemoryRecall] = useState("300");
++      const [groupMemoryEpisode, setGroupMemoryEpisode] = useState(false);
++      const [groupState, setGroupState] = useState(null);
++      const [groupMode, setGroupMode] = useState("off");
++      const [freeChance, setFreeChance] = useState("0.08");
++      const [groupBusy, setGroupBusy] = useState(false);
++      const [groupMsg, setGroupMsg] = useState("");
++      const [people, setPeople] = useState([]);
++      const [peopleBusy, setPeopleBusy] = useState(false);
++      const [peopleMsg, setPeopleMsg] = useState("");
++      const [personUid, setPersonUid] = useState("");
++      const [personData, setPersonData] = useState(null);
++      const [noteText, setNoteText] = useState("");
++      const [noteKind, setNoteKind] = useState("note");
++      const [editId, setEditId] = useState("");
++      const [editText, setEditText] = useState("");
++      const callManage = async (action, values) => {
++        const response = await fetch("/api/yuyu/manage", {
++          method: "POST",
++          headers: { "content-type": "application/json", "x-yuyu-management": "1" },
++          body: JSON.stringify({ action, values }),
++        });
++        const data = await response.json().catch(() => ({}));
++        if (!response.ok) throw Object.assign(new Error(data.error || "操作未完成"), { code: data.code, hint: data.hint });
++        return data;
++      };
++      const callMemory = (values) => callManage("memory", values);
++      const modeOf = (gc) => !gc?.enabled ? "off" : (Number(gc.freeChatChance) > 0 ? "proactive" : "engaged");
++      const loadGroup = async () => {
++        try {
++          const st = await callManage("status", {});
++          const dispatcher = st?.dispatcher ?? null;
++          setGroupState(dispatcher);
++          setGroupMode(modeOf(dispatcher?.groupChat));
++          setFreeChance(String(dispatcher?.groupChat?.freeChatChance ?? 0.08));
++          setGroupMsg("");
++        } catch (e) { setGroupMsg(`读取群聊设置失败：${e.message}${e.code ? `（${e.code}）` : ""}`); }
++      };
++      const saveGroup = async () => {
++        setGroupBusy(true); setGroupMsg("");
++        try {
++          const gc = { ...(groupState?.groupChat ?? {}), enabled: groupMode !== "off" };
++          gc.freeChatChance = groupMode === "proactive" ? Math.max(0.01, Number(freeChance) || 0.08) : 0;
++          await callManage("configure", { groupChat: gc });
++          await loadGroup();
++          setGroupMsg("群聊模式已保存，微信运行时已按新设置重启。");
++          toast?.("✓ 群聊模式已保存");
++        } catch (e) { setGroupMsg(`保存失败：${e.message}${e.code ? `（${e.code}）` : ""}`); }
++        finally { setGroupBusy(false); }
++      };
++      useEffect(() => { loadGroup(); }, []);
++      const loadMemory = async (query = memoryQuery) => {
++        setMemoryBusy(true); setMemoryMsg("");
++        try {
++          const [found, scopes, diag, status] = await Promise.all([
++            callMemory({ op: "search", query }),
++            callMemory({ op: "scopes" }),
++            callMemory({ op: "diagnostics" }),
++            callManage("status", {}),
++          ]);
++          setMemoryItems(found.items ?? []);
++          setMemoryScopes(scopes.items ?? []);
++          if (!memoryScope && scopes.items?.[0]) setMemoryScope(scopes.items[0].chatId);
++          setMemoryDiag(diag);
++          const cfg = status?.dispatcher?.groupMemory ?? null;
++          if (cfg) {
++            setGroupMemory(cfg.enabled === true);
++            setGroupMemoryTurns(String(cfg.contextTurns ?? 12));
++            setGroupMemoryChars(String(cfg.contextChars ?? 900));
++            setGroupMemoryRecall(String(cfg.recallCharacters ?? 300));
++          }
++          setGroupMemoryEpisode(status?.memory?.episodes?.groupEnabled === true);
++        } catch (e) {
++          setMemoryMsg(`读取记忆失败：${e.message}${e.code ? `（${e.code}）` : ""}`);
++        } finally { setMemoryBusy(false); }
++      };
++      const addMemory = async () => {
++        setMemoryBusy(true); setMemoryMsg("");
++        try {
++          await callMemory({ op: "add", chatId: memoryScope, text: memoryText, quote: memoryQuote || memoryText });
++          setMemoryText(""); setMemoryQuote("");
++          await loadMemory();
++          setMemoryMsg("已写入，并已排队更新语义索引。");
++        } catch (e) { setMemoryMsg(`写入失败：${e.message}${e.code ? `（${e.code}）` : ""}`); }
++        finally { setMemoryBusy(false); }
++      };
++      const correctMemory = async (id) => {
++        setMemoryBusy(true); setMemoryMsg("");
++        try {
++          await callMemory({ op: "correct", id, text: editText, quote: editText });
++          setEditId(""); setEditText("");
++          await loadMemory();
++          setMemoryMsg("已更正：旧版本立即停止召回，新版本已排队索引。");
++        } catch (e) { setMemoryMsg(`更正失败：${e.message}${e.code ? `（${e.code}）` : ""}`); }
++        finally { setMemoryBusy(false); }
++      };
++      const forgetMemory = async (id) => {
++        if (!window.confirm("撤销后这条记忆会立即停止召回，确定？")) return;
++        setMemoryBusy(true); setMemoryMsg("");
++        try {
++          await callMemory({ op: "forget", id });
++          await loadMemory();
++          setMemoryMsg("已撤销；后续召回不会再使用这条记忆。");
++        } catch (e) { setMemoryMsg(`撤销失败：${e.message}${e.code ? `（${e.code}）` : ""}`); }
++        finally { setMemoryBusy(false); }
++      };
++      useEffect(() => {
++        const state = memoryDiag?.episodes;
++        if (state && episodeEnabled === null) {
++          setEpisodeEnabled(state.enabled !== false);
++          setEpisodeIdle(String(state.idleMinutes ?? 10));
++        }
++      }, [memoryDiag]);
++      const episodeActive = (memoryDiag?.diagnostics?.counts ?? []).find((item) => item.status === "active" && item.type === "episode")?.count ?? 0;
++      const episodeMerged = Math.max(memoryDiag?.episodes?.flushed ?? 0, episodeActive);
++      const saveEpisodes = async () => {
++        const minutes = Number(episodeIdle);
++        if (!Number.isInteger(minutes) || minutes < 1 || minutes > 60) {
++          setMemoryMsg("空闲分钟必须是 1—60 的整数。");
++          return;
++        }
++        setMemoryBusy(true); setMemoryMsg("");
++        try {
++          await callManage("configure", { memoryAutoEpisode: !!episodeEnabled, memoryEpisodeIdleMinutes: minutes });
++          setMemoryMsg("自动经历设置已保存，微信运行时已按新设置重启。");
++          await loadMemory();
++          toast?.("✓ 自动经历设置已保存");
++        } catch (e) { setMemoryMsg(`保存自动经历失败：${e.message}${e.code ? `（${e.code}）` : ""}`); }
++        finally { setMemoryBusy(false); }
++      };
++      const saveGroupMemory = async () => {
++        const turns = Number(groupMemoryTurns), chars = Number(groupMemoryChars), recall = Number(groupMemoryRecall);
++        if (groupMemory && (!Number.isInteger(turns) || turns < 0 || turns > 30)) return setMemoryMsg("群上下文条数必须是 0—30 的整数。");
++        if (groupMemory && (!Number.isInteger(chars) || chars < 200 || chars > 2000)) return setMemoryMsg("群上下文字符预算必须是 200—2000 的整数。");
++        if (groupMemory && (!Number.isInteger(recall) || recall < 0 || recall > 1200)) return setMemoryMsg("群回忆字符预算必须是 0—1200 的整数。");
++        setMemoryBusy(true); setMemoryMsg("");
++        try {
++          await callManage("configure", {
++            memoryGroupEnabled: !!groupMemory,
++            memoryGroupContextTurns: turns,
++            memoryGroupContextChars: chars,
++            memoryGroupRecallCharacters: recall,
++            memoryGroupAutoEpisode: !!groupMemoryEpisode,
++          });
++          setMemoryMsg("群记忆设置已保存，微信运行时已按新设置重启。");
++          await loadMemory();
++          toast?.("✓ 群记忆设置已保存");
++        } catch (e) { setMemoryMsg(`保存群记忆失败：${e.message}${e.code ? `（${e.code}）` : ""}`); }
++        finally { setMemoryBusy(false); }
++      };
++      const loadPeople = async () => {
++        setPeopleBusy(true); setPeopleMsg("");
++        try {
++          const data = await callMemory({ op: "people" });
++          setPeople(data.items ?? []);
++          if (!personUid && data.items?.[0]) await loadPerson(data.items[0].uid);
++        } catch (e) { setPeopleMsg(`读取人物档案失败：${e.message}${e.code ? `（${e.code}）` : ""}`); }
++        finally { setPeopleBusy(false); }
++      };
++      const loadPerson = async (uid = personUid) => {
++        if (!uid) return;
++        setPeopleBusy(true); setPeopleMsg("");
++        try {
++          setPersonUid(uid);
++          setPersonData(await callMemory({ op: "person", uid }));
++        } catch (e) { setPeopleMsg(`读取人物卡失败：${e.message}${e.code ? `（${e.code}）` : ""}`); }
++        finally { setPeopleBusy(false); }
++      };
++      const addPersonNote = async () => {
++        if (!personUid || !noteText.trim()) return;
++        setPeopleBusy(true); setPeopleMsg("");
++        try {
++          await callMemory({ op: "personNote", uid: personUid, text: noteText.trim(), kind: noteKind });
++          setNoteText("");
++          await loadPerson(personUid);
++          setPeopleMsg("笔记已保存。");
++        } catch (e) { setPeopleMsg(`保存笔记失败：${e.message}${e.code ? `（${e.code}）` : ""}`); }
++        finally { setPeopleBusy(false); }
++      };
++      const removePersonNote = async (id) => {
++        if (!personUid) return;
++        setPeopleBusy(true); setPeopleMsg("");
++        try {
++          await callMemory({ op: "personNoteRemove", uid: personUid, id });
++          await loadPerson(personUid);
++        } catch (e) { setPeopleMsg(`删除笔记失败：${e.message}${e.code ? `（${e.code}）` : ""}`); }
++        finally { setPeopleBusy(false); }
++      };
++      useEffect(() => { loadMemory(""); }, []);
++      useEffect(() => { loadPeople(); }, []);
++      if (!snap) return h("div", null, h("div", { className: "qbw-infobox" }, "正在读取羽羽固定角色…"), err ? h("div", { className: "qbw-err" }, err) : null);
++      return h("div", null,
++        h("div", { className: "qbw-infobox" },
++          "这里是微信实际使用的羽羽人设：固定角色 yuyu，不跟随「角色」页的当前角色。保存会生成新版本；微信下一回合才采用。"),
++        h("div", { className: "qbw-actions" },
++          h("select", { className: "qbw-select", value: scene, onChange: (e) => setScene(e.target.value) },
++            h("option", { value: "wechat-private" }, "微信私聊"), h("option", { value: "wechat-group" }, "微信群聊")),
++          h(Btn, { kind: "qbw-btn2", onClick: () => load(scene), disabled: busy }, "重新载入"),
++          h(Btn, { onClick: save, disabled: busy }, busy ? "保存中…" : "保存并应用")),
++        h("div", { className: "qbw-hint", style: { margin: "6px 0" } },
++          `角色 ${snap.name ?? "羽羽"} · 版本 ${String(snap.revision ?? "").slice(0, 10)} · 应用 ${snap.appliedAt ? fmtTime(snap.appliedAt) : "未记录"}`),
++        err ? h("div", { className: "qbw-err", style: { margin: "6px 0" } }, err) : null,
++        h(Section, { title: "核心人设 character.md", note: `${core.length} 字；微信完整模式必须包含`, defaultOpen: true },
++          h("textarea", { className: "qbw-input", rows: 12, value: core, onChange: (e) => setCore(e.target.value), style: { width: "100%", fontFamily: "monospace" } })),
++        h(Section, { title: "口吻 voice.md", note: `${tone.length} 字`, defaultOpen: true },
++          h("textarea", { className: "qbw-input", rows: 6, value: tone, onChange: (e) => setTone(e.target.value), style: { width: "100%", fontFamily: "monospace" } })),
++        h(Section, { title: "场景补充（微信）", note: `${extra.length} 字；只影响这个场景`, defaultOpen: true },
++          h("textarea", { className: "qbw-input", rows: 4, value: extra, onChange: (e) => setExtra(e.target.value), style: { width: "100%", fontFamily: "monospace" } })),
++        h(Section, { title: "角色配置 style.json", note: "长度档位/emojiLevel 等；保存前会校验 JSON", defaultOpen: false },
++          h("textarea", { className: "qbw-input", rows: 8, value: styleText, onChange: (e) => setStyleText(e.target.value), style: { width: "100%", fontFamily: "monospace" } })),
++        h(Section, { title: "微信实际采用预览", note: `${snap.chars ?? 0} 字${snap.truncated ? " · 已截断" : ""}${snap.omitted?.length ? ` · 省略 ${snap.omitted.join("、")}` : ""}`, defaultOpen: true },
++          h("pre", { className: "qbw-pre", style: { whiteSpace: "pre-wrap", maxHeight: "360px", overflow: "auto" } }, snap.text ?? "")),
++        h("div", { className: "qbw-hint" },
++          "记忆是羽羽自己保管的主库：保存后若语义索引还没更新，仍能按字面检索；索引与召回诊断在羽羽面板查看。"),
++        h(Section, { title: "微信群聊模式", note: "三档：只回 @ / @ 后继续聊 / 允许主动接话；保存会重启微信运行时", defaultOpen: false },
++          h("div", { className: "qbw-hint", style: { marginBottom: "8px" } },
++            "配额按 transport 确认送达统计，重启后从账本恢复最近一小时已发送量。"),
++          [["off", "只回真实 @", "不接普通闲聊，行为同 dev.47。"],
++           ["engaged", "@ 后继续聊", "被 @ 后 6 分钟内继续接这个人的话，不主动插话。"],
++           ["proactive", "允许主动接话", "按概率主动接话；仍受 60 秒冷却与 3/8/40 配额。"]].map(([value, label, note]) =>
++            h("label", { key: value, style: { display: "flex", alignItems: "flex-start", gap: "8px", margin: "6px 0", cursor: "pointer" } },
++              h("input", { type: "radio", name: "yuyu-group-mode", checked: groupMode === value, onChange: () => setGroupMode(value) }),
++              h("span", null, h("strong", null, label), h("div", { className: "qbw-hint" }, note)))),
++          groupMode === "proactive"
++            ? h("div", { className: "qbw-actions", style: { marginTop: "6px" } },
++              h("span", null, "主动接话概率"), h("input", { className: "qbw-input", type: "number", min: 0.01, max: 0.5, step: 0.01, value: freeChance, style: { width: "90px" }, onChange: (e) => setFreeChance(e.target.value) }),
++              h("span", { className: "qbw-hint" }, "0.08 = 8%"))
++            : null,
++          h("div", { className: "qbw-actions", style: { marginTop: "8px" } },
++            h(Btn, { kind: "qbw-btn2", onClick: saveGroup, disabled: groupBusy || !groupState }, "保存群聊模式")),
++          groupMsg ? h("div", { className: groupMsg.startsWith("保存失败") || groupMsg.startsWith("读取") ? "qbw-err" : "qbw-hint", style: { marginTop: "6px" } }, groupMsg) : null,
++          Object.keys(groupState?.groupChatState ?? {}).length
++            ? h("div", { className: "qbw-hint", style: { marginTop: "8px" } },
++              Object.entries(groupState.groupChatState).map(([chatId, st]) =>
++                h("div", { key: chatId }, `${st.name || chatId}：近一小时已发送 ${st.repliesLastHour ?? 0} 条 · 观察 ${st.buffered ?? 0} 条${st.engaged ? " · 接话窗口开启" : ""}`)))
++            : h("div", { className: "qbw-hint", style: { marginTop: "8px" } }, "还没有群聊记录。")),
++        h(Section, { title: "长期记忆（管理员视图）", note: "只展示已授权私聊；模型工具仍只能看当前来源会话", defaultOpen: false },
++          h("div", { className: "qbw-infobox", style: { marginBottom: "10px" } },
++            h("div", { className: "qbw-actions" },
++              h("label", { style: { display: "flex", alignItems: "center", gap: "6px" } },
++                h("input", { type: "checkbox", checked: !!episodeEnabled, onChange: (e) => setEpisodeEnabled(e.target.checked) }),
++                "私聊自动经历"),
++              h("input", { className: "qbw-input", type: "number", min: 1, max: 60, value: episodeIdle, style: { width: "90px" }, onChange: (e) => setEpisodeIdle(e.target.value) }),
++              h("span", null, "分钟空闲后合并"),
++              h(Btn, { kind: "qbw-btn2", onClick: saveEpisodes, disabled: memoryBusy || episodeEnabled === null }, "保存自动经历设置")),
++            h("div", { className: "qbw-hint", style: { marginTop: "6px" } },
++              `只处理已授权私聊且已确认送达的轮次；纯表情、问候、记忆命令不存；合并结果只是「相关旧事」，不会升级成永久事实。当前待合并 ${memoryDiag?.episodes?.pending ?? 0} 条。保存会重启微信运行时。`)),
++          h("div", { style: { marginTop: "12px", paddingTop: "10px", borderTop: "1px solid rgba(127,127,127,.25)" } },
++            h("div", { className: "qbw-actions" },
++              h("label", { style: { display: "flex", alignItems: "center", gap: "6px" } },
++                h("input", { type: "checkbox", checked: !!groupMemory, onChange: (e) => setGroupMemory(e.target.checked) }),
++                "群聊长期记忆"),
++              h("span", null, "最近"),
++              h("input", { className: "qbw-input", type: "number", min: 0, max: 30, value: groupMemoryTurns, style: { width: "70px" }, onChange: (e) => setGroupMemoryTurns(e.target.value) }),
++              h("span", null, "条上下文"),
++              h("input", { className: "qbw-input", type: "number", min: 200, max: 2000, value: groupMemoryChars, style: { width: "80px" }, onChange: (e) => setGroupMemoryChars(e.target.value) }),
++              h("span", null, "字"),
++              h("input", { className: "qbw-input", type: "number", min: 0, max: 1200, value: groupMemoryRecall, style: { width: "80px" }, onChange: (e) => setGroupMemoryRecall(e.target.value) }),
++              h("span", null, "字群回忆"),
++              h("label", { style: { display: "flex", alignItems: "center", gap: "6px" } },
++                h("input", { type: "checkbox", checked: !!groupMemoryEpisode, onChange: (e) => setGroupMemoryEpisode(e.target.checked) }),
++                "群共同经历")),
++            h("div", { className: "qbw-hint", style: { marginTop: "6px" } },
++              "默认关闭，行为和以前完全一致。打开后：只在本群范围读写，不串私聊、不串别的群；每回合带最近几条群聊（含她没接的）给模型，并按问题召回本群事实。群「记住：」只在群里生效；不会把群闲聊自动升级成永久事实。保存会重启微信运行时。"),
++            h("div", { className: "qbw-actions", style: { marginTop: "8px" } },
++              h(Btn, { kind: "qbw-btn2", onClick: saveGroupMemory, disabled: memoryBusy || groupMemory === null }, "保存群记忆设置"))),
++          h("div", { className: "qbw-actions" },
++            h("input", { className: "qbw-input", value: memoryQuery, placeholder: "按字面搜索记忆", onChange: (e) => setMemoryQuery(e.target.value), onKeyDown: (e) => { if (e.key === "Enter") loadMemory(memoryQuery); } }),
++            h(Btn, { kind: "qbw-btn2", onClick: () => loadMemory(memoryQuery), disabled: memoryBusy }, "搜索"),
++            h(Btn, { kind: "qbw-btn2", onClick: () => loadMemory(""), disabled: memoryBusy }, "刷新")),
++          memoryMsg ? h("div", { className: "qbw-err", style: { margin: "6px 0" } }, memoryMsg) : null,
++          memoryItems.length === 0
++            ? h("div", { className: "qbw-hint" }, memoryBusy ? "读取中…" : "没有匹配的记忆。")
++            : h("div", { style: { display: "grid", gap: "8px", marginTop: "8px" } }, memoryItems.map((item) =>
++              h("div", { key: item.id, className: "qbw-infobox" },
++                h("div", { style: { whiteSpace: "pre-wrap" } }, item.text),
++                h("div", { className: "qbw-hint" },
++                  `#${String(item.id).slice(-10)} · ${item.type} · ${item.status} · ${item.sourceKind ?? "unknown"} · ${item.importance ?? 50} · ${fmtTime(item.updatedAt)}`),
++                editId === item.id
++                  ? h("div", null,
++                    h("textarea", { className: "qbw-input", rows: 3, value: editText, onChange: (e) => setEditText(e.target.value), style: { width: "100%" } }),
++                    h("div", { className: "qbw-actions" },
++                      h(Btn, { onClick: () => correctMemory(item.id), disabled: memoryBusy }, "保存更正"),
++                      h(Btn, { kind: "qbw-btn2", onClick: () => { setEditId(""); setEditText(""); } }, "取消")))
++                  : h("div", { className: "qbw-actions" },
++                    h(Btn, { kind: "qbw-btn2", onClick: () => { setEditId(item.id); setEditText(item.text); } }, "更正"),
++                    h(Btn, { kind: "qbw-btn2", onClick: () => forgetMemory(item.id), disabled: memoryBusy }, "撤销"))))),
++          h("div", { style: { marginTop: "14px", borderTop: "1px solid rgba(127,127,127,.25)", paddingTop: "10px" } },
++            h("div", { className: "qbw-hint", style: { marginBottom: "6px" } },
++              "人物档案（跨群共享）：同一个人不论在哪个群或私聊，只有一份档案；关于 TA 的事实会跨会话共享，敏感内容只在来源会话注入。笔记最多 6 条。"),
++            h("div", { className: "qbw-actions" },
++              h("select", { className: "qbw-select", value: personUid, onChange: (e) => loadPerson(e.target.value) },
++                people.length
++                  ? people.map((item) => h("option", { key: item.uid, value: item.uid }, `${item.displayName || item.name || item.uid}（${item.count ?? 0} 次）`))
++                  : h("option", { value: "" }, "还没有人物档案")),
++              h(Btn, { kind: "qbw-btn2", onClick: loadPeople, disabled: peopleBusy }, "刷新")),
++            peopleMsg ? h("div", { className: "qbw-err", style: { margin: "6px 0" } }, peopleMsg) : null,
++            personData
++              ? h("div", { style: { marginTop: "6px" } },
++                h("div", { className: "qbw-hint" },
++                  `关于 ${personData.person?.displayName || personUid}：印象 ${(personData.notes ?? []).filter((n) => n.kind === "trait").length} · 偏好 ${(personData.notes ?? []).filter((n) => n.kind === "pref").length} · 没聊完 ${(personData.notes ?? []).filter((n) => n.kind === "thread").length} · 事实 ${personData.facts?.length ?? 0}`),
++                (personData.notes ?? []).filter((n) => n.kind === "trait").map((note) => h("div", { key: `t-${note.id}`, className: "qbw-hint" }, `印象：${note.text}`)),
++                (personData.notes ?? []).filter((n) => n.kind === "pref").map((note) => h("div", { key: `p-${note.id}`, className: "qbw-hint" }, `偏好：${note.text}`)),
++                (personData.notes ?? []).filter((n) => n.kind === "thread").map((note) => h("div", { key: `h-${note.id}`, className: "qbw-hint" }, `没聊完：${note.text}`)),
++                (personData.notes ?? []).map((note) =>
++                  h("div", { key: note.id, style: { display: "flex", alignItems: "center", gap: "8px", margin: "4px 0" } },
++                    h("span", { style: { flex: "1 1 auto" } }, `${note.kind === "note" ? "笔记" : note.kind}：${note.text}`),
++                    h(Btn, { kind: "qbw-btn2", onClick: () => removePersonNote(note.id), disabled: peopleBusy }, "删除"))),
++                h("div", { className: "qbw-actions", style: { marginTop: "8px" } },
++                  h("select", { className: "qbw-select", value: noteKind, onChange: (e) => setNoteKind(e.target.value) },
++                    h("option", { value: "note" }, "笔记"),
++                    h("option", { value: "trait" }, "印象"),
++                    h("option", { value: "pref" }, "偏好"),
++                    h("option", { value: "thread" }, "没聊完")),
++                  h("input", { className: "qbw-input", value: noteText, placeholder: "写一条关于 TA 的笔记", onChange: (e) => setNoteText(e.target.value), onKeyDown: (e) => { if (e.key === "Enter") addPersonNote(); } }),
++                  h(Btn, { kind: "qbw-btn2", onClick: addPersonNote, disabled: peopleBusy || !noteText.trim() }, "添加笔记")))
++              : h("div", { className: "qbw-hint" }, peopleBusy ? "读取中…" : "选择一个人查看档案。")),
++          h("div", { style: { marginTop: "14px", borderTop: "1px solid rgba(127,127,127,.25)", paddingTop: "10px" } },
++            h("div", { className: "qbw-hint", style: { marginBottom: "6px" } }, "新增管理员记忆（来源记为 operator，不伪装成对方原话）"),
++            h("select", { className: "qbw-select", value: memoryScope, onChange: (e) => setMemoryScope(e.target.value) },
++              memoryScopes.map((item) => h("option", { key: item.chatId, value: item.chatId }, `${item.chatType === "group" ? "群" : "私聊"} · ${item.name || item.chatId}`))),
++            h("textarea", { className: "qbw-input", rows: 2, value: memoryText, placeholder: "要记住的内容", onChange: (e) => setMemoryText(e.target.value), style: { width: "100%", marginTop: "6px" } }),
++            h("input", { className: "qbw-input", value: memoryQuote, placeholder: "来源引文（可留空，默认同内容）", onChange: (e) => setMemoryQuote(e.target.value), style: { width: "100%", marginTop: "6px" } }),
++            h(Btn, { onClick: addMemory, disabled: memoryBusy || !memoryScope || !memoryText.trim() }, "写入记忆")),
++          memoryDiag ? h("div", { className: "qbw-hint", style: { marginTop: "10px" } },
++            `索引：待处理 ${memoryDiag.indexer?.pending ?? 0} · 已索引 ${memoryDiag.indexer?.indexed ?? 0} · 失败 ${memoryDiag.indexer?.failed ?? 0} · 召回 ${memoryDiag.retrieval?.calls ?? 0} 次 · 降级 ${memoryDiag.retrieval?.degraded ?? 0} 次 · 自动经历待合并 ${memoryDiag.episodes?.pending ?? 0} / 已合并 ${episodeMerged} · 空间 ${memoryDiag.diagnostics?.embeddings?.[0]?.space ?? "未建立"}`) : null));
++    }
++
+     // ── 主组件 ──────────────────────────────────────────────────────────────
+     const TABS = [
+       ["overview", "概览"],
+       ["characters", "角色"],
++      ["yuyu", "羽羽 / 微信"],
+       ["purpose", "目的"],
+       ["qq", "QQ"],
+       ["voice", "语音"],
+@@ -8126,6 +8511,7 @@ F("socialV2.voice.ffmpegPath", "ffmpeg 路径", "留空走 PATH", "text", { wide
+       const renderTab = () => {
+         if (tab === "overview") return h(OverviewTab, { overview, reload, busy, setBusy, toast: notify, unified, setUnified: setUnifiedPath, goTab: setTab });
+         if (tab === "characters") return h(CharactersTab, { overview, busy, setBusy, toast: notify, reload, goTab: setTab, unified, setUnified: setUnifiedPath });
++        if (tab === "yuyu") return h(YuyuTab, { toast: notify });
+         if (tab === "purpose") return h(PurposeTab, { qq, setQq: setQqPath, unified, setUnified: setUnifiedPath, overview, busy, setBusy, toast: notify, reload, goTab: setTab });
+         if (tab === "qq") return h(QQTab, { cfg: qq, set: setQqPath, admin: unified?.admin ?? {}, setAdmin, unified, setUnified: setUnifiedPath, overview, busy, setBusy, toast: notify, reload, goTab: setTab, onSave: save, onAdminDiscardContext: setAdminDiscardContext, dirty });
+         if (tab === "bili") return h(BiliTab, { cfg: bili, set: setBiliPath, qq: normalizedQq, setQqPath, admin: unified?.admin ?? {}, setAdmin, unified, setUnified: setUnifiedPath, qqPrivate: normalizedQq?.allow?.private ?? [], qqAllowAll: normalizedQq?.allowAllWhenEmpty === true, overview, busy, setBusy, toast: notify, reload, onSave: save, onAdminDiscardContext: setAdminDiscardContext, dirty });
+diff --git a/plugins/surfcore/lib/index.js b/plugins/surfcore/lib/index.js
+index 2e69251..f044d98 100644
+--- a/plugins/surfcore/lib/index.js
++++ b/plugins/surfcore/lib/index.js
+@@ -93,6 +93,7 @@ import {
+   saveCloudPackConfig, activateCloudProvider, selectEmbeddingPack, startEmbeddingPackInstall, startEmbeddingRuntime, stopEmbeddingRuntime,
+   testEmbeddingPack,
+ } from './embedding-packs.js';
++import { createYuyuIntegration } from './yuyu-integration.js';
+ import { readWatchHistory } from '../tools/lib/watch-history.mjs';
+ import { enrichWatchHistory } from '../tools/lib/watch-actions.mjs';
+ import { scanPreferences } from '../tools/lib/pref-scan.mjs';
+@@ -190,6 +191,9 @@ export const inject = ['webServer', 'connection', 'sessionController'];
+ 
+ export function apply(ctx) {
+   ensureDirs();
++  // 羽羽/微信：固定角色与场景快照、版本化 Embedding 服务。只在宿主提供 provide 时注册。
++  const yuyuIntegration = createYuyuIntegration();
++  try { ctx.provide?.('surfcore.yuyu.v1', yuyuIntegration); } catch (error) { pluginLog('[yuyu] 注册服务失败：', String(error?.message ?? error)); }
+ 
+   // 上次的"退出后应用"可能没跑起来（Electron 宿主没带 ELECTRON_RUN_AS_NODE）：
+   // 这里重新排队，用户下次退出 DSH 就会应用（2026-10-28 反馈：点几次都还是旧版本）。
+@@ -4291,6 +4295,7 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { ${writeOut('$
+       json(res, 200, { ok: true, ...explainText(String(body.text ?? '')) });
+       return;
+     }
++    if (pathname.startsWith(`${API_PREFIX}/yuyu`)) { await yuyuIntegration.http(req, res, url); return; }
+     json(res, 404, { ok: false, error: `未知接口：${pathname}` });
+   });
+ 
+diff --git a/plugins/surfcore/lib/yuyu-integration.js b/plugins/surfcore/lib/yuyu-integration.js
+new file mode 100644
+index 0000000..a74cfda
+--- /dev/null
++++ b/plugins/surfcore/lib/yuyu-integration.js
+@@ -0,0 +1,125 @@
++import fs from 'node:fs';
++import path from 'node:path';
++import crypto from 'node:crypto';
++import {characterPaths,createCharacter,readManifest,updateCharacter} from '../../../src/character-persona.js';
++import {composePersonaLayers,PERSONA_SCENES,PERSONA_SCENE_LABELS} from '../../../src/persona-layers.js';
++import {effectiveVectorMemoryConfig,embedTexts} from '../../../src/vector-memory.js';
++import {getCloudProviderProfile,readCloudPackConfig} from './embedding-packs.js';
++
++const CHARACTER_ID='yuyu';
++const SCENES=Object.freeze(['wechat-private','wechat-group']);
++const MAX_CORE=20000,MAX_TONE=12000,MAX_STYLE=8000;
++const sha256=value=>crypto.createHash('sha256').update(String(value)).digest('hex');
++const clean=value=>String(value??'').replace(/\r\n/g,'\n').trim();
++const sceneFile=(paths,scene)=>paths.personaScenes?.[scene]??path.join(paths.personaScenesDir,`${scene}.md`);
++const readIf=(file,fallback='')=>{try{return fs.readFileSync(file,'utf8');}catch{return fallback;}};
++const writeAtomic=(file,text)=>{const pending=file+'.pending';fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(pending,text,{encoding:'utf8',mode:0o600});fs.renameSync(pending,file);};
++const writeJsonAtomic=(file,value)=>writeAtomic(file,JSON.stringify(value,null,2)+'\n');
++const json=(res,status,payload)=>{res.statusCode=status;res.setHeader('Content-Type','application/json; charset=utf-8');res.end(JSON.stringify(payload));};
++
++export function createYuyuIntegration(){
++ const paths=characterPaths(CHARACTER_ID);
++ const metaFile=path.join(paths.dir,'yuyu-persona.json');
++ const revisionFile=path.join(paths.dir,'yuyu-revision.json');
++ const readMeta=()=>{try{return JSON.parse(fs.readFileSync(metaFile,'utf8'));}catch{return{}};};
++ const readSavedRevision=()=>{try{return JSON.parse(fs.readFileSync(revisionFile,'utf8'))?.revision??null;}catch{return null;}};
++ const writeSavedRevision=value=>writeJsonAtomic(revisionFile,{revision:value,updatedAt:new Date().toISOString()});
++ const ensureDirs=()=>{for(const dir of[paths.dir,paths.personaScenesDir,paths.memoryDir,paths.biliDir,paths.snapshotsDir])fs.mkdirSync(dir,{recursive:true});};
++ const readStyle=()=>{try{return JSON.parse(readIf(path.join(paths.dir,'yuyu-style.json'),'{}'));}catch{return{};}};
++ const readScene=(scene)=>readIf(sceneFile(paths,scene),'');
++ const revision=({core,tone,style,scenes})=>sha256(JSON.stringify({core,tone,style,scenes}));
++ const currentMaterials=()=>({core:clean(readIf(paths.persona)),tone:clean(readIf(paths.personaTone)),style:readStyle(),scenes:Object.fromEntries(SCENES.map(scene=>[scene,clean(readScene(scene))]))});
++
++ function status(){
++  const manifest=readManifest(CHARACTER_ID);
++  const materials=currentMaterials();
++  const current=readSavedRevision()??revision(materials);
++  return{ok:true,characterId:CHARACTER_ID,initialized:Boolean(manifest),name:manifest?.name??null,revision:manifest?current:null,
++   savedRevision:manifest?current:null,appliedAt:manifest?.updatedAt??null,
++   scenes:PERSONA_SCENES.filter(scene=>scene.startsWith('wechat-')).map(scene=>({id:scene,label:PERSONA_SCENE_LABELS?.[scene]??scene,chars:materials.scenes[scene]?.length??0})),
++   chars:{core:materials.core.length,tone:materials.tone.length,style:Object.keys(materials.style??{}).length}};
++ }
++ function ensure({name='羽羽',core='',tone='',style={}}={}){
++  if(!clean(core))throw Object.assign(new Error('羽羽核心人设不能为空'),{code:'yuyu.core-empty'});
++  if(clean(core).length>MAX_CORE)throw Object.assign(new Error('核心人设过长'),{code:'yuyu.core-too-long'});
++  if(clean(tone).length>MAX_TONE)throw Object.assign(new Error('口吻人设过长'),{code:'yuyu.tone-too-long'});
++  if(JSON.stringify(style??{}).length>MAX_STYLE)throw Object.assign(new Error('角色配置过长'),{code:'yuyu.style-too-long'});
++  const exists=Boolean(readManifest(CHARACTER_ID));
++  if(!exists)createCharacter({id:CHARACTER_ID,name:clean(name)||'羽羽',personaText:clean(core),source:'yuyu-migration'});
++  else updateCharacter(CHARACTER_ID,{personaText:clean(core)});
++  ensureDirs();
++  writeAtomic(paths.personaTone,clean(tone)?`${clean(tone)}\n`:'');
++  writeJsonAtomic(path.join(paths.dir,'yuyu-style.json'),style??{});
++  for(const scene of SCENES){const file=sceneFile(paths,scene);if(!fs.existsSync(file))writeAtomic(file,'');}
++  const meta=readMeta();
++  writeJsonAtomic(metaFile,{...meta,name:clean(name)||'羽羽',initializedAt:meta.initializedAt??new Date().toISOString(),updatedAt:new Date().toISOString()});
++  const materials=currentMaterials();
++  const nextRevision=revision(materials);
++  writeSavedRevision(nextRevision);
++  return{ok:true,created:!exists,characterId:CHARACTER_ID,revision:nextRevision};
++ }
++ function snapshot({scene='wechat-private'}={}){
++  if(!SCENES.includes(scene))throw Object.assign(new Error('不支持的微信场景'),{code:'yuyu.scene-invalid'});
++  const manifest=readManifest(CHARACTER_ID);
++  if(!manifest)throw Object.assign(new Error('羽羽专属角色还未建立'),{code:'yuyu.not-initialized'});
++  const materials=currentMaterials();
++  const composed=composePersonaLayers({core:materials.core,tone:materials.tone,scene:materials.scenes[scene],identity:'',personaMode:'full',mode:'v2',maxChars:6000,sceneId:scene});
++  const snapRevision=readSavedRevision()??revision(materials);
++  const snap={ok:true,characterId:CHARACTER_ID,scene,name:manifest.name,revision:snapRevision,appliedAt:new Date().toISOString(),
++   core:materials.core,tone:materials.tone,style:materials.style,sceneText:materials.scenes[scene],
++   text:composed.text,chars:composed.chars,layers:Object.fromEntries(Object.entries(composed.layers).map(([key,value])=>[key,typeof value==='string'?value.length:value])),omitted:composed.omitted,truncated:composed.truncated};
++  writeJsonAtomic(path.join(paths.dir,'yuyu-last-applied.json'),{revision:snap.revision,scene,appliedAt:snap.appliedAt,chars:snap.chars});
++  return snap;
++ }
++ function save({scene='wechat-private',core,tone,style,sceneText,expectedRevision}={}){
++  if(!SCENES.includes(scene))throw Object.assign(new Error('不支持的微信场景'),{code:'yuyu.scene-invalid'});
++  if(typeof core!=='string'||!clean(core))throw Object.assign(new Error('核心人设不能为空'),{code:'yuyu.core-empty'});
++  if(clean(core).length>MAX_CORE)throw Object.assign(new Error('核心人设过长'),{code:'yuyu.core-too-long'});
++  if(clean(tone??'').length>MAX_TONE)throw Object.assign(new Error('口吻人设过长'),{code:'yuyu.tone-too-long'});
++  if(clean(sceneText??'').length>MAX_TONE)throw Object.assign(new Error('场景补充过长'),{code:'yuyu.scene-too-long'});
++  if(JSON.stringify(style??{}).length>MAX_STYLE)throw Object.assign(new Error('角色配置过长'),{code:'yuyu.style-too-long'});
++  const before=currentMaterials();
++  const beforeRevision=readSavedRevision()??revision(before);
++  if(expectedRevision&&expectedRevision!==beforeRevision)throw Object.assign(new Error('人设已被其他窗口修改，请刷新后再保存'),{code:'yuyu.revision-conflict',currentRevision:beforeRevision,expectedRevision});
++  if(!readManifest(CHARACTER_ID))createCharacter({id:CHARACTER_ID,name:'羽羽',personaText:clean(core),source:'yuyu-manual'});
++  updateCharacter(CHARACTER_ID,{personaText:clean(core)});
++  ensureDirs();
++  writeAtomic(paths.personaTone,clean(tone??'')?`${clean(tone)}\n`:'');
++  writeJsonAtomic(path.join(paths.dir,'yuyu-style.json'),style??{});
++  writeAtomic(sceneFile(paths,scene),clean(sceneText??'')?`${clean(sceneText)}\n`:'');
++  const after=currentMaterials();
++  const savedRevision=revision(after);
++  writeSavedRevision(savedRevision);
++  let applied=null,applyError=null;
++  try{applied=snapshot({scene});}catch(error){applyError={code:error?.code??'yuyu.apply-failed',message:String(error?.message??error)};}
++  return{ok:!applyError,characterId:CHARACTER_ID,savedRevision,appliedRevision:applied?.revision??null,appliedAt:applied?.appliedAt??null,applyError};
++ }
++ async function embed({texts,timeoutMs=2500,signal}={}){
++  const list=(Array.isArray(texts)?texts:[]).map(value=>clean(value).slice(0,6000)).filter(Boolean);
++  if(!list.length)return{vectors:[],dimension:0,modelSpace:'',source:'surfcore-service'};
++  const cfg=effectiveVectorMemoryConfig();
++  const cloud=readCloudPackConfig();
++  const active=cloud?.active??'alibaba';
++  const profile=getCloudProviderProfile(active);
++  if(!profile)throw Object.assign(new Error('Embedding 云端 profile 未配置'),{code:'embedding.no-profile'});
++  if(profile.allowRemote===false)throw Object.assign(new Error('Embedding 云端调用被配置禁止'),{code:'embedding.remote-disabled'});
++  if(!profile.apiKey)throw Object.assign(new Error('Embedding 云端缺少 API Key'),{code:'embedding.no-key'});
++  const target={...cfg,provider:'cloud',model:profile.model,modelSpace:profile.modelSpace,cloudModel:profile.model,cloudModelSpace:profile.modelSpace,
++   serviceUrl:String(profile.endpoint).replace(/\/embeddings\/?$/i,''),token:profile.apiKey,timeoutMs:Math.max(200,Math.min(8000,Number(timeoutMs)||2500)),allowRemote:true};
++  const result=await embedTexts({config:target,texts:list});
++  return{vectors:result.vectors,dimension:result.dimension,modelSpace:result.modelSpace,usage:result.usage,source:'surfcore-service'};
++ }
++ async function http(req,res,url){
++  const pathname=url.pathname.replace(/\/+$/,'');
++  if(pathname.endsWith('/yuyu/status')&&req.method==='GET')return json(res,200,status());
++  if(pathname.endsWith('/yuyu/persona')&&req.method==='GET'){try{return json(res,200,snapshot({scene:url.searchParams.get('scene')||'wechat-private'}));}catch(error){return json(res,200,{ok:false,code:error?.code??'yuyu.error',error:String(error?.message??error)});}}
++  if(pathname.endsWith('/yuyu/persona')&&req.method==='POST'){
++   let body='';for await(const chunk of req)body+=chunk;
++   if(body.length>200000)return json(res,413,{ok:false,code:'yuyu.body-too-large',error:'提交内容过大'});
++   try{const payload=JSON.parse(body||'{}');return json(res,200,save({scene:payload.scene||'wechat-private',core:payload.core,tone:payload.tone,style:payload.style,sceneText:payload.sceneText,expectedRevision:payload.expectedRevision}));}
++   catch(error){return json(res,400,{ok:false,code:error?.code??'yuyu.save-failed',error:String(error?.message??error),currentRevision:error?.currentRevision});}
++  }
++  return json(res,404,{ok:false,code:'yuyu.not-found',error:'没有这个羽羽接口'});
++ }
++ return{characterId:CHARACTER_ID,status,ensure,snapshot,save,embed,http};
++}
+\ No newline at end of file
+diff --git a/plugins/surfcore/package.json b/plugins/surfcore/package.json
+index aabe0c2..7a83568 100644
+--- a/plugins/surfcore/package.json
++++ b/plugins/surfcore/package.json
+@@ -8,6 +8,7 @@
+   "exports": {
+     ".": "./lib/index.js",
+     "./client": "./lib/client.js",
++    "./package.json": "./package.json",
+     "./qq-mode": "./lib/qq-mode.js",
+     "./locale/*.json": "./locale/*.json",
+     "./icon": "./icon.svg",
+diff --git a/src/character-persona.js b/src/character-persona.js
+index b3b7382..d2ddd8f 100644
+--- a/src/character-persona.js
++++ b/src/character-persona.js
+@@ -145,6 +145,8 @@ export function characterPaths(id) {
+       'qq-private': path.join(dir, 'persona.scenes', 'qq-private.md'),
+       bili: path.join(dir, 'persona.scenes', 'bili.md'),
+       pet: path.join(dir, 'persona.scenes', 'pet.md'),
++      'wechat-private': path.join(dir, 'persona.scenes', 'wechat-private.md'),
++      'wechat-group': path.join(dir, 'persona.scenes', 'wechat-group.md'),
+     },
+     memoryDir,
+     memoryJson: path.join(memoryDir, 'memory-card.json'),
+diff --git a/src/persona-layers.js b/src/persona-layers.js
+index 0f6fbf1..40f7bb4 100644
+--- a/src/persona-layers.js
++++ b/src/persona-layers.js
+@@ -19,18 +19,22 @@
+  */
+ import { selectRoleText } from './role-card.js';
+ 
+-export const PERSONA_SCENES = Object.freeze(['qq-group', 'qq-private', 'bili', 'pet']);
++export const PERSONA_SCENES = Object.freeze(['qq-group', 'qq-private', 'bili', 'pet', 'wechat-private', 'wechat-group']);
+ 
+ export const PERSONA_SCENE_LABELS = Object.freeze({
+   'qq-group': 'QQ 群聊',
+   'qq-private': 'QQ 私聊',
+   bili: 'B站',
+   pet: '桌宠',
++  'wechat-private': '微信私聊',
++  'wechat-group': '微信群聊',
+ });
+ 
+ /** 根据会话 key / 平台选择场景卡。 */
+ export function personaSceneFromKey(key = '', platform = '') {
+   const k = String(key ?? '');
++  if (k.startsWith('wechat-private:') || k.startsWith('wechat:private:')) return 'wechat-private';
++  if (k.startsWith('wechat-group:') || k.startsWith('wechat:group:')) return 'wechat-group';
+   if (k.startsWith('group:')) return 'qq-group';
+   if (k.startsWith('private:')) return 'qq-private';
+   if (platform === 'bili' || platform === 'pet') return platform;

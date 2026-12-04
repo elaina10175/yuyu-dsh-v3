@@ -1,0 +1,12 @@
+{
+  "version": "0.8.9",
+  "base": "0ce8580048d3dddb21860114edb8b115d5d79d1e",
+  "sourceOverlaySha256": {
+    "plugins/surfcore/lib/client.js": "9c0e145b247d58705b434ea90f5177e448e8d899c4e12a63049c48889b3427ab",
+    "plugins/surfcore/lib/index.js": "798d1a7fea04706b02428c98432991eb4e7703005d986ac234a12cb71758a3ca",
+    "plugins/surfcore/package.json": "20780b5b5ca9fff8725e7546cb3db12515b0077a43c9afb4d7b6cffc67b517f4",
+    "src/character-persona.js": "25f486ff077465ab180cfe9b62d93b73187bf5d77ce9c4a96d9a40841ffbfc02",
+    "src/persona-layers.js": "5ce5a38f864f893e52c7f78ce0ae2c8b9430758c4924f10dcd01ffb49bbcd647",
+    "plugins/surfcore/lib/yuyu-integration.js": "c6d2e9dc8d74fded083dd31f4cd4f790055448f4bbd3184928c8ea9d7fffa617"
+  }
+}

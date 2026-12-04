@@ -1,0 +1,284 @@
+diff --git a/docs/cases/2026-11-14-yuyu-unified-core.md b/docs/cases/2026-11-14-yuyu-unified-core.md
+new file mode 100644
+index 0000000..4029878
+--- /dev/null
++++ b/docs/cases/2026-11-14-yuyu-unified-core.md
+@@ -0,0 +1,9 @@
++# 羽羽桌宠场景与统一状态
++
++微信暂停后，羽羽 Core 的人设和记忆仍由 DSH 插件提供。SurfCore 的固定 yuyu 页面新增桌宠场景、Core 状态、策略版本、索引及适配器控制。用户保存后，两端后续回合采用同一版本。单次回合由 DSH 固定快照。
++
++复用固定 yuyu 场景发布链路可保留已有角色及版本。独立复制人设会增加同步与回滚成本。补丁仅扩展角色场景及现有面板，通过 DSH 本机管理路由查询状态和处理操作失败。回退可撤销场景和面板补丁，并保留角色原文。
++
++验收使用隔离用户目录。运行 `node scripts/test-persona-layers.mjs`、`node scripts/test-persona-layer-read.mjs`、`node plugins/surfcore/scripts/test-persona.mjs`、`npm run test:audit` 和 `npm run test:regressions`。另由羽羽工程验证真实 DSH 宿主与隔离桌宠。
++
++交接范围为本机 SurfCore v0.8.9 定制版。搭配羽羽 Core 候选包，按上游基线补丁和本次场景补丁顺序重放。部署时重启目标 DSH profile 并打开羽羽页，检查桌宠场景与各渠道状态。
+diff --git a/plugins/surfcore/lib/client.js b/plugins/surfcore/lib/client.js
+index 5c34b41..aa0ea6d 100644
+--- a/plugins/surfcore/lib/client.js
++++ b/plugins/surfcore/lib/client.js
+@@ -7910,6 +7910,21 @@ F("socialV2.voice.ffmpegPath", "ffmpeg 路径", "留空走 PATH", "text", { wide
+         if (!response.ok) throw Object.assign(new Error(data.error || "操作未完成"), { code: data.code, hint: data.hint });
+         return data;
+       };
++      const [coreState, setCoreState] = useState(null);
++      const [coreError, setCoreError] = useState("");
++      const [coreBusy, setCoreBusy] = useState(false);
++      const [linkReason, setLinkReason] = useState("");
++      const refreshCore = async () => {
++        try { setCoreState(await callManage("status")); }
++        catch (error) { setCoreError(error.message); }
++      };
++      const changeCore = async (action, values) => {
++        setCoreBusy(true); setCoreError("");
++        try { await callManage(action, values); await refreshCore(); }
++        catch (error) { setCoreError(error.hint ? error.message + "。" + error.hint : error.message); }
++        finally { setCoreBusy(false); }
++      };
++      useEffect(() => { void refreshCore(); const timer = setInterval(refreshCore, 6000); return () => clearInterval(timer); }, []);
+       const callMemory = (values) => callManage("memory", values);
+       const modeOf = (gc) => !gc?.enabled ? "off" : (Number(gc.freeChatChance) > 0 ? "proactive" : "engaged");
+       const loadGroup = async () => {
+@@ -8074,13 +8089,31 @@ F("socialV2.voice.ffmpegPath", "ffmpeg 路径", "留空走 PATH", "text", { wide
+       };
+       useEffect(() => { loadMemory(""); }, []);
+       useEffect(() => { loadPeople(); }, []);
++      const coreStatus = coreState?.core;
++      const desk = coreStatus?.adapters?.coopanion;
++      const wechat = coreStatus?.adapters?.wechat;
++      const deskText = { disabled: "未登记", waiting: "等待连接", connected: "已连接", paused: "已暂停", error: "启动失败" }[desk?.state] ?? "读取中";
+       if (!snap) return h("div", null, h("div", { className: "qbw-infobox" }, "正在读取羽羽固定角色…"), err ? h("div", { className: "qbw-err" }, err) : null);
+       return h("div", null,
+         h("div", { className: "qbw-infobox" },
+-          "这里是微信实际使用的羽羽人设：固定角色 yuyu，不跟随「角色」页的当前角色。保存会生成新版本；微信下一回合才采用。"),
++          "微信和桌宠的新回合使用固定角色 yuyu 的最新发布版本。"),
++        coreStatus ? h(Section, { title: "Core 与渠道", defaultOpen: true },
++          h("div", { className: "qbw-hint" },
++            `Core ${coreStatus.state === "ready" ? "运行中" : coreStatus.state} · 微信 ${({ ready: "运行中", stopped: "已暂停", disabled: "未配置" })[wechat] ?? wechat} · 桌宠 ${deskText}`),
++          h("div", { className: "qbw-hint" },
++            `共享策略 ${coreStatus.policyRevision} · 待索引 ${coreStatus.indexer?.pending ?? "—"} · 桌宠最近连接 ${desk?.lastSeenAt ? fmtTime(desk.lastSeenAt) : "—"}`),
++          desk?.error ? h("div", { className: "qbw-err" }, desk.error) : null,
++          h("div", { className: "qbw-actions" },
++            ["ready", "stopped"].includes(wechat) ? h(Btn, { onClick: () => changeCore(wechat === "ready" ? "pause" : "resume"), disabled: coreBusy }, wechat === "ready" ? "暂停微信" : "恢复微信") : null,
++            ["waiting", "connected", "paused"].includes(desk?.state) ? h(Btn, { kind: "qbw-btn2", onClick: () => changeCore("core", { op: desk.state === "paused" ? "resumeDesktop" : "pauseDesktop" }), disabled: coreBusy }, desk.state === "paused" ? "恢复桌宠" : "暂停桌宠") : null),
++          ["waiting", "connected", "paused"].includes(desk?.state) ? h("div", { className: "qbw-actions" },
++            h("input", { className: "qbw-input", value: linkReason, placeholder: "填写变更原因", onChange: event => setLinkReason(event.target.value) }),
++            h(Btn, { kind: "qbw-btn2", disabled: coreBusy || !linkReason.trim(), onClick: () => changeCore("core", { op: "bindDesktop", reason: linkReason }) }, "绑定为主人"),
++            h(Btn, { kind: "qbw-btn2", disabled: coreBusy || !linkReason.trim(), onClick: () => changeCore("core", { op: "unlinkDesktop", reason: linkReason }) }, "解除绑定")) : null) : null,
++        coreError ? h("div", { className: "qbw-err", role: "alert" }, coreError) : null,
+         h("div", { className: "qbw-actions" },
+           h("select", { className: "qbw-select", value: scene, onChange: (e) => setScene(e.target.value) },
+-            h("option", { value: "wechat-private" }, "微信私聊"), h("option", { value: "wechat-group" }, "微信群聊")),
++            h("option", { value: "wechat-private" }, "微信私聊"), h("option", { value: "wechat-group" }, "微信群聊"), h("option", { value: "desktop-private" }, "桌宠私聊")),
+           h(Btn, { kind: "qbw-btn2", onClick: () => load(scene), disabled: busy }, "重新载入"),
+           h(Btn, { onClick: save, disabled: busy }, busy ? "保存中…" : "保存并应用")),
+         h("div", { className: "qbw-hint", style: { margin: "6px 0" } },
+@@ -8090,11 +8123,11 @@ F("socialV2.voice.ffmpegPath", "ffmpeg 路径", "留空走 PATH", "text", { wide
+           h("textarea", { className: "qbw-input", rows: 12, value: core, onChange: (e) => setCore(e.target.value), style: { width: "100%", fontFamily: "monospace" } })),
+         h(Section, { title: "口吻 voice.md", note: `${tone.length} 字`, defaultOpen: true },
+           h("textarea", { className: "qbw-input", rows: 6, value: tone, onChange: (e) => setTone(e.target.value), style: { width: "100%", fontFamily: "monospace" } })),
+-        h(Section, { title: "场景补充（微信）", note: `${extra.length} 字；只影响这个场景`, defaultOpen: true },
++        h(Section, { title: "场景补充", note: `${extra.length} 字；只影响这个场景`, defaultOpen: true },
+           h("textarea", { className: "qbw-input", rows: 4, value: extra, onChange: (e) => setExtra(e.target.value), style: { width: "100%", fontFamily: "monospace" } })),
+         h(Section, { title: "角色配置 style.json", note: "长度档位/emojiLevel 等；保存前会校验 JSON", defaultOpen: false },
+           h("textarea", { className: "qbw-input", rows: 8, value: styleText, onChange: (e) => setStyleText(e.target.value), style: { width: "100%", fontFamily: "monospace" } })),
+-        h(Section, { title: "微信实际采用预览", note: `${snap.chars ?? 0} 字${snap.truncated ? " · 已截断" : ""}${snap.omitted?.length ? ` · 省略 ${snap.omitted.join("、")}` : ""}`, defaultOpen: true },
++        h(Section, { title: "当前场景预览", note: `${snap.chars ?? 0} 字${snap.truncated ? " · 已截断" : ""}${snap.omitted?.length ? ` · 省略 ${snap.omitted.join("、")}` : ""}`, defaultOpen: true },
+           h("pre", { className: "qbw-pre", style: { whiteSpace: "pre-wrap", maxHeight: "360px", overflow: "auto" } }, snap.text ?? "")),
+         h("div", { className: "qbw-hint" },
+           "记忆是羽羽自己保管的主库：保存后若语义索引还没更新，仍能按字面检索；索引与召回诊断在羽羽面板查看。"),
+@@ -8216,7 +8249,7 @@ F("socialV2.voice.ffmpegPath", "ffmpeg 路径", "留空走 PATH", "text", { wide
+     const TABS = [
+       ["overview", "概览"],
+       ["characters", "角色"],
+-      ["yuyu", "羽羽 / 微信"],
++      ["yuyu", "羽羽"],
+       ["purpose", "目的"],
+       ["qq", "QQ"],
+       ["voice", "语音"],
+diff --git a/plugins/surfcore/lib/yuyu-integration.js b/plugins/surfcore/lib/yuyu-integration.js
+index a74cfda..4716dd2 100644
+--- a/plugins/surfcore/lib/yuyu-integration.js
++++ b/plugins/surfcore/lib/yuyu-integration.js
+@@ -7,7 +7,8 @@ import {effectiveVectorMemoryConfig,embedTexts} from '../../../src/vector-memory
+ import {getCloudProviderProfile,readCloudPackConfig} from './embedding-packs.js';
+ 
+ const CHARACTER_ID='yuyu';
+-const SCENES=Object.freeze(['wechat-private','wechat-group']);
++const SCENES=Object.freeze(['wechat-private','wechat-group','desktop-private']);
++const DESKTOP_SCENE='当前是桌宠私聊。用适合气泡和朗读的自然短句回应。依据本轮提供的可信记忆保持连续性。只回应当前桌宠对话。';
+ const MAX_CORE=20000,MAX_TONE=12000,MAX_STYLE=8000;
+ const sha256=value=>crypto.createHash('sha256').update(String(value)).digest('hex');
+ const clean=value=>String(value??'').replace(/\r\n/g,'\n').trim();
+@@ -22,21 +23,30 @@ export function createYuyuIntegration(){
+  const metaFile=path.join(paths.dir,'yuyu-persona.json');
+  const revisionFile=path.join(paths.dir,'yuyu-revision.json');
+  const readMeta=()=>{try{return JSON.parse(fs.readFileSync(metaFile,'utf8'));}catch{return{}};};
+- const readSavedRevision=()=>{try{return JSON.parse(fs.readFileSync(revisionFile,'utf8'))?.revision??null;}catch{return null;}};
+- const writeSavedRevision=value=>writeJsonAtomic(revisionFile,{revision:value,updatedAt:new Date().toISOString()});
++ const readPublication=()=>{try{return JSON.parse(fs.readFileSync(revisionFile,'utf8'));}catch{return null;}};
+  const ensureDirs=()=>{for(const dir of[paths.dir,paths.personaScenesDir,paths.memoryDir,paths.biliDir,paths.snapshotsDir])fs.mkdirSync(dir,{recursive:true});};
+  const readStyle=()=>{try{return JSON.parse(readIf(path.join(paths.dir,'yuyu-style.json'),'{}'));}catch{return{};}};
+- const readScene=(scene)=>readIf(sceneFile(paths,scene),'');
++ const readScene=(scene)=>readIf(sceneFile(paths,scene),scene==='desktop-private'?DESKTOP_SCENE:'');
+  const revision=({core,tone,style,scenes})=>sha256(JSON.stringify({core,tone,style,scenes}));
+  const currentMaterials=()=>({core:clean(readIf(paths.persona)),tone:clean(readIf(paths.personaTone)),style:readStyle(),scenes:Object.fromEntries(SCENES.map(scene=>[scene,clean(readScene(scene))]))});
++ const publication=()=>{
++  const saved=readPublication();
++  if(saved?.materials)return saved;
++  const materials=currentMaterials();
++  return{revision:saved?.revision??revision(materials),materials};
++ };
++ const publish=materials=>{
++  const saved={revision:revision(materials),materials,updatedAt:new Date().toISOString()};
++  writeJsonAtomic(revisionFile,saved);
++  return saved.revision;
++ };
+ 
+  function status(){
+   const manifest=readManifest(CHARACTER_ID);
+-  const materials=currentMaterials();
+-  const current=readSavedRevision()??revision(materials);
++  const {materials,revision:current}=publication();
+   return{ok:true,characterId:CHARACTER_ID,initialized:Boolean(manifest),name:manifest?.name??null,revision:manifest?current:null,
+    savedRevision:manifest?current:null,appliedAt:manifest?.updatedAt??null,
+-   scenes:PERSONA_SCENES.filter(scene=>scene.startsWith('wechat-')).map(scene=>({id:scene,label:PERSONA_SCENE_LABELS?.[scene]??scene,chars:materials.scenes[scene]?.length??0})),
++   scenes:PERSONA_SCENES.filter(scene=>SCENES.includes(scene)).map(scene=>({id:scene,label:PERSONA_SCENE_LABELS?.[scene]??scene,chars:materials.scenes[scene]?.length??0})),
+    chars:{core:materials.core.length,tone:materials.tone.length,style:Object.keys(materials.style??{}).length}};
+  }
+  function ensure({name='羽羽',core='',tone='',style={}}={}){
+@@ -46,25 +56,23 @@ export function createYuyuIntegration(){
+   if(JSON.stringify(style??{}).length>MAX_STYLE)throw Object.assign(new Error('角色配置过长'),{code:'yuyu.style-too-long'});
+   const exists=Boolean(readManifest(CHARACTER_ID));
+   if(!exists)createCharacter({id:CHARACTER_ID,name:clean(name)||'羽羽',personaText:clean(core),source:'yuyu-migration'});
+-  else updateCharacter(CHARACTER_ID,{personaText:clean(core)});
++  else return{ok:true,created:false,characterId:CHARACTER_ID,revision:publication().revision};
+   ensureDirs();
+   writeAtomic(paths.personaTone,clean(tone)?`${clean(tone)}\n`:'');
+   writeJsonAtomic(path.join(paths.dir,'yuyu-style.json'),style??{});
+-  for(const scene of SCENES){const file=sceneFile(paths,scene);if(!fs.existsSync(file))writeAtomic(file,'');}
++  for(const scene of SCENES){const file=sceneFile(paths,scene);if(!fs.existsSync(file))writeAtomic(file,scene==='desktop-private'?DESKTOP_SCENE:'');}
+   const meta=readMeta();
+   writeJsonAtomic(metaFile,{...meta,name:clean(name)||'羽羽',initializedAt:meta.initializedAt??new Date().toISOString(),updatedAt:new Date().toISOString()});
+   const materials=currentMaterials();
+-  const nextRevision=revision(materials);
+-  writeSavedRevision(nextRevision);
++  const nextRevision=publish(materials);
+   return{ok:true,created:!exists,characterId:CHARACTER_ID,revision:nextRevision};
+  }
+  function snapshot({scene='wechat-private'}={}){
+-  if(!SCENES.includes(scene))throw Object.assign(new Error('不支持的微信场景'),{code:'yuyu.scene-invalid'});
++  if(!SCENES.includes(scene))throw Object.assign(new Error('不支持的羽羽场景'),{code:'yuyu.scene-invalid'});
+   const manifest=readManifest(CHARACTER_ID);
+   if(!manifest)throw Object.assign(new Error('羽羽专属角色还未建立'),{code:'yuyu.not-initialized'});
+-  const materials=currentMaterials();
++  const {materials,revision:snapRevision}=publication();
+   const composed=composePersonaLayers({core:materials.core,tone:materials.tone,scene:materials.scenes[scene],identity:'',personaMode:'full',mode:'v2',maxChars:6000,sceneId:scene});
+-  const snapRevision=readSavedRevision()??revision(materials);
+   const snap={ok:true,characterId:CHARACTER_ID,scene,name:manifest.name,revision:snapRevision,appliedAt:new Date().toISOString(),
+    core:materials.core,tone:materials.tone,style:materials.style,sceneText:materials.scenes[scene],
+    text:composed.text,chars:composed.chars,layers:Object.fromEntries(Object.entries(composed.layers).map(([key,value])=>[key,typeof value==='string'?value.length:value])),omitted:composed.omitted,truncated:composed.truncated};
+@@ -72,24 +80,24 @@ export function createYuyuIntegration(){
+   return snap;
+  }
+  function save({scene='wechat-private',core,tone,style,sceneText,expectedRevision}={}){
+-  if(!SCENES.includes(scene))throw Object.assign(new Error('不支持的微信场景'),{code:'yuyu.scene-invalid'});
++  if(!SCENES.includes(scene))throw Object.assign(new Error('不支持的羽羽场景'),{code:'yuyu.scene-invalid'});
+   if(typeof core!=='string'||!clean(core))throw Object.assign(new Error('核心人设不能为空'),{code:'yuyu.core-empty'});
+   if(clean(core).length>MAX_CORE)throw Object.assign(new Error('核心人设过长'),{code:'yuyu.core-too-long'});
+   if(clean(tone??'').length>MAX_TONE)throw Object.assign(new Error('口吻人设过长'),{code:'yuyu.tone-too-long'});
+   if(clean(sceneText??'').length>MAX_TONE)throw Object.assign(new Error('场景补充过长'),{code:'yuyu.scene-too-long'});
+   if(JSON.stringify(style??{}).length>MAX_STYLE)throw Object.assign(new Error('角色配置过长'),{code:'yuyu.style-too-long'});
+-  const before=currentMaterials();
+-  const beforeRevision=readSavedRevision()??revision(before);
++  const before=publication();
++  const beforeRevision=before.revision;
+   if(expectedRevision&&expectedRevision!==beforeRevision)throw Object.assign(new Error('人设已被其他窗口修改，请刷新后再保存'),{code:'yuyu.revision-conflict',currentRevision:beforeRevision,expectedRevision});
+   if(!readManifest(CHARACTER_ID))createCharacter({id:CHARACTER_ID,name:'羽羽',personaText:clean(core),source:'yuyu-manual'});
++  else if(!readPublication()?.materials)writeJsonAtomic(revisionFile,before);
+   updateCharacter(CHARACTER_ID,{personaText:clean(core)});
+   ensureDirs();
+   writeAtomic(paths.personaTone,clean(tone??'')?`${clean(tone)}\n`:'');
+   writeJsonAtomic(path.join(paths.dir,'yuyu-style.json'),style??{});
+   writeAtomic(sceneFile(paths,scene),clean(sceneText??'')?`${clean(sceneText)}\n`:'');
+   const after=currentMaterials();
+-  const savedRevision=revision(after);
+-  writeSavedRevision(savedRevision);
++  const savedRevision=publish(after);
+   let applied=null,applyError=null;
+   try{applied=snapshot({scene});}catch(error){applyError={code:error?.code??'yuyu.apply-failed',message:String(error?.message??error)};}
+   return{ok:!applyError,characterId:CHARACTER_ID,savedRevision,appliedRevision:applied?.revision??null,appliedAt:applied?.appliedAt??null,applyError};
+@@ -122,4 +130,4 @@ export function createYuyuIntegration(){
+   return json(res,404,{ok:false,code:'yuyu.not-found',error:'没有这个羽羽接口'});
+  }
+  return{characterId:CHARACTER_ID,status,ensure,snapshot,save,embed,http};
+-}
+\ No newline at end of file
++}
+diff --git a/plugins/surfcore/scripts/test-yuyu-core-persona.mjs b/plugins/surfcore/scripts/test-yuyu-core-persona.mjs
+new file mode 100644
+index 0000000..486bae4
+--- /dev/null
++++ b/plugins/surfcore/scripts/test-yuyu-core-persona.mjs
+@@ -0,0 +1,28 @@
++import assert from 'node:assert/strict';
++import {mkdtempSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
++import {tmpdir} from 'node:os';
++import path from 'node:path';
++
++const root=mkdtempSync(path.join(tmpdir(),'surfcore-yuyu-test-'));
++process.env.DSH_HOME=root;
++try{
++ const {createYuyuIntegration}=await import('../lib/yuyu-integration.js');
++ const yuyu=createYuyuIntegration();
++ yuyu.ensure({core:'fixture core',tone:'fixture tone'});
++ const first=yuyu.snapshot({scene:'wechat-private'});
++ const desktop=yuyu.snapshot({scene:'desktop-private'});
++ assert.equal(first.revision,desktop.revision);
++ assert.match(desktop.text,/桌宠私聊/);
++ const applied=yuyu.save({scene:'desktop-private',core:first.core,tone:'updated voice',style:{},sceneText:'fixture desktop',expectedRevision:first.revision});
++ assert.equal(applied.ok,true);
++ assert.notEqual(applied.savedRevision,first.revision);
++ assert.equal(yuyu.snapshot({scene:'wechat-group'}).revision,applied.savedRevision);
++ assert.match(yuyu.snapshot({scene:'desktop-private'}).text,/fixture desktop/);
++ assert.throws(()=>yuyu.save({core:'fixture core',expectedRevision:first.revision}),{code:'yuyu.revision-conflict'});
++ const tone=path.join(root,'surfcore','characters','yuyu','persona.tone.md');
++ assert.equal(readFileSync(tone,'utf8').trim(),'updated voice');
++ writeFileSync(tone,'unpublished intermediate write');
++ assert.equal(yuyu.snapshot({scene:'wechat-private'}).tone,'updated voice');
++ assert.equal(yuyu.snapshot({scene:'desktop-private'}).revision,applied.savedRevision);
++ console.log('yuyu scenes and atomic publication passed');
++}finally{rmSync(root,{recursive:true,force:true});}
+diff --git a/src/character-persona.js b/src/character-persona.js
+index d2ddd8f..2db28ab 100644
+--- a/src/character-persona.js
++++ b/src/character-persona.js
+@@ -147,6 +147,7 @@ export function characterPaths(id) {
+       pet: path.join(dir, 'persona.scenes', 'pet.md'),
+       'wechat-private': path.join(dir, 'persona.scenes', 'wechat-private.md'),
+       'wechat-group': path.join(dir, 'persona.scenes', 'wechat-group.md'),
++      'desktop-private': path.join(dir, 'persona.scenes', 'desktop-private.md'),
+     },
+     memoryDir,
+     memoryJson: path.join(memoryDir, 'memory-card.json'),
+diff --git a/src/persona-layers.js b/src/persona-layers.js
+index 40f7bb4..18ffef5 100644
+--- a/src/persona-layers.js
++++ b/src/persona-layers.js
+@@ -19,7 +19,7 @@
+  */
+ import { selectRoleText } from './role-card.js';
+ 
+-export const PERSONA_SCENES = Object.freeze(['qq-group', 'qq-private', 'bili', 'pet', 'wechat-private', 'wechat-group']);
++export const PERSONA_SCENES = Object.freeze(['qq-group', 'qq-private', 'bili', 'pet', 'wechat-private', 'wechat-group', 'desktop-private']);
+ 
+ export const PERSONA_SCENE_LABELS = Object.freeze({
+   'qq-group': 'QQ 群聊',
+@@ -28,6 +28,7 @@ export const PERSONA_SCENE_LABELS = Object.freeze({
+   pet: '桌宠',
+   'wechat-private': '微信私聊',
+   'wechat-group': '微信群聊',
++  'desktop-private': '桌宠私聊',
+ });
+ 
+ /** 根据会话 key / 平台选择场景卡。 */

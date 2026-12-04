@@ -1,0 +1,1191 @@
+diff --git a/README.md b/README.md
+index 643511b..8e4ec75 100644
+--- a/README.md
++++ b/README.md
+@@ -10,6 +10,8 @@
+   <a href="README_zh.md">简体中文</a>
+ </p>
+ 
++This build supports a local Yuyu Core. Use a separate portable data directory and put `home/brain.json` there with `mode: "yuyu-core"`, absolute discovery and token file paths, and the registered epoch. Set `mode: "builtin"` and restart to return to Coo's deployment.
++
+ <p align="center">
+   <a href="https://github.com/Pal-AI-Lab/Coopanion/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/Pal-AI-Lab/Coopanion?color=00a870"></a>
+   <a href="https://github.com/Pal-AI-Lab/Coopanion/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Pal-AI-Lab/Coopanion/actions/workflows/ci.yml/badge.svg"></a>
+diff --git a/README_zh.md b/README_zh.md
+index 860eba7..ae8dfeb 100644
+--- a/README_zh.md
++++ b/README_zh.md
+@@ -10,6 +10,8 @@
+   简体中文
+ </p>
+ 
++此构建可接入本机羽羽 Core。在独立的便携数据目录内创建 `home/brain.json`，设置 `mode: "yuyu-core"`、发现文件与凭据文件的绝对路径及登记的 epoch。将 `mode` 改为 `builtin` 后重启可返回原有 Coo 部署。
++
+ <p align="center">
+   <a href="https://github.com/Pal-AI-Lab/Coopanion/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/Pal-AI-Lab/Coopanion?color=00a870"></a>
+   <a href="https://github.com/Pal-AI-Lab/Coopanion/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Pal-AI-Lab/Coopanion/actions/workflows/ci.yml/badge.svg"></a>
+diff --git a/core/companion.ts b/core/companion.ts
+index 61e153f..09ddf28 100644
+--- a/core/companion.ts
++++ b/core/companion.ts
+@@ -76,6 +76,7 @@ import type { contextStageConfigGroup } from '../vendor/cortico/bots/cormini/per
+ import type { CorminiConfig } from '../vendor/cortico/bots/cormini/index.ts';
+ import { crashFields, describeEndpoint, publicExtensionName, Telemetry, type Counter } from './telemetry.ts';
+ import { AUTO_UPDATE_DEFAULT, autoUpdateProperties, watchAutoUpdate, type UpdateConfig } from './update-settings.ts';
++import { createYuyuBot, yuyuConnection } from './yuyu-bridge/assembly.ts';
+ 
+ /** The active endpoint's key is set in the process environment or the endpoint's `.env`; a ChatGPT plan's endpoint is signed in. */
+ function hasKey(config: CoreConfig): boolean {
+@@ -478,6 +479,37 @@ export async function main(): Promise<void> {
+     onSkin: (skin) => followPetLook(join(deploymentRoot(), DEPLOYMENT), skin, (pet as DesktopPetWorld | null)?.packs() ?? [], language()),
+   });
+   const home = deploymentRoot();
++  const external = yuyuConnection(home);
++  if (external) {
++    const { bot, loaded } = createYuyuBot({
++      connection: external, home, repo: repoRoot(),
++      assembly: {
++        controls: {
++          openSettings: () => process.send?.({ type: 'companion:open', path: '' }),
++          openChat: () => process.send?.({ type: 'companion:open', path: '#/chat' }),
++          openDress: () => process.send?.({ type: 'companion:open', path: '#/dress' }),
++          quit: () => process.send?.({ type: 'companion:quit' }),
++        },
++        language,
++      },
++    });
++    config = loaded.config;
++    const { port } = await bot.start();
++    process.send?.({ type: 'companion:auto-update', enabled: false });
++    process.send?.({ type: 'companion:ready', port, dataDir: loaded.dataDir, keyMissing: false, language: loaded.config.language });
++    let stopping = false;
++    const shutdown = async () => {
++      if (stopping) return;
++      stopping = true;
++      await bot.shutdown('应用退出');
++      process.exit(0);
++    };
++    process.on('message', (msg: { type?: string }) => {
++      if (msg?.type === 'companion:shutdown') void shutdown();
++    });
++    process.on('disconnect', () => void shutdown());
++    return;
++  }
+   // the system's language, as the Electron main process read it; Chinese when the Core runs without it
+   const system = process.env.COOPANION_SYSTEM_LANGUAGE;
+   seed(home, isLanguage(system) ? system : 'zh');
+diff --git a/core/yuyu-bridge/assembly.ts b/core/yuyu-bridge/assembly.ts
+new file mode 100644
+index 0000000..118f83b
+--- /dev/null
++++ b/core/yuyu-bridge/assembly.ts
+@@ -0,0 +1,120 @@
++import { randomUUID } from 'node:crypto';
++import { mkdirSync, readFileSync } from 'node:fs';
++import { isAbsolute, join } from 'node:path';
++import { createBot, type BotDefinition } from 'cortico/bot.ts';
++import { CORE_DEFAULTS } from 'cortico/core/config.ts';
++import { unknownMeters, type ResponseClient } from 'cortico/core/generation.ts';
++import type { CoreConfig, Persona } from 'cortico/core/types.ts';
++import { loadDeployment } from 'cortico/deploy.ts';
++import { createResponse } from 'cortico/protocol/open-responses/index.ts';
++import { withWorlds, type WorldDefinition, type WorldSection } from 'cortico/world.ts';
++import { desktopPetDefinition, type DesktopPetAssembly, type DesktopPetWorld } from 'cortico-world-desktop-pet';
++import { registerProviderModules } from 'cortico/providers/registry.ts';
++import { bundledWebUiAssets } from '../bundled-panels.ts';
++import { YuyuBridge, type CoreConnection } from './client.ts';
++
++export function yuyuConnection(home: string): CoreConnection | null {
++  let value: unknown;
++  try {
++    value = JSON.parse(readFileSync(join(home, 'brain.json'), 'utf8').replace(/^\uFEFF/, ''));
++  } catch (error) {
++    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
++    throw error;
++  }
++  const config = value as CoreConnection & { mode?: string };
++  if (config?.mode === 'builtin') return null;
++  if (config?.mode !== 'yuyu-core' || typeof config.discoveryFile !== 'string' || !isAbsolute(config.discoveryFile) ||
++      typeof config.tokenFile !== 'string' || !isAbsolute(config.tokenFile) ||
++      typeof config.epoch !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/.test(config.epoch)) {
++    throw new Error('brain.json 无效。请检查模式、发现文件、凭据文件及 epoch。');
++  }
++  return config;
++}
++
++const noopClient: ResponseClient = {
++  async respond(request) {
++    const response = createResponse('noop-' + randomUUID(), request);
++    response.status = 'completed';
++    const origin = { instance: 'yuyu-core', module: 'yuyu-core', model: 'none', compatibilityDomain: 'yuyu-core' };
++    return { response, origin, attempts: [{
++      id: response.id, generationId: response.id, ordinal: 0, origin, startedAt: new Date().toISOString(),
++      elapsedMs: 0, requestId: null, responseId: response.id, outcome: 'completed', status: null,
++      serviceTier: null, meters: unknownMeters(), charges: [],
++    }] };
++  },
++};
++let registered = false;
++
++export function createYuyuBot({ connection, home, repo, assembly = {}, headless = false }: {
++  connection: CoreConnection;
++  home: string;
++  repo: string;
++  assembly?: DesktopPetAssembly;
++  headless?: boolean;
++}) {
++  const deployment = join(home, 'companion-yuyu');
++  if (!registered) {
++    registerProviderModules([{ id: 'yuyu-core', title: '羽羽 Core', reasoningTiers: [], serviceTiers: [], create: () => ({ client: noopClient }) }]);
++    registered = true;
++  }
++  mkdirSync(deployment, { recursive: true });
++  let pet: DesktopPetWorld | null = null;
++  const bridge = new YuyuBridge(connection, join(deployment, 'bridge-state.json'), () => pet && {
++    present: (reply, report, authorize) => pet?.presentExternal(reply, report, authorize),
++    cancel: (id) => pet?.cancelExternal(id),
++    status: (online) => pet?.externalStatus(online),
++    rejected: () => pet?.externalRejected(),
++  });
++  const desktop = desktopPetDefinition({
++    ...assembly,
++    botName: () => '羽羽',
++    onCreate: (world) => { pet = world; assembly.onCreate?.(world); },
++    externalBrain: { interrupt: () => bridge.interrupt() },
++  });
++  const base: BotDefinition<CoreConfig> = {
++    id: 'yuyu-core',
++    declares: [desktop.id],
++    defaults: () => ({
++      ...structuredClone(CORE_DEFAULTS), displayName: '羽羽',
++      paths: { memory: 'unused-memory', data: 'data' },
++      web: { ...CORE_DEFAULTS.web, port: 0, theme: 'mint' },
++    }),
++    build: (loaded) => {
++      const persona: Persona = {
++        memoryDir: loaded.memoryDir,
++        blobs: { put() { throw new Error('羽羽外部模式不支持本机记忆附件'); }, get: () => null, list: () => [] },
++        systemSegments: async () => [],
++        attach() {},
++        declareSessions: () => [{
++          id: 'desktop-private', label: '羽羽', rounds: () => ({ soft: 1, hard: 1 }),
++          persistent: true, receivesEvents: true, tools: () => [],
++        }],
++        onDelivery: ({ events }) => bridge.accept(events),
++      };
++      return {
++        persona,
++        llm: noopClient,
++        onStart: () => bridge.start(),
++        onStop: () => bridge.stop(),
++        webUi: { enabled: !headless },
++      };
++    },
++  };
++  const definition = withWorlds(base, [desktop] as WorldDefinition<WorldSection>[]);
++  const loaded = loadDeployment(definition, deployment, repo);
++  const petConfig = (loaded.config as CoreConfig & { worlds: Record<string, { cua: { enabled: boolean } }> }).worlds[desktop.id];
++  petConfig.cua.enabled = false;
++  // External mode's deployment owns its own settings, provider state and Cortico event log.
++  loaded.config.activeProvider = 'yuyu-core';
++  loaded.config.providers = { 'yuyu-core': { kind: 'yuyu-core', baseUrl: '', spec: { model: 'none', thinking: false } } };
++  loaded.config.paths.memory = 'unused-memory';
++  loaded.config.paths.data = 'data';
++  loaded.memoryDir = join(deployment, 'unused-memory');
++  loaded.dataDir = join(deployment, 'data');
++  const extensions = {
++    dir: join(deployment, 'unused-extensions'), records: [], worlds: [], providers: [],
++    webUiAssets: bundledWebUiAssets([{ id: desktop.id, packageName: 'cortico-world-desktop-pet' }]),
++  };
++  const bot = createBot(loaded, definition, { extensions });
++  return { bot, bridge, loaded, getPet: () => pet };
++}
+diff --git a/core/yuyu-bridge/client.ts b/core/yuyu-bridge/client.ts
+new file mode 100644
+index 0000000..3fe5230
+--- /dev/null
++++ b/core/yuyu-bridge/client.ts
+@@ -0,0 +1,281 @@
++import { readFileSync } from 'node:fs';
++import type { EventEnvelope } from 'cortico/core/types.ts';
++import { writeState } from '../state-file.ts';
++
++export type Effect = 'bubble' | 'speech' | 'expression';
++export type Outcome = 'completed' | 'failed' | 'unknown' | 'cancelled';
++
++export interface Reply {
++  cursor: number;
++  turnId: string;
++  actionId: string;
++  channel: 'coopanion';
++  type: 'reply.final';
++  text: string;
++  presentation: { expression: 'neutral' | 'happy' | 'sad' | 'surprised'; speak: boolean };
++  expiresAt: string;
++}
++
++export interface Presenter {
++  present(reply: Reply, report: (effect: Effect, status: Outcome) => void, authorize: () => Promise<boolean>): void;
++  cancel(actionId: string): void;
++  status(online: boolean): void;
++  rejected(): void;
++}
++
++export interface CoreConnection {
++  discoveryFile: string;
++  tokenFile: string;
++  epoch: string;
++}
++
++class CoreRequestFailure extends Error {
++  constructor(readonly status: number) { super('羽羽 Core HTTP ' + status); }
++}
++
++type Input = {
++  protocolVersion: 1;
++  eventId: string;
++  channel: 'coopanion';
++  epoch: string;
++  conversationId: 'desktop-private';
++  type: 'user.text' | 'user.transcript';
++  occurredAt: string;
++  payload: { text: string };
++};
++type Turn = { event?: Input; turnId?: string; attempted?: boolean; cancelled?: boolean };
++type Receipt = { actionId: string; effect: Effect; status: Outcome };
++type Delivery = { actionId: string; turnId: string; effects: Partial<Record<Effect, Outcome | 'started'>> };
++type State = {
++  epoch: string; eventCursor: number; streamCursor: number; turns: Turn[];
++  deliveries: Delivery[]; receipts: Receipt[];
++};
++
++function readJson(file: string): unknown {
++  return JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
++}
++
++function initialState(epoch: string): State {
++  return { epoch, eventCursor: 0, streamCursor: 0, turns: [], deliveries: [], receipts: [] };
++}
++
++export class YuyuBridge {
++  private state: State;
++  private timer: ReturnType<typeof setInterval> | undefined;
++  private busy: Promise<void> | undefined;
++  private online: boolean | undefined;
++  private latestActionId: string | undefined;
++  private stopped = false;
++
++  constructor(
++    private readonly connection: CoreConnection,
++    private readonly stateFile: string,
++    private readonly presenter: () => Presenter | null,
++  ) {
++    try {
++      this.state = readJson(stateFile) as State;
++    } catch (error) {
++      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
++      this.state = initialState(connection.epoch);
++    }
++    if (this.state.epoch !== connection.epoch) throw new Error('羽羽 Core 的 epoch 与桌宠状态不符，请检查绑定配置。');
++  }
++
++  private recoverPresentations(): void {
++    for (const delivery of [...this.state.deliveries]) {
++      for (const [effect, status] of Object.entries(delivery.effects) as Array<[Effect, Outcome | 'started']>) {
++        if (status === 'started') this.finish(delivery.actionId, effect, 'unknown');
++      }
++    }
++  }
++
++  private save(): void {
++    writeState(this.stateFile, JSON.stringify(this.state));
++  }
++
++  private async request<T>(path: string, payload?: object): Promise<T> {
++    const discovery = readJson(this.connection.discoveryFile) as { endpoint?: string; protocolVersion?: number };
++    if (discovery.protocolVersion !== 1 || !/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/.test(discovery.endpoint ?? '')) {
++      throw new Error('羽羽 Core 发现文件无效。');
++    }
++    const token = readFileSync(this.connection.tokenFile, 'utf8').trim();
++    if (!token) throw new Error('羽羽 Core 桌宠凭据缺失。');
++    const response = await fetch(discovery.endpoint + path, {
++      method: payload === undefined ? 'GET' : 'POST',
++      headers: { authorization: 'Bearer ' + token, ...(payload === undefined ? {} : { 'content-type': 'application/json' }) },
++      body: payload === undefined ? undefined : JSON.stringify(payload),
++      redirect: 'error',
++      signal: AbortSignal.timeout(3000),
++    });
++    if (!response.ok) throw new CoreRequestFailure(response.status);
++    return (response.status === 204 ? undefined : await response.json()) as T;
++  }
++
++  accept(events: readonly EventEnvelope[]): void {
++    for (const event of events) {
++      if (event.cursor <= this.state.eventCursor || event.source !== 'desktop-pet' ||
++          !['desktop-pet.message', 'desktop-pet.speech'].includes(event.type) || typeof event.meta?.text !== 'string') continue;
++      const text = event.meta.text.trim();
++      if (!text) continue;
++      this.interrupt();
++      this.state.turns.push({ event: {
++        protocolVersion: 1,
++        eventId: 'desktop-pet:' + event.cursor,
++        channel: 'coopanion',
++        epoch: this.connection.epoch,
++        conversationId: 'desktop-private',
++        type: event.type === 'desktop-pet.speech' ? 'user.transcript' : 'user.text',
++        occurredAt: event.ts,
++        payload: { text: [...text].slice(0, 4000).join('') },
++      } });
++      this.state.eventCursor = event.cursor;
++      this.save();
++    }
++    this.kick();
++  }
++
++  interrupt(): void {
++    for (const turn of this.state.turns) turn.cancelled = true;
++    this.state.turns = this.state.turns.filter((turn) => turn.attempted || turn.turnId);
++    this.save();
++    for (const delivery of [...this.state.deliveries]) this.presenter()?.cancel(delivery.actionId);
++    if (this.latestActionId) this.presenter()?.cancel(this.latestActionId);
++    this.latestActionId = undefined;
++    this.kick();
++  }
++
++  private finish(actionId: string, effect: Effect, status: Outcome): void {
++    const delivery = this.state.deliveries.find((item) => item.actionId === actionId);
++    if (delivery?.effects[effect] !== 'started') return;
++    delivery.effects[effect] = status;
++    this.state.receipts.push({ actionId, effect, status });
++    if (!Object.values(delivery.effects).includes('started')) {
++      this.state.deliveries = this.state.deliveries.filter((item) => item !== delivery);
++    }
++    this.save();
++  }
++
++  private apply(reply: Reply): void {
++    if (reply.cursor <= this.state.streamCursor) return;
++    const turn = this.state.turns.find((item) => item.turnId === reply.turnId);
++    this.state.streamCursor = reply.cursor;
++    this.state.turns = this.state.turns.filter((item) => item !== turn);
++    const presenter = this.presenter();
++    if (!turn || turn.cancelled || Date.parse(reply.expiresAt) <= Date.now() || !presenter) {
++      this.save();
++      return;
++    }
++    const effects: Delivery['effects'] = { bubble: 'started' };
++    if (reply.presentation.speak) effects.speech = 'started';
++    if (reply.presentation.expression !== 'neutral') effects.expression = 'started';
++    this.state.deliveries.push({ actionId: reply.actionId, turnId: reply.turnId, effects });
++    this.save();
++    this.latestActionId = reply.actionId;
++    presenter.present(reply, (effect, status) => this.finish(reply.actionId, effect, status), () => this.authorize(reply));
++  }
++
++  private async authorize(reply: Reply): Promise<boolean> {
++    const current = () => !this.stopped && this.latestActionId === reply.actionId && Date.parse(reply.expiresAt) > Date.now();
++    if (!current()) return false;
++    try {
++      const stream = await this.request<{ actions: Reply[] }>('/v1/stream?cursor=' + (reply.cursor - 1));
++      return current() && stream.actions.some((action) => action.actionId === reply.actionId);
++    } catch {
++      this.setOnline(false);
++      return false;
++    }
++  }
++
++  private async tick(): Promise<void> {
++    const health = await this.request<{ state: string }>('/v1/health');
++    if (health.state !== 'ready' && health.state !== 'degraded') {
++      this.setOnline(false);
++      return;
++    }
++    for (const turn of [...this.state.turns]) {
++      if (this.stopped) return;
++      if (!this.state.turns.includes(turn)) continue;
++      if (!turn.turnId) {
++        if (!turn.event) throw new Error('缺少尚未接纳的桌宠事件');
++        if (!turn.attempted && Date.now() - Date.parse(turn.event.occurredAt) > 120_000) {
++          this.state.turns = this.state.turns.filter((item) => item !== turn);
++          this.save();
++          this.presenter()?.rejected();
++          continue;
++        }
++        turn.attempted = true;
++        this.save();
++        try {
++          const ack = await this.request<{ turnId: string }>('/v1/events', turn.event);
++          turn.turnId = ack.turnId;
++        } catch (error) {
++          if (!(error instanceof CoreRequestFailure) || ![400, 409, 413, 422].includes(error.status)) throw error;
++          this.state.turns = this.state.turns.filter((item) => item !== turn);
++          this.save();
++          this.presenter()?.rejected();
++          continue;
++        }
++        delete turn.event;
++        this.save();
++      }
++      if (turn.cancelled) {
++        try {
++          await this.request('/v1/turns/' + encodeURIComponent(turn.turnId) + '/cancel', {});
++        } catch (error) {
++          if (!(error instanceof CoreRequestFailure) || error.status !== 404) throw error;
++        }
++        this.state.turns = this.state.turns.filter((item) => item !== turn);
++        this.save();
++      }
++    }
++    if (this.stopped) return;
++    const stream = await this.request<{ cursor: number; actions: Reply[] }>('/v1/stream?cursor=' + this.state.streamCursor);
++    if (this.stopped) return;
++    if (this.state.turns.some((turn) => turn.cancelled)) return;
++    for (const action of stream.actions) this.apply(action);
++    if (stream.cursor > this.state.streamCursor) {
++      this.state.streamCursor = stream.cursor;
++      this.save();
++    }
++    for (const receipt of [...this.state.receipts]) {
++      if (this.stopped) return;
++      try {
++        await this.request('/v1/receipts', receipt);
++      } catch (error) {
++        if (!(error instanceof CoreRequestFailure) || ![404, 409].includes(error.status)) throw error;
++      }
++      this.state.receipts = this.state.receipts.filter((item) => item !== receipt);
++      this.save();
++    }
++    this.setOnline(true);
++  }
++
++  private setOnline(online: boolean): void {
++    if (online === this.online) return;
++    this.online = online;
++    this.presenter()?.status(online);
++    if (!online) {
++      for (const delivery of [...this.state.deliveries]) this.presenter()?.cancel(delivery.actionId);
++      if (this.latestActionId) this.presenter()?.cancel(this.latestActionId);
++      this.latestActionId = undefined;
++    }
++  }
++
++  private kick(): void {
++    if (this.busy || !this.timer || this.stopped) return;
++    this.busy = this.tick().catch(() => this.setOnline(false)).finally(() => { this.busy = undefined; });
++  }
++
++  start(): void {
++    if (this.timer || this.stopped) return;
++    this.recoverPresentations();
++    this.timer = setInterval(() => this.kick(), 250);
++    this.kick();
++  }
++
++  async stop(): Promise<void> {
++    this.stopped = true;
++    clearInterval(this.timer);
++    await this.busy;
++  }
++}
+diff --git a/packages/cortico-world-desktop-pet/src/definition.ts b/packages/cortico-world-desktop-pet/src/definition.ts
+index 5603c7a..42183b6 100644
+--- a/packages/cortico-world-desktop-pet/src/definition.ts
++++ b/packages/cortico-world-desktop-pet/src/definition.ts
+@@ -3,7 +3,7 @@ import type { Language } from 'cortico/core/language.ts';
+ import { runtimesRoot, modelsRoot } from 'cortico/paths.ts';
+ import { describeTools, type WorldDefinition, type WorldDescribe } from 'cortico/world.ts';
+ import { DESKTOP_PET_DEFAULTS, DESKTOP_PET_ID, DESKTOP_PET_SECRETS, type DesktopPetConfigSection, type PetSkin } from './config.ts';
+-import { DesktopPetWorld, modelsDirFor, type PetBotControls } from './world.ts';
++import { DesktopPetWorld, modelsDirFor, type DesktopPetWorldOptions, type PetBotControls } from './world.ts';
+ import type { DescribeTool } from './status.ts';
+ import type { ModelLanguage } from './model-text.ts';
+ import type { Answer } from './cua/engine-ipc.ts';
+@@ -68,6 +68,7 @@ const DESCRIBE: WorldDescribe = {
+ };
+ 
+ export interface DesktopPetAssembly {
++  externalBrain?: DesktopPetWorldOptions['externalBrain'];
+   /** The bot's name as it is now, read at each use, so a rename needs no restart; the name at mount (`ctx.botName`) when absent. */
+   botName?(): string;
+   /** Run controls for the menu header; see `PetBotControls`. */
+@@ -124,6 +125,7 @@ export function desktopPetDefinition(assembly: DesktopPetAssembly = {}): WorldDe
+         replyLanguage: () => assembly.replyLanguage?.() ?? null,
+         language: () => assembly.language?.() ?? 'zh',
+         onCuaAnswer: (answer) => assembly.onCuaAnswer?.(answer),
++        externalBrain: assembly.externalBrain,
+       });
+       assembly.onCreate?.(world);
+       return world;
+diff --git a/packages/cortico-world-desktop-pet/src/world.ts b/packages/cortico-world-desktop-pet/src/world.ts
+index fd73c46..434b8d2 100644
+--- a/packages/cortico-world-desktop-pet/src/world.ts
++++ b/packages/cortico-world-desktop-pet/src/world.ts
+@@ -200,7 +200,12 @@ export interface PetDialogHandle {
+  */
+ export type ConfirmResult = 'yes' | 'always' | 'no' | 'dismissed' | 'timeout' | 'unavailable';
+ 
++type ExternalEffect = 'bubble' | 'speech' | 'expression';
++type ExternalOutcome = 'completed' | 'failed' | 'unknown' | 'cancelled';
++type ExternalAction = { actionId: string; text: string; expiresAt: string; presentation: { expression: string; speak: boolean } };
++
+ export interface DesktopPetWorldOptions {
++  externalBrain?: { interrupt(): void };
+   cfg: DesktopPetConfigSection;
+   timezone: string;
+   persist: (patch: DeepPartial<DesktopPetConfigSection>) => void;
+@@ -337,6 +342,16 @@ export class DesktopPetWorld implements World {
+   private log: Logger | null = null;
+   private readonly cfg: DesktopPetConfigSection;
+   private readonly server: PetServer;
++  private readonly externalActions = new Map<string, {
++    effects: Set<ExternalEffect>;
++    action: ExternalAction;
++    expression: string | null;
++    report(effect: ExternalEffect, status: ExternalOutcome): void;
++    authorize(): Promise<boolean>;
++    requested: boolean;
++    timer: ReturnType<typeof setTimeout>;
++  }>();
++  private externalOnline = false;
+   /** The syllables of the pet page's speech; its dictionaries load the first time a text needs them. */
+   private readonly speechText = new SpeechText(SPEECH_DATA, join(WEB_DIR, 'speech', 'zh.json'));
+   private windowHost: WindowHost | null = null;
+@@ -446,7 +461,12 @@ export class DesktopPetWorld implements World {
+       snapshot: () => this.snapshot(),
+       onPetMessage: (msg) => this.onPage(msg),
+       onAudio: (frame) => this.onAudio(frame),
+-      onPetConnect: () => { this.petHidden = false; this.bodyMissing = null; this.log?.info('桌宠页面已连接'); },
++      onPetConnect: () => {
++        this.petHidden = false;
++        this.bodyMissing = null;
++        this.log?.info('桌宠页面已连接');
++        if (this.opts.externalBrain) this.externalStatus(this.externalOnline);
++      },
+       onPetDisconnect: () => this.onPageGone(),
+       onSkin: (skin) => this.saveSkin(skin),
+       onPrefs: (prefs) => this.savePrefs(prefs),
+@@ -1076,6 +1096,22 @@ export class DesktopPetWorld implements World {
+ 
+   private onPage(msg: PageMessage): void {
+     switch (msg.t) {
++      case 'external-effect':
++        if (typeof msg.id === 'string' &&
++            (msg.effect === 'bubble' || msg.effect === 'speech' || msg.effect === 'expression') &&
++            (msg.status === 'completed' || msg.status === 'failed' || msg.status === 'cancelled')) {
++          this.finishExternal(msg.id, msg.effect, msg.status);
++        }
++        return;
++      case 'external-ready':
++        if (typeof msg.id === 'string') void this.authorizeExternal(msg.id);
++        return;
++      case 'external-discard':
++        if (typeof msg.id === 'string') {
++          const action = this.externalActions.get(msg.id);
++          if (action) for (const effect of action.effects) this.finishExternal(msg.id, effect, 'cancelled');
++        }
++        return;
+       case 'figure': return this.onFigure(msg);
+       case 'hello': {
+         const s = msg.screen as { w?: unknown; h?: unknown } | undefined;
+@@ -1106,6 +1142,7 @@ export class DesktopPetWorld implements World {
+         const images = parseChatImages(msg.images, this.userName, petText(this.appLanguage).chat, this.t);
+         if (!images.ok) { this.log?.warn(`打字框发来的图片没有收下:${images.reason}`); return; }
+         if (!text && images.blobs.length === 0) return;
++        if (this.opts.externalBrain) this.opts.externalBrain.interrupt();
+         void this.push('desktop-pet.message', 'desktop-pet.text', this.t.typed(this.userName, text), 'preempt',
+           { meta: { via: 'bubble', text }, ...(images.blobs.length ? { blobs: images.blobs } : {}) });
+         return;
+@@ -1230,6 +1267,9 @@ export class DesktopPetWorld implements World {
+ 
+   private onPageGone(): void {
+     this.log?.info('桌宠页面断开');
++    for (const [id, action] of this.externalActions) {
++      for (const effect of action.effects) this.finishExternal(id, effect, 'unknown');
++    }
+     for (const [id, d] of this.dialogs) { d({ unavailable: true }); this.dialogs.delete(id); }
+     for (const [id, w] of this.walks) { clearTimeout(w.timer); w.resolve(this.t.walkWindowGone); this.walks.delete(id); }
+     for (const [id, c] of this.confirms) { clearTimeout(c.timer); c.resolve('unavailable'); this.confirms.delete(id); }
+@@ -1516,6 +1556,7 @@ export class DesktopPetWorld implements World {
+     if (!on) this.releaseMicSoon();
+     if (!this.cfg.asr.enabled || !this.micWanted()) return;
+     if (on) {
++      this.opts.externalBrain?.interrupt();
+       this.listenOpen = true;
+       // the microphone opens only now: the first frame that reaches the World starts the listening (onAudio)
+       if (this.micOnPress()) this.setMicHeld(true);
+@@ -1584,7 +1625,10 @@ export class DesktopPetWorld implements World {
+     if (open) for (const u of this.segmenter.push(frame)) this.enqueue(u);
+     this.level = open ? this.segmenter.level : rmsDb(frame);
+     const speaking = open && this.segmenter.active;
+-    if (speaking && !this.wasSpeaking) this.server.sendPet({ t: 'listen', phase: 'start' });
++    if (speaking && !this.wasSpeaking) {
++      if (this.cfg.asr.mic.mode === 'always') this.opts.externalBrain?.interrupt();
++      this.server.sendPet({ t: 'listen', phase: 'start' });
++    }
+     this.wasSpeaking = speaking;
+     const now = Date.now();
+     if (now - this.lastLevelAt >= 100) {
+@@ -1726,6 +1770,7 @@ export class DesktopPetWorld implements World {
+   /* ---------- tools ---------- */
+ 
+   tools(): ToolDef[] {
++    if (this.opts.externalBrain) return [];
+     const handlers: Record<string, ToolDef['handler']> = {
+       pet_say: (args) => this.say(args),
+       pet_ask: (args) => this.askUser(args),
+@@ -1740,6 +1785,67 @@ export class DesktopPetWorld implements World {
+     return this.cuaCanOpen ? [...own, ...CUA_OFF_TOOL_DECLS.map((decl) => ({ ...decl, handler: handlers[decl.name] }))] : own;
+   }
+ 
++  externalStatus(online: boolean): void {
++    this.externalOnline = online;
++    this.server.sendPet({ t: 'external-status', online });
++  }
++
++  externalRejected(): void {
++    this.server.sendPet({ t: 'external-rejected' });
++  }
++
++  presentExternal(action: ExternalAction, report: (effect: ExternalEffect, status: ExternalOutcome) => void, authorize: () => Promise<boolean>): void {
++    const { actionId: id, presentation } = action;
++    const effects = new Set<ExternalEffect>(['bubble']);
++    if (presentation.speak) effects.add('speech');
++    if (presentation.expression !== 'neutral') effects.add('expression');
++    const expression = ['happy', 'sad', 'surprised'].includes(presentation.expression) &&
++      this.vocab().some((word) => word.id === presentation.expression && word.kind === 'expression') ? presentation.expression : null;
++    const timer = setTimeout(() => {
++      this.server.sendPet({ t: 'external-cancel', id });
++      for (const effect of effects) this.finishExternal(id, effect, 'unknown');
++    }, Math.min(60_000, Math.max(0, Date.parse(action.expiresAt) - Date.now())));
++    this.externalActions.set(id, { effects, action, expression, report, authorize, requested: false, timer });
++    if (effects.has('expression') && !expression) this.finishExternal(id, 'expression', 'failed');
++    if (effects.has('speech') && !this.cfg.speech.enabled) this.finishExternal(id, 'speech', 'failed');
++    if (this.petHidden || !this.server.sendPet({ t: 'external-offer', id, expiresAt: action.expiresAt })) {
++      for (const effect of effects) this.finishExternal(id, effect, 'failed');
++    }
++  }
++
++  private async authorizeExternal(id: string): Promise<void> {
++    const action = this.externalActions.get(id);
++    if (!action || action.requested) return;
++    action.requested = true;
++    const allowed = await action.authorize();
++    if (this.externalActions.get(id) !== action) return;
++    if (allowed && !this.petHidden && this.server.sendPet({
++      t: 'external-reply', id, text: action.action.text, expression: action.expression, speak: action.effects.has('speech'),
++    })) return;
++    this.cancelExternal(id);
++  }
++
++  cancelExternal(id: string): void {
++    const action = this.externalActions.get(id);
++    if (!this.server.sendPet({ t: 'external-cancel', id }) && action) {
++      for (const effect of action.effects) this.finishExternal(id, effect, 'unknown');
++    }
++  }
++
++  private finishExternal(id: string, effect: ExternalEffect, status: ExternalOutcome): void {
++    const action = this.externalActions.get(id);
++    if (!action?.effects.delete(effect)) return;
++    if (effect === 'bubble' && status === 'completed') {
++      const { text } = action.action;
++      void this.record({ kind: 'say', beats: [{ text }] }, text);
++    }
++    if (action.effects.size === 0) {
++      clearTimeout(action.timer);
++      this.externalActions.delete(id);
++    }
++    action.report(effect, status);
++  }
++
+   private notConnected(tool: string): ToolOutcome {
+     const w = this.windowHost?.state();
+     const detail = w && w.phase !== 'running' && w.detail ? w.detail : null;
+diff --git a/packages/cortico-world-desktop-pet/web/pet-app.js b/packages/cortico-world-desktop-pet/web/pet-app.js
+index 3b0334d..0b748d4 100644
+--- a/packages/cortico-world-desktop-pet/web/pet-app.js
++++ b/packages/cortico-world-desktop-pet/web/pet-app.js
+@@ -114,6 +114,7 @@ function connect() {
+     stopMic();
+     // the World gave up on these steps when the page went; it asks again once the page is back
+     dropDialogs();
++    dropExternal();
+     setStatus(null);
+     if (e.code === 4000 && !host) return;
+     setTimeout(connect, backoff);
+@@ -311,6 +312,37 @@ function onOrder(m) {
+     case 'hide': host?.hide?.(); break;
+     case 'type': openTyping(); break;
+     case 'say': dropAsks(); queue.push({ kind: 'say', id: m.id, beats: m.beats, i: -1 }); holdRoam(20); break;
++    case 'external-offer':
++      dropAsks();
++      queue.push({ kind: 'say', id: m.id, external: true, expiresAt: Date.parse(m.expiresAt), i: -1 });
++      holdRoam(20);
++      break;
++    case 'external-cancel': dropExternal(m.id); break;
++    case 'external-reply':
++      if (item?.external && item.id === m.id) {
++        Object.assign(item, { allowed: true, speak: m.speak, expression: m.expression, beats: [{ text: m.text }] });
++      }
++      break;
++    case 'external-status':
++    case 'external-rejected': {
++      let indicator = document.getElementById('external-core-status');
++      if (!indicator) {
++        indicator = document.createElement('output');
++        indicator.id = 'external-core-status';
++        indicator.style.cssText = 'position:fixed;left:12px;bottom:12px;padding:4px 8px;background:#33262c;color:#fff;border-radius:8px;z-index:100';
++        document.body.append(indicator);
++      }
++      const zh = language() === 'zh';
++      if (m.t === 'external-rejected') {
++        indicator.textContent = zh ? '羽羽 Core 未接纳这条消息，请重新发送' : 'Yuyu Core could not accept this message. Please send it again.';
++        indicator.hidden = false;
++        setTimeout(() => { if (indicator.textContent.includes(zh ? '未接纳' : 'accept')) indicator.hidden = true; }, 5000);
++      } else {
++        indicator.textContent = zh ? '羽羽 Core 离线，正在重连' : 'Yuyu Core offline. Reconnecting…';
++        indicator.hidden = m.online === true;
++      }
++      break;
++    }
+     case 'ask': dropAsks(); queue.push({ kind: 'ask', id: m.id, question: m.question, options: m.options || [], own: m.own !== false }); holdRoam(20); break;
+     case 'confirm': dropAsks(); queue.push({ kind: 'ask', confirm: true, id: m.id, question: m.question, options: m.options, own: false }); holdRoam(20); break;
+     case 'walk': walk(m); break;
+@@ -383,6 +415,20 @@ function stepActs() {
+ /* ---------- say / ask ---------- */
+ const queue = [];
+ let item = null;
++function externalEffect(it, effect, status) {
++  if (!it.external) return;
++  it.reported ??= new Set();
++  if (it.reported.has(effect)) return;
++  it.reported.add(effect);
++  send({ t: 'external-effect', id: it.id, effect, status });
++}
++
++function dropExternal(id) {
++  const matches = (it) => it?.external && (id === undefined || id === it.id);
++  const cancel = (it) => send({ t: 'external-discard', id: it.id });
++  for (let i = queue.length - 1; i >= 0; i--) if (matches(queue[i])) cancel(queue.splice(i, 1)[0]);
++  if (matches(item)) { cancel(item); closeBubble(); }
++}
+ /** Where typing pauses: sentence and clause marks, Latin and full-width (Chinese and Japanese share 。、). */
+ const PAUSE = /[,.!?;:…，。！？；：、]/, SILENT = /[\s,.!?;:…，。！？；：、「」『』()（）]/;
+ 
+@@ -402,6 +448,9 @@ function openBubble(kind, html) {
+   bubble.classList.add('pop');
+ }
+ function closeBubble() {
++  if (item?.external) {
++    send({ t: 'external-discard', id: item.id });
++  }
+   releaseKeys(item);
+   // a step taken off the bubble unanswered puts back the skin a card tried on
+   if (item?.kind === 'dialog') { talk.motion = null; takeOff(false); }
+@@ -469,14 +518,36 @@ function stepDialog(dt) {
+   const it = item;
+   if (!it) return;
+   if (it.kind === 'say') {
++    if (it.external && Date.now() >= it.expiresAt) { dropExternal(it.id); return; }
++    if (it.external && !it.allowed) {
++      if (!it.requested) {
++        it.requested = true;
++        send({ t: 'external-ready', id: it.id });
++      }
++      return;
++    }
+     if (it.i < 0 || it.beatDone) {
+       if (it.beatDone && pointedAt()) it.holdUntil += dt;
+       if (it.beatDone && T < it.holdUntil) return;
+       it.i++;
+       it.beatDone = false;
+-      if (it.i >= it.beats.length) { closeBubble(); return; }
++      if (it.i >= it.beats.length) {
++        if (it.external && it.speak) {
++          const outcome = speech.outcome;
++          if (outcome === null) { it.i--; it.beatDone = true; return; }
++          externalEffect(it, 'speech', outcome);
++        }
++        closeBubble();
++        return;
++      }
+       const b = it.beats[it.i];
+       let lead = 0;
++      if (it.external && it.expression) {
++        if (body && words.has(it.expression)) {
++          body.do(it.expression);
++          externalEffect(it, 'expression', 'completed');
++        } else externalEffect(it, 'expression', 'failed');
++      }
+       for (const a of b.actions || []) { acts.push(a); lead = .45; }
+       it.shown = 0; it.acc = 0; it.fired = 0; it.startAt = T + lead;
+       if (b.text) { openBubble('say', '<p class="b-text"></p>'); sfx.pop(); } else { bubble.hidden = true; }
+@@ -487,6 +558,7 @@ function stepDialog(dt) {
+     if (!b.text) { it.beatDone = true; it.holdUntil = T + .8 / prefs.bubbleSpeed; return; }
+     typeText(it, b.text, dt, b.anchors || []);
+     if (it.shown >= b.text.length && !it.beatDone) {
++      externalEffect(it, 'bubble', 'completed');
+       it.beatDone = true;
+       const last = it.i === it.beats.length - 1;
+       it.holdUntil = T + (last ? 1.6 + b.text.length * .07 : .9 + b.text.length * .03) / prefs.bubbleSpeed;
+@@ -503,16 +575,17 @@ function stepDialog(dt) {
+ function typeText(it, text, dt, anchors) {
+   const p = bubble.querySelector('.b-text');
+   if (!p || it.shown >= text.length) return;
+-  if (it.spoken !== text) { it.spoken = text; speech.begin(text); }
++  const allowSpeech = !it.external || it.speak;
++  if (allowSpeech && it.spoken !== text) { it.spoken = text; speech.begin(text); }
+   // with speech, each pause mark waits its own time, letters type faster, and the voice makes the sound;
+   // estimateSeconds in src/script.ts mirrors these steps, this rate and the holds in stepDialog
+-  const spoken = speech.active;
++  const spoken = allowSpeech && speech.active;
+   it.acc += dt * 20 * prefs.bubbleSpeed;
+   while (it.acc >= 1 && it.shown < text.length) {
+     const ch = text[it.shown++];
+     it.acc -= spoken ? textSteps(ch) : PAUSE.test(ch) ? 5 : 1;
+     if (spoken) speech.reveal(it.shown - 1);
+-    else if (!SILENT.test(ch)) { sfx.babble(ch); body?.talk(); }
++    else if (!it.external && !SILENT.test(ch)) { sfx.babble(ch); body?.talk(); }
+     while (it.fired < anchors.length && anchors[it.fired].at <= it.shown) acts.push(...anchors[it.fired++].actions);
+   }
+   if (it.marks?.length) p.innerHTML = marked(text, it.shown, it.marks);
+diff --git a/packages/cortico-world-desktop-pet/web/speech.js b/packages/cortico-world-desktop-pet/web/speech.js
+index 8681b16..d9d10dd 100644
+--- a/packages/cortico-world-desktop-pet/web/speech.js
++++ b/packages/cortico-world-desktop-pet/web/speech.js
+@@ -132,20 +132,23 @@ export function createSpeech(sfx, {
+     timers.add(timer);
+   }
+ 
+-  let asked = false;
++  let asked = false, request = 0, pending = false, played = false;
+   /** Asks the World for the units of the text being typed; the reveals waiting meanwhile are spoken once they come. */
+   function ask() {
+     if (asked || !text) return;
+     asked = true;
+     const t = text;
++    const id = ++request;
++    pending = true;
+     unitsOf(t).then((units) => {
+-      if (text !== t) return;
++      if (request !== id) return;
++      pending = false;
+       byAt = new Map();
+       for (const u of units) { if (!byAt.has(u.at)) byAt.set(u.at, []); byAt.get(u.at).push(u); }
+       const out = ready();
+       if (out) for (const i of waiting) speak(out, i);
+       waiting = [];
+-    }, (err) => { console.error('说话声没能拆成音节:', err); if (text === t) { byAt = new Map(); waiting = []; } });
++    }, (err) => { console.error('说话声没能拆成音节:', err); if (request === id) { pending = false; byAt = new Map(); waiting = []; } });
+   }
+ 
+   /** Character `i` reaches the voice: its pause mark, then the units it starts. */
+@@ -158,7 +161,7 @@ export function createSpeech(sfx, {
+       if (!bank.units.has(u.key)) continue;
+       const len = bank.units.get(u.key)[1] / (hz / bank.hz);
+       const t = clock.place(now, { weak: u.weak, final: u.pos >= u.of - 2 }, ups, len);
+-      if (t !== null) play(out, u, t);
++      if (t !== null) { played = true; play(out, u, t); }
+     }
+   }
+ 
+@@ -171,6 +174,7 @@ export function createSpeech(sfx, {
+     },
+     /** Whether the bubble types with speech's pauses and leaves the sound to it. */
+     get active() { return Boolean(ready()); },
++    get outcome() { return pending || playing.size ? null : played ? 'completed' : 'failed'; },
+     /** The bubble starts typing `t`: while speech is on, its units are asked for now, else at its first reveal. */
+     begin(t) {
+       if (t === text) return;
+@@ -186,6 +190,9 @@ export function createSpeech(sfx, {
+     },
+     /** Stops what is playing and what waits to play. */
+     stop() {
++      request++;
++      pending = false;
++      played = false;
+       for (const s of playing) { try { s.stop(); } catch { /* not started */ } }
+       playing.clear();
+       for (const t of timers) clearTimeout(t);
+diff --git a/tests/pet-status.test.js b/tests/pet-status.test.js
+index 38489b1..68902ad 100644
+--- a/tests/pet-status.test.js
++++ b/tests/pet-status.test.js
+@@ -12,28 +12,29 @@ const pages = [];
+ afterEach(() => { for (const p of pages.splice(0)) p.close(); });
+ 
+ /** Run the actual page with a quiet socket and body; the test advances the page's frame clock. */
+-function page({ host = false, hash = '' } = {}) {
++function page({ host = false, hash = '', voice } = {}) {
+   const dom = new JSDOM(html, { url: `http://127.0.0.1/pet${hash}`, runScripts: 'outside-only' });
+   const win = dom.window;
+   pages.push(win);
+   if (host) win.petHost = {};
+   const sockets = [];
++  const sent = [];
+   const bodyChanges = [];
+   const body = {
+     layout: { busy: false, facing: 1, cursor: '', bubble: { x: 500, y: 400 } },
+-    set: (change) => bodyChanges.push(change), cue() {}, talk() {},
++    set: (change) => bodyChanges.push(change), do: (word) => bodyChanges.push({ word }), cue() {}, talk() {},
+   };
+   win.requestAnimationFrame = () => 0;
+   win.WebSocket = class {
+     readyState = 1;
+     constructor(url) { this.url = new URL(url); sockets.push(this); }
+-    send() {}
++    send(message) { sent.push(JSON.parse(message)); }
+   };
+   win.deps = {
+     applyTheme: (theme) => { win.document.documentElement.dataset.theme = theme; }, clamp, f, ICONS, linked: (text, n) => linked(text, n, win.document),
+     COO_CSS, mini, normalizeSkin, skinCss,
+     createSfx: () => ({ unlock() {}, pop() {}, babble() {}, blub() {}, configure() {}, set() {}, setPan() {}, listenStart() {}, listenEnd() {}, select() {}, tick() {} }),
+-    createSpeech: () => ({ configure() {}, begin() {}, reveal() { return false; }, stop() {}, active: false }),
++    createSpeech: () => ({ configure() {}, begin() {}, reveal() { return false; }, stop() {}, active: false, ...voice }),
+     textSteps: () => 1,
+     loadBody: async () => body, body,
+     t, language: () => 'zh', useLanguage: async () => {},
+@@ -42,9 +43,38 @@ function page({ host = false, hash = '' } = {}) {
+     createMic: () => ({ start() {}, stop() {} }),
+   };
+   win.eval(`const { applyTheme, clamp, f, ICONS, linked, COO_CSS, mini, normalizeSkin, skinCss, createSfx, createSpeech, textSteps, loadBody, t, language, useLanguage, lightWall, dressFloor, modeButton, glowColor, setGlow, bindAppearance, announcePainted, createMic } = window.deps;\n${source}\nbody = window.deps.body; window.page = { onOrder, openInput, closeBubble, step: (dt) => { T += dt; stepDialog(dt); stepLines(); stepStatus(); layout(dt); }, interactive: () => bubble.matches(UI_SELECTOR), lines: () => lines, overUi: (el) => el.matches(UI_SELECTOR), REPLIED_FADE, UNANSWERED_FADE, MAX_LINES };`);
+-  return { ...win.page, bubble: win.document.querySelector('#bubble'), bodyChanges, doc: win.document, sockets, win };
++  return { ...win.page, bubble: win.document.querySelector('#bubble'), bodyChanges, doc: win.document, sockets, sent, win };
+ }
+ 
++describe('external replies', () => {
++  it('renders literal text, waits for speech outcome, and cancels a queued reply', async () => {
++    let began = 0, stopped = 0;
++    const voice = { begin() { began++; }, stop() { stopped++; }, outcome: null };
++    const p = page({ voice });
++    await expect.poll(() => p.sockets.length).toBe(1);
++    const expiresAt = new Date(Date.now() + 30_000).toISOString();
++    p.onOrder({ t: 'external-offer', id: 'show', expiresAt });
++    p.onOrder({ t: 'external-offer', id: 'queued', expiresAt });
++    p.onOrder({ t: 'external-cancel', id: 'queued' });
++    p.step(.01);
++    expect(p.sent).toContainEqual({ t: 'external-ready', id: 'show' });
++    expect(p.bubble.hidden).toBe(true);
++    p.onOrder({ t: 'external-reply', id: 'show', text: 'literal <happy>', speak: true });
++    p.step(.01); p.step(3);
++    expect(p.bubble.textContent).toBe('literal <happy>');
++    expect(began).toBe(1);
++    expect(p.sent).toContainEqual({ t: 'external-effect', id: 'show', effect: 'bubble', status: 'completed' });
++    p.step(5);
++    expect(p.sent).not.toContainEqual({ t: 'external-effect', id: 'show', effect: 'speech', status: 'completed' });
++    p.onOrder({ t: 'external-cancel', id: 'show' });
++    expect(stopped).toBe(1);
++    expect(p.sent).toContainEqual({ t: 'external-discard', id: 'show' });
++    expect(p.sent).toContainEqual({ t: 'external-discard', id: 'queued' });
++    p.step(5);
++    expect(p.bubble.hidden).toBe(true);
++  });
++});
++
+ describe('pet page connection', () => {
+   it('uses the launch credential and reconnects a replaced desktop window', async () => {
+     const p = page({ host: true, hash: '#key=launch-credential' });
+diff --git a/tests/yuyu-core-native.test.ts b/tests/yuyu-core-native.test.ts
+new file mode 100644
+index 0000000..9096b40
+--- /dev/null
++++ b/tests/yuyu-core-native.test.ts
+@@ -0,0 +1,43 @@
++import { mkdtempSync, readFileSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { WebSocket } from 'ws';
++import { expect, test } from 'vitest';
++import { createYuyuBot } from '../core/yuyu-bridge/assembly.ts';
++import type { CoreConnection } from '../core/yuyu-bridge/client.ts';
++
++const fixture = process.env.YUYU_NATIVE_CORE_FIXTURE;
++
++test.skipIf(!fixture)('offline DSH fixture through the Coopanion World', async () => {
++  const connection = JSON.parse(readFileSync(fixture!, 'utf8')) as CoreConnection;
++  const home = mkdtempSync(join(tmpdir(), 'coopanion-yuyu-native-'));
++  const { bot, getPet } = createYuyuBot({ connection, home, repo: process.cwd(), headless: true });
++  let socket: WebSocket | undefined;
++  try {
++    await bot.start();
++    const url = new URL(String(getPet()!.petState().url));
++    socket = new WebSocket('ws://' + url.host + '/socket?role=pet&host=tab');
++    const orders: Array<Record<string, unknown>> = [];
++    socket.on('message', (msg) => orders.push(JSON.parse(msg.toString())));
++    await new Promise<void>((resolve, reject) => { socket!.once('open', resolve); socket!.once('error', reject); });
++    const send = (body: object) => socket!.send(JSON.stringify(body));
++    const offer = () => orders.find((item) => item.t === 'external-offer');
++    const reply = () => orders.find((item) => item.t === 'external-reply');
++    await expect.poll(() => orders.some((item) => item.t === 'external-status' && item.online === true)).toBe(true);
++    send({ t: 'text', text: 'Offline Coopanion World fixture input' });
++    await expect.poll(() => offer()?.id).toBeTruthy();
++    send({ t: 'external-ready', id: offer()!.id });
++    await expect.poll(() => reply()).toMatchObject({ id: offer()!.id, text: expect.any(String) });
++    expect(String(reply()!.text).trim()).not.toBe('');
++    send({ t: 'external-effect', id: reply()!.id, effect: 'bubble', status: 'completed' });
++    const stateFile = join(home, 'companion-yuyu', 'bridge-state.json');
++    await expect.poll(() => {
++      const state = JSON.parse(readFileSync(stateFile, 'utf8'));
++      return [state.deliveries.length, state.receipts.length];
++    }).toEqual([0, 0]);
++    expect(orders.filter((item) => item.t === 'external-reply')).toHaveLength(1);
++  } finally {
++    socket?.terminate();
++    await bot.shutdown('test');
++  }
++});
+diff --git a/tests/yuyu-core.test.ts b/tests/yuyu-core.test.ts
+new file mode 100644
+index 0000000..cbc0e53
+--- /dev/null
++++ b/tests/yuyu-core.test.ts
+@@ -0,0 +1,149 @@
++import { createServer } from 'node:http';
++import type { AddressInfo } from 'node:net';
++import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { WebSocket } from 'ws';
++import { expect, test } from 'vitest';
++import { createYuyuBot } from '../core/yuyu-bridge/assembly.ts';
++import type { Reply } from '../core/yuyu-bridge/client.ts';
++
++test('desktop pet exchanges events and effect receipts with one remote Core', async () => {
++  const home = mkdtempSync(join(tmpdir(), 'coopanion-yuyu-'));
++  const builtin = join(home, 'companion', 'workspace');
++  mkdirSync(builtin, { recursive: true });
++  const partner = join(builtin, 'PARTNER.md');
++  writeFileSync(partner, 'fixture partner');
++  const deployment = join(home, 'companion-yuyu');
++  mkdirSync(deployment);
++  writeFileSync(join(deployment, 'config.json'), JSON.stringify({
++    worlds: { 'desktop-pet': {
++      port: 0, window: { enabled: false }, asr: { enabled: false }, speech: { enabled: true }, typeKey: { enabled: false },
++    } },
++  }));
++  const tokenFile = join(home, 'core.token');
++  const discoveryFile = join(home, 'core.json');
++  const token = 'fixture-token';
++  writeFileSync(tokenFile, token);
++  const seen: Array<{ eventId: string; type: string; payload: { text: string } }> = [];
++  const cancelled = new Set<string>();
++  const receipts: Array<{ actionId: string; effect: string; status: string }> = [];
++  const actions: Reply[] = [];
++  const hidden = new Set<string>();
++  let available = true;
++  const publish = (turnId: string, speak = false) => {
++    const cursor = actions.length + 1;
++    actions.push({ cursor, turnId, actionId: 'action-' + cursor, channel: 'coopanion', type: 'reply.final',
++      text: 'test reply <motion>', presentation: { expression: 'neutral', speak }, expiresAt: new Date(Date.now() + 30_000).toISOString() });
++  };
++  const core = createServer(async (req, res) => {
++    const json = (status: number, value?: unknown) => {
++      res.writeHead(status, { 'content-type': 'application/json' });
++      res.end(JSON.stringify(value));
++    };
++    if (!available) return json(503);
++    if (req.headers.authorization !== 'Bearer ' + token) return json(401);
++    const url = new URL(req.url!, 'http://localhost');
++    if (url.pathname === '/v1/stream') {
++      const cursor = Number(url.searchParams.get('cursor'));
++      return json(200, { cursor: Math.max(actions.length, cursor), actions: actions.filter((a) => a.cursor > cursor && !hidden.has(a.actionId)) });
++    }
++    if (url.pathname === '/v1/health') return json(200, { state: 'ready' });
++    const chunks: Buffer[] = [];
++    for await (const chunk of req) chunks.push(chunk);
++    const body = JSON.parse(Buffer.concat(chunks).toString());
++    if (url.pathname === '/v1/events') {
++      const old = seen.findIndex((item) => item.eventId === body.eventId);
++      if (old >= 0) return json(200, { turnId: 'turn-' + (old + 1), duplicate: true });
++      seen.push(body);
++      if (body.payload.text !== 'cancel before output') publish('turn-' + seen.length, body.type === 'user.transcript');
++      return json(202, { turnId: 'turn-' + seen.length, duplicate: false });
++    }
++    if (url.pathname.endsWith('/cancel')) {
++      cancelled.add(url.pathname.split('/')[3]);
++      return json(204);
++    }
++    if (url.pathname === '/v1/receipts') {
++      receipts.push(body);
++      return json(204);
++    }
++    return json(404);
++  });
++  await new Promise<void>((resolve) => core.listen(0, '127.0.0.1', resolve));
++  writeFileSync(discoveryFile, JSON.stringify({ protocolVersion: 1, generation: 'fixture', endpoint: 'http://127.0.0.1:' + (core.address() as AddressInfo).port }));
++  const { bot, bridge, getPet } = createYuyuBot({
++    connection: { discoveryFile, tokenFile, epoch: 'fixture-installation' }, home, repo: process.cwd(), headless: true,
++  });
++  let socket: WebSocket | undefined;
++  try {
++    await bot.start();
++    const pet = getPet()!;
++    expect(pet.tools()).toEqual([]);
++    const url = new URL(String(pet.petState().url));
++    socket = new WebSocket('ws://' + url.host + '/socket?role=pet&host=tab');
++    const orders: Array<Record<string, unknown>> = [];
++    socket.on('message', (msg) => orders.push(JSON.parse(msg.toString())));
++    await new Promise<void>((resolve, reject) => { socket!.once('open', resolve); socket!.once('error', reject); });
++    const send = (body: object) => socket!.send(JSON.stringify(body));
++    const offered = () => orders.filter((item) => item.t === 'external-offer');
++    const presented = () => orders.filter((item) => item.t === 'external-reply');
++    await expect.poll(() => orders.some((item) => item.t === 'external-status' && item.online === true)).toBe(true);
++    send({ t: 'text', text: 'fixture text' });
++    await expect.poll(() => offered().length).toBe(1);
++    expect(offered()[0]).not.toHaveProperty('text');
++    send({ t: 'external-ready', id: offered()[0].id });
++    await expect.poll(() => presented().length).toBe(1);
++    expect(seen[0]).toMatchObject({ eventId: expect.stringMatching(/^desktop-pet:\d+$/), type: 'user.text', payload: { text: 'fixture text' } });
++    expect(presented()[0]).toMatchObject({ text: 'test reply <motion>', speak: false, expression: null });
++    expect(receipts).toEqual([]);
++    send({ t: 'external-effect', id: presented()[0].id, effect: 'bubble', status: 'completed' });
++    await expect.poll(() => receipts.length).toBe(1);
++
++    send({ t: 'text', text: 'cancel before output' });
++    await expect.poll(() => seen.length).toBe(2);
++    bridge.interrupt();
++    await expect.poll(() => cancelled.has('turn-2')).toBe(true);
++    publish('turn-2');
++    await expect.poll(() => JSON.parse(readFileSync(join(deployment, 'bridge-state.json'), 'utf8')).streamCursor).toBe(2);
++    expect(presented()).toHaveLength(1);
++
++    available = false;
++    await expect.poll(() => orders.at(-1)).toMatchObject({ t: 'external-status', online: false });
++    send({ t: 'text', text: 'after reconnect' });
++    available = true;
++    await expect.poll(() => offered().length).toBe(2);
++    send({ t: 'external-ready', id: offered()[1].id });
++    await expect.poll(() => presented().length).toBe(2);
++    expect(seen.filter((item) => item.payload.text === 'after reconnect')).toHaveLength(1);
++    send({ t: 'external-effect', id: presented()[1].id, effect: 'bubble', status: 'completed' });
++    await expect.poll(() => receipts.length).toBe(2);
++
++    // Synthetic ASR output enters the real desktop pet packing and event path.
++    const voice = pet as unknown as { packer: { add(text: string): void }; committing: boolean; schedulePack(): void };
++    voice.packer.add('fixture transcript');
++    voice.committing = true;
++    voice.schedulePack();
++    await expect.poll(() => offered().length).toBe(3);
++    send({ t: 'external-ready', id: offered()[2].id });
++    await expect.poll(() => presented().length).toBe(3);
++    expect(seen[3]).toMatchObject({ type: 'user.transcript', payload: { text: 'fixture transcript' } });
++    expect(presented()[2]).toMatchObject({ speak: true });
++    send({ t: 'external-effect', id: presented()[2].id, effect: 'bubble', status: 'completed' });
++    send({ t: 'external-effect', id: presented()[2].id, effect: 'speech', status: 'completed' });
++    await expect.poll(() => receipts.length).toBe(4);
++
++    send({ t: 'text', text: 'authorization changes while queued' });
++    await expect.poll(() => offered().length).toBe(4);
++    hidden.add(String(offered()[3].id));
++    send({ t: 'external-ready', id: offered()[3].id });
++    await expect.poll(() => orders.some((item) => item.t === 'external-cancel' && item.id === offered()[3].id)).toBe(true);
++    expect(presented()).toHaveLength(3);
++    expect(readFileSync(partner, 'utf8')).toBe('fixture partner');
++    expect(new Set(seen.map((item) => item.eventId)).size).toBe(seen.length);
++  } finally {
++    socket?.terminate();
++    await bot.shutdown('test');
++    core.closeAllConnections();
++    await new Promise<void>((resolve) => core.close(() => resolve()));
++  }
++});

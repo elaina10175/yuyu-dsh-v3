@@ -1,0 +1,610 @@
+import {spawn} from 'node:child_process';
+import {randomBytes,createHash} from 'node:crypto';
+import {mkdir,readFile,writeFile} from 'node:fs/promises';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {Ledger} from '../delivery/ledger.js';
+import {ChatRegistry} from '../delivery/chat-registry.js';
+import {createTransportServer} from '../delivery/transport-server.js';
+import {NativeSessions} from '../harness/sessions.js';
+import {TextDispatcher} from '../harness/text-dispatcher.js';
+import {MemoryCoordinator} from '../memory/coordinator.js';
+import {createCore} from '../core/service.js';
+import {createMemoryAdmin} from '../core/memory-admin.js';
+import {WechatMemoryBoundary} from '../adapters/wechat/memory-boundary.js';
+import {MemoryEpisodes} from '../memory/episodes.js';
+import {LOADED_BUILD,diskBuild,transportFingerprint} from './build.js';
+import {createVision} from './vision.js';
+import {createWakeJudge} from '../harness/wake-judge.js';
+import {GroupObserver,normalizeGroupObserver} from '../harness/group-observer.js';
+import {streamDshText} from './dsh-models.js';
+import {createProactiveOutreach,permitsProactive} from '../harness/proactive-outreach.js';
+import {createBiliDynamics} from '../bili/bili-dynamics.js';
+import {createBiliShare} from '../bili/bili-share.js';
+import {
+  applyCapabilityConfig,
+  DEFAULT_BILI_BRIDGE,
+  DEFAULT_PROACTIVE,
+  DEFAULT_WEB_SEARCH,
+  normalizeBiliBridgeConfig,
+  normalizeClosureConfig,
+  normalizeCrossTalk,
+  normalizeGroupChat,
+  normalizeGroupPolicy,
+  normalizeLocalFilter,
+  normalizeMemorySharing,
+  normalizePrivateChatConfig,
+  normalizeProactiveConfig,
+  normalizeSessionRotation,
+  normalizeWebSearchConfig,
+  validateBridgeConfig,
+} from './config-schema.js';
+import {TelemetryTracker} from './telemetry.js';
+
+export {normalizeCrossTalk,normalizeMemorySharing,applyCapabilityConfig,validateBridgeConfig};
+export {DEFAULT_BILI_BRIDGE,DEFAULT_PROACTIVE,DEFAULT_WEB_SEARCH,normalizeBiliBridgeConfig,normalizeProactiveConfig,normalizeWebSearchConfig};
+export const configuredPeers=config=>config?[...config.peers,...(config.groups??[]),...(config.testGroup?[config.testGroup]:[])]:[];
+
+export function capabilitiesFromConfig(config){
+  if(!config)return null;
+  return{
+    groupMemory:{enabled:config.memoryGroupEnabled===true,contextTurns:config.memoryGroupContextTurns??12,
+      contextChars:config.memoryGroupContextChars??900,recallCharacters:config.memoryGroupRecallCharacters??240,
+      autoEpisode:config.memoryGroupAutoEpisode!==false,budgetChars:config.groupContextBudgetChars??1600,
+      mentionedTurns:config.memoryGroupMentionedContextTurns??12,activeTurns:config.memoryGroupActiveContextTurns??6,
+      mentionedRecallCharacters:config.memoryGroupMentionedRecallCharacters??0,dedupe:config.memoryGroupDedupeContext!==false},
+    crossTalk:normalizeCrossTalk(config.crossTalk??{}),
+    memorySharing:normalizeMemorySharing(config.memorySharing),
+    sessionRotation:normalizeSessionRotation(config.sessionRotation??{}),
+    privateChat:normalizePrivateChatConfig(config.privateChat),
+    webSearch:normalizeWebSearchConfig(config.webSearch),
+    biliBridge:normalizeBiliBridgeConfig(config.biliBridge),
+    proactive:normalizeProactiveConfig(config.proactive),
+    closure:normalizeClosureConfig(config.closure),
+    groupPolicy:normalizeGroupPolicy(config.groupPolicy),
+    localFilter:normalizeLocalFilter(config.localFilter),
+    groupObserver:normalizeGroupObserver(config.groupObserver),
+  };
+}
+
+// 子进程仅继承 Windows/本地 Python 运行所需环境，不继承模型服务凭据。
+export function workerEnvironment(env=process.env){
+  const names=new Set(['systemroot','windir','temp','tmp','userprofile','localappdata','appdata','programdata','programfiles','programfiles(x86)','commonprogramfiles','path','pathext','comspec']);
+  return {...Object.fromEntries(Object.entries(env).filter(([k])=>names.has(k.toLowerCase()))),PYTHONIOENCODING:'utf-8',PYTHONUTF8:'1',OPENBLAS_NUM_THREADS:'1',OMP_NUM_THREADS:'1',MKL_NUM_THREADS:'1'};
+}
+
+export async function readBridgeConfig(file){
+  try{return validateBridgeConfig(JSON.parse(await readFile(file,'utf8')));}catch(error){if(error.code==='ENOENT')return null;throw error;}
+}
+
+// 识图凭据不进插件包、不进 status.json：只从本机私有配置或其指向的 key 文件读。
+// 优先级按实测：settings.json 的 visionApiKey(49 位) 在 DashScope 上是 401，apiKey/keys.qwen(sk-ws-…) 才是有效工作区 key。
+export async function loadVision(config){
+  if(!config)return createVision({});
+  let apiKey=config.apiKey??'';
+  if(!apiKey&&config.apiKeyFile){
+    try{
+      const raw=JSON.parse(await readFile(config.apiKeyFile,'utf8'));
+      const candidate=raw?.vision?.apiKey??raw?.apiKey??raw?.keys?.qwen??raw?.visionApiKey;
+      if(typeof candidate==='string')apiKey=candidate;
+    }catch{}
+  }
+  return createVision({...config,apiKey});
+}
+
+// dev.79：两段式闸门的模型段复用识图那把 key（同一家 dashscope、同一个 baseUrl）；
+// 3.2.17：宿主机运行在 DSH 内且已接入 llm 服务时优先直连 DSH 已配置模型，离线单测时保留原有直连回退。
+export async function loadWakeJudge(config,visionConfig,ctx=null){
+  const judge=config?.groupChat?.wakeJudge??{};
+  const enabled=judge.mode==='rules+model';
+  if(!enabled)return null;
+  const llmRunner=ctx?.get?.('llm')?(req=>streamDshText(ctx,req)):null;
+  let apiKey=visionConfig?.apiKey??'';
+  const keyFile=visionConfig?.apiKeyFile;
+  if(!apiKey&&keyFile){
+    try{
+      const raw=JSON.parse(await readFile(keyFile,'utf8'));
+      const candidate=raw?.vision?.apiKey??raw?.apiKey??raw?.keys?.qwen??raw?.visionApiKey;
+      if(typeof candidate==='string')apiKey=candidate;
+    }catch{}
+  }
+  return createWakeJudge({
+    provider:judge.provider??'',
+    apiKey,
+    model:judge.model??'qwen3.8-flash',
+    baseUrl:judge.baseUrl??'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    timeoutMs:judge.timeoutMs??8000,
+    maxChars:judge.maxChars??80,
+    llmRunner,
+  });
+}
+
+export async function startBridge(ctx,workspace,config,{dataDir,ownerDir,spawnWorker=spawn,persona=null,core,identityAlign,proactiveServices}={}){
+  validateBridgeConfig(config);
+  // Standalone transport tests can own an isolated Core. The host injects its long-lived instance.
+  const ownsCore=!core;
+  core??=await createCore(ctx,{dataDir,config,persona,index:false});
+  try{return await startWechat(ctx,workspace,config,{dataDir,ownerDir,spawnWorker,core,ownsCore,identityAlign,proactiveServices});}
+  catch(error){if(ownsCore)await core.stop();throw error;}
+}
+
+async function startWechat(ctx,workspace,config,{dataDir,ownerDir,spawnWorker,core,ownsCore,identityAlign,proactiveServices}){
+  await mkdir(dataDir,{recursive:true});
+  const ledger=new Ledger(path.join(dataDir,'host.sqlite'));
+  ledger.requeueLeased();
+  const controller=new AbortController();
+  const sessions=new NativeSessions(ctx);
+  const groupSessions=new NativeSessions(ctx,{preset:'yuyu-v3-group-test'});
+  // 常规群会话以前只在配置里有 groups 时才建；自动发现模式下一个群都还没登记时
+  // 必须也能建，否则第一批发现的群消息会因为 !sessions 被判 ignored。
+  const regularGroupSessions=new NativeSessions(ctx,{preset:'yuyu-v3-group'});
+  const peers=configuredPeers(config);
+  // 聊天登记簿：配置里的 peers/groups 作种子，真实清单由 transport 自动发现补齐。
+  const registry=new ChatRegistry({ledger,accountId:config.accountId,generation:config.generation,seeds:peers});
+  const {store:memoryStore,persona,embedding,retrieval,indexer}=core;
+  const growth=core.growthFor(config);
+  const boundary=core.policy?new WechatMemoryBoundary({ledger,policy:core.policy,accountId:config.accountId,
+    generation:config.generation,transportFile:path.join(dataDir,'transport.sqlite')}):null;
+  const episodes=memoryStore&&!core.narrativeState?new MemoryEpisodes({store:memoryStore,ledger,peers,groups:config.groups??[],accountId:config.accountId,generation:config.generation,
+   config:{enabled:config.memoryAutoEpisode!==false,idleMs:(Number(config.memoryEpisodeIdleMinutes)||10)*60000,
+     groupEnabled:config.memoryGroupEnabled===true&&config.memoryGroupAutoEpisode===true,
+     // 自动发现出来的聊天不在启动 peers/groups 快照里，经历的准入必须问登记簿，
+     // 否则新聊天的已确认轮次永远结不成经历。
+     chatKnown:(chatType,chatId)=>registry.has(chatType,chatId),
+     // 名字解析走登记簿而不是启动时的 peers 快照：自动发现的群与成员也要有名字。
+     resolveName:(chatId,senderId)=>{
+       const chat=registry.get(chatId);
+       const known=chat?.members?.[senderId];
+       if(known)return known;
+       return registry.get(senderId)?.displayName??null;
+     }}}):null;
+  const memory=memoryStore?new MemoryCoordinator({store:memoryStore,ledger,sessions,workspace,accountId:config.accountId,generation:config.generation,signal:controller.signal,retrieval,growth,boundary}):null;
+  const admin=createMemoryAdmin({memoryStore,growth,registry,config,retrieval,memory,indexer,embedding,episodes});
+  const vision=await loadVision(config.vision);
+  const wakeJudge=await loadWakeJudge(config,config.vision,ctx);
+  const telemetry=new TelemetryTracker({file:path.join(dataDir,'telemetry.jsonl')});
+  const privateChat=normalizePrivateChatConfig(config.privateChat);
+  const closure=normalizeClosureConfig(config.closure);
+  const groupPolicy=normalizeGroupPolicy(config.groupPolicy);
+  const localFilter=normalizeLocalFilter(config.localFilter);
+  const groupChat=normalizeGroupChat(config.groupChat);
+  const groupObserverConfig=normalizeGroupObserver(config.groupObserver);
+  const groupCapture={
+    continuous:groupChat.continuous,
+    chance:groupChat.enabled&&!groupChat.quiet&&!(groupChat.continuous&&groupChat.wakeJudge?.mode==='rules+model')?groupChat.freeChatChance:0,
+    maxAgeMs:config.maxAgeMs??180_000,
+    mention:groupChat.continuous?12:Math.min(config.memoryGroupMentionedContextTurns??4,4),
+    sample:groupChat.continuous?12:Math.min(config.memoryGroupActiveContextTurns??3,3),
+  };
+  // 会话建好之后按聊天名命名：宿主只有 live 会话能改名，sessionController.rename
+  // 会先 resolveAgent 冷恢复，所以这条路径对新会话和旧会话都成立。
+  const renameSession=async(sessionId,title,signal)=>{
+    signal?.throwIfAborted?.();
+    await ctx.sessionController.rename({sessionId,title});
+  };
+  let transportReady=false;
+  const proactiveActive=()=>Boolean(proactiveServices&&transportReady&&!controller.signal.aborted&&proactiveServices.active());
+  const canSendProactive=event=>proactiveActive()&&permitsProactive(event,registry.get(event.chatId),
+    proactiveServices.config(),proactiveServices.biliConfig(),Date.now());
+  const dispatcher=new TextDispatcher({ledger,sessions,groupSessions,regularGroupSessions,workspace,...config,peers,registry,renameSession,signal:controller.signal,memory,vision,wakeJudge,persona,episodes,identityAlign,groupChat,groupObserverConfig,boundary,sparseGroupCapture:true,deferGroupContext:true,canDispatchProactive:canSendProactive,
+   requireGroupReplyFormat:true,groupToolReplies:true,privateToolReplies:privateChat.toolReplies,batchReplies:true,
+   closure,groupPolicy,localFilter,telemetry,
+   memoryGroup:config.memoryGroupEnabled===true,historyRecall:core.memoryBackend==='surfcore',
+   memoryGroupRecallCharacters:config.memoryGroupRecallCharacters??240,
+   groupContextTurns:config.memoryGroupEnabled===true?(config.memoryGroupContextTurns??12):0,
+   groupContextChars:groupChat.continuous?6000:(config.memoryGroupContextChars??900),
+   // dev.79：默认上下文从「2 条 / 0 条 / 1000 字」提到「12 / 6 / 1600」，代价是多几百字上下文，
+   // 换来的是她能看懂群里刚才在聊什么（实测旧默认只覆盖 11~15 个字，等于没给）。
+   groupContextBudgetChars:groupChat.continuous?6000:(config.groupContextBudgetChars??1600),
+   memoryGroupMentionedContextTurns:groupCapture.mention,
+   memoryGroupActiveContextTurns:groupCapture.sample});
+  let proactiveOutreach;
+  if(proactiveServices){
+    const {biliApi,biliFeed,biliConfig,config:proactiveConfig}=proactiveServices;
+    const dispatch=event=>dispatcher.dispatchProactive(event);
+    const biliDynamics=createBiliDynamics({dataDir,biliApi,config:biliConfig,dispatch,ledger,
+      enabled:()=>proactiveActive()&&proactiveConfig().enabled&&!proactiveConfig().paused&&biliConfig().enabled,
+      canTarget:peer=>permitsProactive({proactiveKind:'bili-dynamic',chatType:peer?.chatType},peer,proactiveConfig(),biliConfig(),Date.now()),
+      targets(){
+        const settings=biliConfig();
+        const owner=registry.list().find(peer=>peer.chatType==='private'&&peer.isMaster===true);
+        const groups=settings.dynamicsAllowedGroups.map(chatId=>{
+          const peer=registry.get(chatId);
+          return peer?.chatType==='group'?peer:{chatType:'group',chatId,replying:false};
+        });
+        return settings.dynamicsAllowOwnerPrivate&&owner?[owner,...groups]:groups;
+      }});
+    const binding={dataDir,ledger,accountId:config.accountId,generation:config.generation,dispatch};
+    const biliShare=createBiliShare({...binding,biliFeed,config:biliConfig});
+    proactiveOutreach=createProactiveOutreach({...binding,biliDynamics,biliShare,biliConfig,config:proactiveConfig,
+      chats:()=>registry.list(),active:proactiveActive,closureMaterial:(peer,options)=>dispatcher.proactiveClosure(peer,options),
+      threadFollowups:(peer,at)=>{
+        const destination=core.policy?.identity.wechatOwner({...config,chatId:peer.chatId});
+        return growth?.threadFollowups(destination,at)??[];
+      }});
+    await proactiveOutreach.load().catch(()=>{});
+  }
+  const summarizeRunner=ctx?.get?.('llm')?(req=>streamDshText(ctx,req)):null;
+  let triggerTick=()=>{};
+  const groupObserver=groupChat.continuous
+    ?new GroupObserver({
+      ledger,boundary,registry,accountId:config.accountId,generation:config.generation,maxAgeMs:config.maxAgeMs??180_000,
+      config:groupObserverConfig,groupGate:dispatcher.groupGate,groupAdmission:dispatcher.groupAdmission,wakeJudge,summarizeRunner,
+      growth,memoryStore,memoryGroupEnabled:config.memoryGroupEnabled===true,
+      resolveMemberName:(peer,senderId)=>dispatcher.memberName(peer,senderId),
+      isMasterSender:senderId=>dispatcher.isMasterSender(senderId),
+      isGroupQuiet:chatId=>dispatcher.isGroupQuietChat(chatId),
+      hasActiveClosure:(chatId,nowMs)=>{
+        const c=closure.enabled?ledger.getClosure(createHash('sha256').update(JSON.stringify([config.accountId,config.generation,'group',chatId])).digest('hex')):null;
+        return Boolean(c&&c.reopened_at==null&&Number(c.cooldown_until)>nowMs);
+      },
+      onWake:()=>triggerTick(),
+      signal:controller.signal,
+    })
+    :null;
+  dispatcher.setGroupObserver(groupObserver);
+  const token=randomBytes(32).toString('hex');
+  // 自动发现回填：把「登记了这个聊天」变成「一定有对应的 DSH 会话」。
+  // 串行跑，失败只记日志不重试风暴；下一次 timer 会自然重试。
+  let sessionSweep=Promise.resolve();
+  const ensureAllSessions=({includeGroups=false}={})=>{
+    sessionSweep=sessionSweep.then(async()=>{
+      if(stopping||controller.signal.aborted)return;
+      for(const chat of registry.list()){
+        if(chat.chatType==='group'&&!includeGroups)continue;
+        if(controller.signal.aborted)return;
+        const bindingKey=createHash('sha256').update(JSON.stringify([config.accountId,config.generation,chat.chatType,chat.chatId])).digest('hex');
+        if(ledger.db.prepare('SELECT 1 FROM conversation_bindings WHERE binding_key=?').get(bindingKey))continue;
+        try{await dispatcher.ensureSession(chat);}
+        catch(error){console.error('[yuyu] ensure session failed',chat.displayName,error?.message??error);continue;}
+      }
+    }).catch(error=>console.error('[yuyu] session sweep failed',error?.message??error));
+    return sessionSweep;
+  };
+  const onDiscover=async chats=>{
+    const result=registry.upsertDiscovered(chats);
+    if(memoryStore?.syncPersonNames){
+      try{
+        const privatePairs=[];
+        const groupPairs=[];
+        for(const chat of chats){
+          if(chat?.chatType==='private'&&typeof chat.displayName==='string'){
+            const name=chat.displayName.replace(/\s+/gu,' ').trim();
+            if(name&&name!==chat.chatId)privatePairs.push([chat.chatId,name]);
+          }
+          if(chat?.chatType==='group'&&chat.members&&typeof chat.members==='object'){
+            for(const [uid,label] of Object.entries(chat.members)){
+              if(typeof uid!=='string'||!uid||typeof label!=='string')continue;
+              const name=label.replace(/\s+/gu,' ').trim();
+              if(name&&name!==uid)groupPairs.push([uid,name]);
+            }
+          }
+        }
+        if(privatePairs.length)memoryStore.syncPersonNames(privatePairs,{overwrite:true});
+        if(groupPairs.length)memoryStore.syncPersonNames(groupPairs);
+      }catch(error){console.error('[yuyu] sync person names failed',error?.message??error);}
+    }
+    if(result.created||result.updated)ensureAllSessions();
+    return result;
+  };
+  // 一次性迁移（v4→v5）：老版本是「两个固定白名单聊天」，用户要的是
+  // 「清空现在的会话重新加一遍」。升级后第一次启动时把旧绑定全部解绑、
+  // 旧会话归档（宿主没有 delete，归档是唯一可逆的隐藏手段），
+  // 随后 ensureAllSessions 按聊天名重建一套干净的。
+  const retireLegacySessions=async()=>{
+    const rows=ledger.clearBindings(config.accountId,config.generation);
+    if(!rows.length)return{unbound:0,archived:0};
+    const archived=[];
+    for(const row of rows){
+      try{ctx.workspaceRegistry.archiveSession(row.session_id,{stopActivity:true});archived.push(row.session_id);}
+      catch(error){console.error('[yuyu] archive legacy session failed',row.session_id,error?.message??error);}
+    }
+    return{unbound:rows.length,archived:archived.length};
+  };
+  let server;
+  const canRememberGroup=chatId=>{
+    const chat=registry.get(chatId);
+    return config.memoryGroupEnabled===true&&chat?.chatType==='group'&&chat.groupMode==='regular'&&chat.replying===true;
+  };
+  try{
+    core.dialogue?.importWechat(ledger,config,{canRememberGroup});
+    server=await createTransportServer({ledger,...config,token,registry,onDiscover,boundary,dialogue:core.dialogue,canSendProactive,
+      shareArchive:core.wechatShareArchive,groupAdmission:dispatcher.groupAdmission,canRememberGroup,pairGroupMemory:config.memoryGroupAutoEpisode===true,
+      pairPrivateMemory:config.memoryAutoEpisode!==false,
+      onDeliveryEvent:ev=>telemetry.record({type:'delivery',...ev})});
+  }catch(error){ledger.close();throw error;}
+  const spawnedAt=Date.now();
+  let state='starting',stateSince=spawnedAt,timer=null,observerTimer=null,proactiveTimer=null,startupTimer,active=Promise.resolve(),stopping=false,stopPromise,lastProblem=null,lastSnapshot,workerHealth=null,workerHello=null,healthTimer=null,statusWrittenAt=0;
+  const statusFile=path.join(dataDir,'status.json');
+  let statusWrites=Promise.resolve();
+  const ageSeconds=(stamp,now=Date.now())=>Number.isFinite(stamp)?Math.max(0,Math.round((now-stamp)/1000)):null;
+  const numberOrNull=value=>Number.isFinite(value)?Math.round(value):null;
+  const sanitizeHealth=item=>({
+    at:numberOrNull(item.at),readAttempts:numberOrNull(item.readAttempts),
+    lastReadOkAt:numberOrNull(item.lastReadOkAt),lastReadFailureAt:numberOrNull(item.lastReadFailureAt),
+    lastReadFailureCode:typeof item.lastReadFailureCode==='string'&&/^[a-zA-Z-]{1,40}$/.test(item.lastReadFailureCode)?item.lastReadFailureCode:null,
+    consecutiveReadFailures:numberOrNull(item.consecutiveReadFailures),
+    inboundUnacked:numberOrNull(item.inboundUnacked),oldestInboundAt:numberOrNull(item.oldestInboundAt)
+  });
+  // 握手允许两种形状：{build:{…}}（新）与把 build_info 摊平在顶层（dev.19 及更早）。
+  const sanitizeHello=item=>{
+    const raw=item.build&&typeof item.build==='object'?item.build:item;
+    const python=typeof raw.python==='string'?raw.python.slice(0,40):null;
+    const transportHash=typeof raw.transportHash==='string'&&/^[a-f0-9]{64}$/.test(raw.transportHash)?raw.transportHash:null;
+    return{
+      owner:item.owner&&typeof item.owner==='object'?{held:item.owner.held===true,acquiredAt:numberOrNull(item.owner.acquiredAt)}:null,
+      media:item.media&&typeof item.media==='object'?{enabled:item.media.enabled===true,keyReady:item.media.keyReady===true}:null,
+      build:python||transportHash?{python,transportHash,startedAt:numberOrNull(raw.startedAt)}:null
+    };
+  };
+  // 只读数据库派生积压；库已关闭时返回 null，不抛给面板。
+  const backlogSummary=()=>{
+    try{
+      const inbound=ledger.db.prepare("SELECT count(*) AS open, min(json_extract(payload,'$.sentAt')) AS oldest FROM inbox WHERE state IN ('received','processing')").get();
+      const outbound=ledger.db.prepare("SELECT count(*) AS open, min(json_extract(i.payload,'$.sentAt')) AS oldest FROM outbox AS o JOIN inbox AS i ON i.event_id=o.event_id WHERE o.status IN ('pending','leased','executing','unknown')").get();
+      return{inboundOpen:inbound.open,oldestInboundAgeSec:ageSeconds(inbound.oldest),outboundOpen:outbound.open,oldestOutboundAgeSec:ageSeconds(outbound.oldest)};
+    }catch{return null;}
+  };
+  // 最近异常（lastProblem）与当前健康分开：这里给的是「持续采集是否正常」的证据。
+  const healthSummary=()=>{
+    const at=Date.now();
+    return{
+      at,state,stateSince,stateAgeSec:ageSeconds(stateSince,at),
+      lastReadOkAt:workerHealth?.lastReadOkAt??null,lastReadOkAgeSec:ageSeconds(workerHealth?.lastReadOkAt??null,at),
+      lastReadFailureAt:workerHealth?.lastReadFailureAt??null,lastReadFailureCode:workerHealth?.lastReadFailureCode??null,
+      consecutiveReadFailures:workerHealth?.consecutiveReadFailures??null,readAttempts:workerHealth?.readAttempts??null,
+      backlog:backlogSummary(),
+      worker:{pid:child?.pid??null,alive:child?child.exitCode===null&&!stopping:false,startedAt:spawnedAt,uptimeSec:ageSeconds(spawnedAt,at)},
+      owner:workerHello?.owner??null
+    };
+  };
+  const buildSummary=()=>{
+    const disk=diskBuild(),transport=transportFingerprint(),worker=workerHello?.build??null;
+    return{loaded:LOADED_BUILD,disk,worker,media:workerHello?.media??null,transportDisk:{hash:transport.value,files:transport.files},
+      packageMatches:Boolean(LOADED_BUILD.version&&disk.version&&LOADED_BUILD.version===disk.version),
+      transportMatches:Boolean(transport.value&&worker?.transportHash&&transport.value===worker.transportHash)};
+  };
+  const writeStatus=()=>{
+    statusWrittenAt=Date.now();
+    let payload;
+    try{payload=JSON.stringify({version:1,state,at:new Date().toISOString(),mode:config.testGroup?'test-private-and-group':config.mode,lastProblem,health:healthSummary(),build:buildSummary()});}catch{return;}
+    statusWrites=statusWrites.then(async()=>{const pending=statusFile+'.pending';await writeFile(pending,payload,{mode:0o600});await (await import('node:fs/promises')).rename(pending,statusFile);}).catch(()=>{});
+  };
+  const record=value=>{
+    if(value!==state){state=value;stateSince=Date.now();}
+    if(value.startsWith('blocked')||['source-unavailable','worker-stopped','dispatcher-error','worker-start-failed','worker-start-timeout'].includes(value))lastProblem={code:value,at:new Date().toISOString()};
+    if(value==='confirmed')lastProblem=null;
+    writeStatus();
+  };
+  let child;
+  try{
+    child=spawnWorker(config.pythonPath,[fileURLToPath(new URL('../../transport/python/worker_main.py',import.meta.url))],{windowsHide:true,env:workerEnvironment(),stdio:['pipe','pipe','pipe']});
+  }catch(error){await server.close();ledger.close();throw error;}
+  let resolveExit;
+  const exited=new Promise(resolve=>{resolveExit=resolve;});
+  const pause=value=>{transportReady=false;server.pause();controller.abort();clearInterval(timer);clearInterval(observerTimer);clearInterval(proactiveTimer);record(value);};
+  child.on('error',()=>{clearTimeout(startupTimer);pause('worker-start-failed');resolveExit();});
+  child.on('exit',()=>{clearTimeout(startupTimer);if(!stopping)pause('worker-stopped');resolveExit();});
+  startupTimer=setTimeout(()=>{pause('worker-start-timeout');child.kill();},30000);startupTimer.unref();
+  // SDK 可能往 stdout 打诊断。只识别结构化状态，不转发正文、路径或堆栈。
+  let buffer='';
+  child.stdout.on('data',data=>{
+    buffer+=data.toString('utf8');
+    if(buffer.length>65536){pause('worker-output-limit');child.stdin.end();return;}
+    let end;
+    while((end=buffer.indexOf('\n'))>=0){
+      const line=buffer.slice(0,end);buffer=buffer.slice(end+1);
+      try{
+        const item=JSON.parse(line);
+        if(item.type==='health'){if(!stopping){workerHealth=sanitizeHealth(item);if(Date.now()-statusWrittenAt>1000)writeStatus();}continue;}
+        if(item.type==='hello'){if(!stopping)workerHello=sanitizeHello(item);continue;}
+        if(item.type!=='state'||typeof item.state!=='string'||!/^[a-zA-Z0-9:-]{1,80}$/.test(item.state))continue;
+        record(item.state);
+        if(item.state==='ready'&&!timer&&!controller.signal.aborted){
+          transportReady=true;
+          clearTimeout(startupTimer);
+          if(ownsCore)indexer?.start();
+          // v4→v5 的首次启动：先退休旧会话，再按聊天名重建。
+          // 只在迁移那一次跑；之后启动不再动用户已有的会话。
+          if(ledger.migratedFrom===4){
+              active=(async()=>{const retired=await retireLegacySessions();console.error('[yuyu] legacy sessions retired',retired);await ensureAllSessions();})()
+              .catch(error=>console.error('[yuyu] legacy retirement failed',error?.message??error));
+          }
+          const tick=()=>{if(dispatcher.busy)return;active=dispatcher.tick().catch(()=>{if(!stopping)pause('dispatcher-error');});};
+          triggerTick=tick;
+    tick();timer=setInterval(tick,250);timer.unref();
+          if(proactiveOutreach){
+            proactiveTimer=setInterval(()=>proactiveOutreach.tick(),15_000);
+            proactiveTimer.unref();
+          }
+          if(groupObserver){
+            const obsTick=()=>{if(!stopping&&!controller.signal.aborted)groupObserver.tick().catch(err=>console.error('[yuyu] group observer failed',err?.message??err));};
+    observerTimer=setInterval(obsTick,1000);observerTimer.unref();
+          }
+        }
+      }catch{}
+    }
+  });
+  const workerDiagnostics=[];
+  const pushStderrDiag=chunk=>{
+    const ascii=chunk.toString('utf8')
+      .replace(/[A-Za-z]:\\[^\s'"]+|\/(?:Users|home|tmp|var|opt|etc)\/[^\s'"]+/g,'<path>')
+      .replace(/wxid_[\w-]+|\d{6,}@chatroom/g,'<id>')
+      .replace(/[^\x20-\x7E\r\n]+/g,' ')
+      .split(/\r?\n/).map(line=>line.trim()).filter(Boolean);
+    const tail=ascii.find(line=>/(Error|Exception|Traceback|Failed|Timeout)/i.test(line))??ascii.at(-1);
+    if(!tail)return;
+    const summary=tail.slice(0,140);
+    const category=/Traceback|Error|Exception/i.test(summary)?'python-exception':'stderr';
+    workerDiagnostics.push({at:Date.now(),category,summary});
+    if(workerDiagnostics.length>10)workerDiagnostics.shift();
+  };
+  child.stderr.on('data',pushStderrDiag);
+  child.stdin.on('error',()=>{});
+  child.stdin.write(JSON.stringify({...config,groupCapture,dataDir,ownerDir,url:server.url,token})+'\n');
+  record('starting');
+  // 心跳：即使状态不变，也把最近读取成功时间与积压写进 status.json，便于外部诊断。
+  healthTimer=setInterval(()=>{if(!stopping)writeStatus();},10000);healthTimer.unref();
+  const recentDeliveries=ledger.db.prepare(`
+    SELECT substr(i.event_id,6,12) AS id,
+      json_extract(i.payload,'$.sentAt') AS sentAt,
+      json_extract(i.payload,'$.chatType') AS chatType,
+      i.state AS inbound,
+      (SELECT json_group_array(status) FROM outbox WHERE event_id=i.event_id) AS outbound
+    FROM inbox AS i
+    WHERE json_extract(i.payload,'$.accountId')=?
+      AND json_extract(i.payload,'$.generation')=?
+      AND (json_extract(i.payload,'$.chatType')||':'||json_extract(i.payload,'$.chatId')) IN (SELECT value FROM json_each(?))
+    ORDER BY i.rowid DESC LIMIT 15`);
+  const snapshot=({peersOnly=false}={})=>{
+    if(stopping)return{...lastSnapshot,state,lastProblem};
+    // 面板要的是「一个聊天一个会话」的全景：登记的聊天 + 它对应的会话。
+    const chats=registry.list({cached:peersOnly});
+    if(peersOnly)return{peers:chats};
+    const bindings=ledger.listBindings(config.accountId,config.generation);
+    const sessionOf=chatId=>bindings.find(row=>row.chat_id===chatId)?.session_id??null;
+    return{state,stateSince,lastProblem,memoryEnabled:!!memory,
+      // 焦点策略只读展示，不提供经面板修改的入口（改它等于改发送行为，需要独立契约）。
+      peers:chats.map(chat=>({name:chat.displayName,chatType:chat.chatType,focusPolicy:chat.focusPolicy??null,groupMode:chat.groupMode??null,
+        isMaster:chat.isMaster===true,replying:chat.replying,source:chat.source,sessionId:sessionOf(chat.chatId),chatId:chat.chatId,members:chat.members})),
+      health:healthSummary(),build:buildSummary(),
+      vision:{enabled:vision.settings.enabled,model:vision.settings.model,
+        maxPerTurn:vision.settings.maxPerTurn,cacheMinutes:vision.settings.cacheMinutes,
+        screenshotChars:vision.settings.screenshotChars,stats:{...vision.stats}},
+      inbound:ledger.db.prepare('SELECT state,count(*) count FROM inbox GROUP BY state').all(),outbound:ledger.db.prepare('SELECT status,count(*) count FROM outbox GROUP BY status').all(),
+      deliveries:recentDeliveries.all(config.accountId,config.generation,JSON.stringify(chats.map(chat=>chat.chatType+':'+chat.chatId)))
+        .map(row=>({...row,outbound:JSON.parse(row.outbound)})),
+      conversations:bindings.map(row=>({session_id:row.session_id,chat_id:row.chat_id,chat_type:row.chat_type})),
+      dispatcher:dispatcher.stats?.()??{},
+      telemetry:telemetry.summary(),
+      workerDiagnostics:workerDiagnostics.slice(),
+      // 面板编辑用的「配置值」：dispatcher.stats() 给的是生效值，群记忆关掉时条数会被压成 0，
+      // 不能让面板拿它回填，否则一开一关就把用户填的数字洗掉了。
+      capabilities:{...capabilitiesFromConfig(config),privateChat,closure,groupPolicy,localFilter},
+      memories:memoryStore?memoryStore.db.prepare('SELECT status,count(*) count FROM facts GROUP BY status').all():[],
+      memory:memoryStore?{diagnostics:memoryStore.diagnostics(),growth:admin.growthStats(),indexer:indexer?.status()??null,embedding:embedding?.status()??null,episodes:episodes?.status()??null,people:{count:Number(memoryStore.db.prepare('SELECT count(*) AS count FROM people').get()?.count??0),notes:Number(memoryStore.db.prepare('SELECT count(*) AS count FROM person_notes').get()?.count??0),entries:Number(memoryStore.db.prepare("SELECT count(*) AS count FROM growth_entries WHERE subject<>'__self__' AND stage IN ('candidate','stable')").get()?.count??0)}}:null,
+      persona:persona?.status?.()??null};
+  };
+  async function stop(){
+    if(stopPromise)return stopPromise;
+    stopPromise=(async()=>{
+      lastSnapshot=snapshot();stopping=true;clearTimeout(startupTimer);if(healthTimer)clearInterval(healthTimer);pause('stopping');
+      child.stdin.end(JSON.stringify({type:'stop'})+'\n');
+      let timeout;
+      const didExit=await Promise.race([exited.then(()=>true),new Promise(resolve=>{timeout=setTimeout(()=>resolve(false),5000);})]);
+      clearTimeout(timeout);
+      if(!didExit){child.kill();await exited;}
+      // 仅中断此运行时自己绑定的活跃会话；冷会话保持冷状态。
+      const rows=ledger.db.prepare('SELECT session_id FROM conversation_bindings WHERE account_id=? AND generation=?').all(config.accountId,config.generation);
+      for(const row of rows){
+        const agent=ctx.agents.get(row.session_id);
+        if(agent?.status==='running')await ctx.sessionController.cancel({sessionId:row.session_id});
+      }
+      await active;
+      await proactiveOutreach?.idle();
+      await groupObserver?.idle?.();
+      for(const row of rows){const agent=ctx.agents.get(row.session_id);if(agent){await agent.whenIdle();await ctx.sessions.flush(agent.session);}}
+      await server.close();ledger.close();if(ownsCore)await core.stop();record('stopped');await statusWrites;
+    })();
+    return stopPromise;
+  }
+  return {get state(){return state;},memoryEnabled:!!memory,snapshot,growthEnabled:!!growth,
+    proactiveStatus:()=>stopping?null:proactiveOutreach?.status()??null,
+    proactiveAdmin(op){
+      if(!proactiveActive()){
+        if(op.startsWith('preview'))return{ok:true,skipped:true,reason:'paused-or-disabled',targets:[],candidates:[]};
+        throw new Error('微信运行时暂停或未就绪');
+      }
+      return proactiveOutreach[op]();
+    },
+    notifyOwnerAlert(alert){
+      if(stopping||!proactiveActive()||!proactiveOutreach)return{ok:false,skipped:true,reason:'runtime-unavailable'};
+      return proactiveOutreach.notifyOwnerAlert(alert);
+    },
+    isOwnerSession(id){
+      if(stopping||!id)return false;
+      const row=ledger.db.prepare('SELECT chat_type,chat_id FROM conversation_bindings WHERE session_id=? AND account_id=? AND generation=?')
+        .get(id,config.accountId,config.generation);
+      return Boolean(row&&row.chat_type==='private'&&registry.get(row.chat_id)?.isMaster===true);
+    },
+    sessionKind(id){
+      if(stopping||!id)return null;
+      return ledger.db.prepare('SELECT chat_type FROM conversation_bindings WHERE session_id=? AND account_id=? AND generation=?')
+        .get(id,config.accountId,config.generation)?.chat_type??null;
+    },
+    groupRecent(sessionId,args){return dispatcher.groupRecent(sessionId,args);},
+    groupAction(sessionId,kind,args,call,signal){return dispatcher.groupAction(sessionId,kind,args,call,signal);},
+    privatePrompt(sessionId){return dispatcher.privatePrompt(sessionId);},
+    isProactiveTurn(sessionId){return !stopping&&dispatcher.isProactiveTurn(sessionId);},
+    privateAction(sessionId,kind,args,call,signal){return dispatcher.privateAction(sessionId,kind,args,call,signal);},
+    invalidateMemory(){if(!stopping){memory?.clearRecalls();dispatcher.replays.clear();boundary?.prune();}},
+    // —— 聊天登记 / 会话管理（面板与管理接口用）——
+    chats(){return registry.list();},
+    setReplying(chatType,chatId,replying){
+      if(!['private','group'].includes(chatType))throw new Error('聊天类型无效');
+      if(!registry.has(chatType,chatId))throw new Error('聊天不在登记簿里');
+      registry.setReplying(chatType,chatId,replying===true);
+      return {chatType,chatId,replying:replying===true};
+    },
+    /**
+     * 重建所有会话：解绑 + 归档旧 DSH 会话 + 按聊天名重来。
+     * 用户要的就是「清空现在的会话重新加一遍」，所以这里直接删绑定、
+     * 把旧会话归档（宿主没有 delete，归档是唯一可逆的隐藏手段），
+     * 再让 ensureAllSessions 按登记簿重新建。
+     */
+    async resetSessions(){
+      const rows=ledger.clearBindings(config.accountId,config.generation);
+      const archived=[];
+      for(const row of rows){
+        dispatcher.injectedTopicSummaries.delete(row.session_id);
+        try{ctx.workspaceRegistry.archiveSession(row.session_id,{stopActivity:true});archived.push(row.session_id);}
+        catch(error){console.error('[yuyu] archive session failed',row.session_id,error?.message??error);}
+      }
+      await ensureAllSessions({includeGroups:true});
+      groupObserver?.clearAllSummaries?.();
+      return {unbound:rows.length,archived:archived.length};
+    },
+    /**
+     * 只重置一个聊天：解绑、归档旧会话，再按同一聊天重建一个干净的原生会话。
+     * 用于清掉被污染的历史（例如代理错误文本曾作为她的回复进入会话），其他聊天不动。
+     */
+    async resetChat(chatType,chatId){
+      if(!['private','group'].includes(chatType))throw new Error('聊天类型无效');
+      if(typeof chatId!=='string'||!chatId)throw new Error('需要指定聊天');
+      if(!registry.has(chatType,chatId))throw new Error('聊天不在登记簿里');
+      const bindingKey=createHash('sha256').update(JSON.stringify([config.accountId,config.generation,chatType,chatId])).digest('hex');
+      const row=ledger.db.prepare('SELECT session_id FROM conversation_bindings WHERE binding_key=?').get(bindingKey);
+      let archived=false;
+      if(row){
+        ledger.db.prepare('DELETE FROM conversation_bindings WHERE binding_key=?').run(bindingKey);
+        dispatcher.injectedTopicSummaries.delete(row.session_id);
+        ledger.clearClosure(bindingKey);
+        try{ctx.workspaceRegistry.archiveSession(row.session_id,{stopActivity:true});archived=true;}
+        catch(error){console.error('[yuyu] archive session failed',row.session_id,error?.message??error);}
+      }
+      await dispatcher.ensureSession(registry.get(chatId));
+      if(chatType==='group')groupObserver?.clearSummary?.(chatId);
+      return {chatType,chatId,unbound:row?1:0,archived:archived?1:0};
+    },
+    searchMemory(query,options){if(stopping)throw new Error('微信运行时暂停');return admin.searchMemory(query,options);},
+    memoryAdmin(action,values){if(stopping)throw new Error('微信运行时暂停');return admin.memoryAdmin(action,values);},
+    growthAdmin(action,values){if(stopping)throw new Error('微信运行时暂停');return admin.growthAdmin(action,values);},
+    growthContext:id=>{
+      if(stopping||!growth)return '';
+      const row=ledger.db.prepare('SELECT chat_type,chat_id FROM conversation_bindings WHERE session_id=? AND account_id=? AND generation=?').get(id,config.accountId,config.generation);
+      if(!row)return '';
+      if(row.chat_type==='group'){
+        if(!(config.memoryGroupEnabled===true&&registry.get(row.chat_id)?.groupMode==='regular'))return '';
+        return memory?.growthContext(id,{selfOnly:true,groupOpen:true,maxEntries:4,maxCharacters:260})??'';
+      }
+      return memory?.growthContext(id,{selfOnly:true})??'';
+    },
+    growthForSession:id=>{
+      if(!growth||!memory||stopping)throw new Error('成长记事未启用或运行时暂停');
+      const row=ledger.db.prepare('SELECT chat_type,chat_id FROM conversation_bindings WHERE session_id=? AND account_id=? AND generation=?').get(id,config.accountId,config.generation);
+      if(!row)throw new Error('当前会话没有绑定可信微信聊天');
+      if(row.chat_type==='group'&&!(config.memoryGroupEnabled===true&&registry.get(row.chat_id)?.groupMode==='regular'))throw new Error('这个群没有开启成长记事');
+      return memory.growthForSession(id);
+    },
+    memoryContext:id=>stopping?'':memory?.context(id)??'',memoryForSession:id=>{if(!memory||stopping)throw new Error('长期记忆未启用或运行时暂停');return memory.forSession(id);},describeSession:id=>stopping?null:dispatcher.describe(id),stop};
+}

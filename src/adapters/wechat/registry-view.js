@@ -1,0 +1,27 @@
+import { DatabaseSync } from 'node:sqlite';
+import { existsSync } from 'node:fs';
+import { ChatRegistry } from '../../delivery/chat-registry.js';
+
+// Management can resolve persisted scopes while the transport owns no ledger connection.
+export function withWechatRegistry(file, config, run) {
+  const seeds = [...(config?.peers ?? []), ...(config?.groups ?? []), ...(config?.testGroup ? [config.testGroup] : [])];
+  const byKey = new Map(seeds.map(chat => [JSON.stringify([chat.chatType, chat.chatId]), chat]));
+  const db = config && existsSync(file) ? new DatabaseSync(file, { readOnly: true }) : null;
+  try {
+    if (db?.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chats'").get()) {
+      const ledger = { listChats: (account, epoch) => db.prepare(
+        'SELECT * FROM chats WHERE account_id=? AND generation=? ORDER BY chat_type,display_name'
+      ).all(account, epoch) };
+      const persisted = new ChatRegistry({ ledger, accountId: config.accountId, generation: config.generation });
+      for (const chat of persisted.list()) byKey.set(JSON.stringify([chat.chatType, chat.chatId]), chat);
+    }
+    const chats = [...byKey.values()];
+    return run({
+      list: () => chats,
+      get: id => chats.find(chat => chat.chatId === id),
+      has: (type, id) => byKey.has(JSON.stringify([type, id])),
+    });
+  } finally {
+    db?.close();
+  }
+}

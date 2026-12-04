@@ -1,0 +1,15 @@
+node_modules/
+local/
+artifacts/
+backups/
+persona/identity.local.json
+bridge.local.json
+*.tgz
+*.sqlite*
+*.db
+*.db-*
+*.log
+*.pyc
+__pycache__/
+.env
+.env.*

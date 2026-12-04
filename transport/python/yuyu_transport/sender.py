@@ -1,0 +1,284 @@
+"""有状态的单次动作消费者。UIA 返回值不是发送确认，unknown 不再执行。"""
+import time
+import sqlite3
+from .windows_uia import UIBlocked
+from .database_reader import SourceUnavailable
+
+# Must match the host's WeChat session proof ceiling.
+MAX_WECHAT_SESSION_SOURCES = 768
+
+
+class Sender:
+    def __init__(self, spool, host, ui, evidence, peers, stop, *, clock=None, ack_seconds=20, before_action=None, verify_group=None,
+                 verify_proactive_private=None):
+        self.spool, self.host, self.ui, self.evidence = spool, host, ui, evidence
+        self.peers = {p['chatId']:p for p in peers}; self.stop = stop
+        # 自动发现出来的聊天不在启动配置里，但仍然要能发。这里按需合成一条最小 peer：
+        # 私聊默认 background-only，群默认 regular + background-only（和配置里的常规群同口径）。
+        self.discovered = {}
+        self.clock = clock or (lambda:int(time.time()*1000))
+        self.ack_seconds, self.before_action = ack_seconds, before_action or (lambda:None)
+        self.verify_group = verify_group
+        self.verify_proactive_private = verify_proactive_private
+
+    def peer_for(self, chat_id):
+        """已配置的聊天优先；否则退回自动发现时登记的形状（没有就 None）。"""
+        return self.peers.get(chat_id) or self.discovered.get(chat_id)
+
+    def learn(self, chat, display_name=None):
+        """把自动发现的聊天补进可发送目标集合（幂等）。"""
+        chat_id = chat.get('chatId')
+        if not chat_id or chat_id in self.peers or chat_id in self.discovered:
+            return
+        chat_type = 'group' if chat.get('chatType') == 'group' else 'private'
+        name = (display_name or chat.get('displayName') or chat_id)
+        self.discovered[chat_id] = {
+            'chatId': chat_id, 'chatType': chat_type, 'displayName': name,
+            'alias': name, 'focusPolicy': 'background-only',
+            'groupMode': 'regular' if chat_type == 'group' else None,
+        }
+
+    def reconcile(self):
+        # 进程内意外（例：源库瞬时 locked）可能把命令留在 executing：它既不会被重试，
+        # 又会因为 begin() 的全局单飞检查挡住之后所有发送。租约已过就只核对证据、绝不重发。
+        now = self.clock()
+        for command in self.spool.stale_executing(now):
+            proof = None
+            try:
+                proof = self.evidence.find(command, self.spool.attempt(command['commandId']))
+            except Exception:
+                proof = None
+            # 动作可能已经发生。无证据时保持 unknown，之后还能继续核对，
+            # 并与宿主执行租约超时后的状态一致。
+            self.spool.complete(command['commandId'], 'confirmed' if proof else 'unknown', proof)
+        for command in self.spool.unknown_commands():
+            if self.stop.is_set():
+                return
+            try:
+                proof = self.evidence.find(command, self.spool.attempt(command['commandId']))
+            except Exception:
+                continue
+            if proof:
+                self.spool.complete(command['commandId'], 'confirmed', proof)
+        # 核对不出证据、又早已过期的 unknown，必须放行，否则它会把整个会话永久挡住。
+        self.spool.expire_stale_unknown(self.clock())
+
+    def fail_permanent(self, command, code, evidence=None):
+        """把永久性阻塞收尾成 failed，避免 received 命令堵住同会话后续消息。"""
+        self.spool.abort(command['commandId'], evidence=evidence)
+        try:
+            self.host.request('receipts', receipt=dict(
+                commandId=command['commandId'], leaseId=command['leaseId'], status='failed', evidence=evidence))
+        except Exception:
+            pass
+
+    def check_memory_sources(self, command, sources, *, executing=False):
+        if not sources:
+            return False
+        changed = self.evidence.memory_sources_current(sources)
+        if not changed:
+            return False
+        proof = dict(kind='changed-memory-source', sourceEventId=changed)
+        if executing:
+            self.spool.complete(command['commandId'], 'failed', proof)
+        else:
+            self.fail_permanent(command, 'blocked:memory-source-changed', proof)
+        return True
+
+    def _retry_source_check(self, command, check):
+        # Snapshot reads can race a WeChat write. Retry only the read, before any send action.
+        for attempt in range(3):
+            try:
+                return check()
+            except (SourceUnavailable, sqlite3.OperationalError):
+                deadline = min(command['leaseUntil'], command['expiresAt'])
+                if attempt == 2 or self.clock() + 150 >= deadline or self.stop.wait(0.15):
+                    raise
+
+    def process(self, command):
+        start = time.perf_counter_ns()
+        marks = {}
+
+        def mark(stage):
+            marks[stage] = (time.perf_counter_ns() - start) // 1_000_000
+
+        outcome = 'error'
+        try:
+            outcome = self._process(command, mark)
+            return outcome
+        finally:
+            if marks:
+                try:
+                    self.spool.record_delivery_timing(command, outcome, marks, self.clock())
+                except sqlite3.Error:
+                    # A diagnostic write must never change the delivery outcome or cause a retry.
+                    pass
+
+    def _process(self, command, mark):
+        is_proactive = (command.get('proactiveOrigin') is True
+                        and str(command.get('sourceEventId', '')).startswith('proactive:'))
+        peer = self.peer_for(command.get('chatId'))
+        if not peer or command.get('chatType') != peer.get('chatType','private'):
+            raise ValueError('command target not allowed')
+        state = self.spool.accept_command(command, self.clock())
+        if state != 'received' or self.stop.is_set():
+            return state
+        mark('accepted')
+        try:
+            self.before_action()
+            if is_proactive and (command['focusPolicy'] != 'background-only'
+                                 or command.get('senderId') != command['accountId']):
+                raise UIBlocked('invalid proactive delivery policy')
+            sources = command.get('memorySources', [])
+            if not isinstance(sources, list) or len(sources) > MAX_WECHAT_SESSION_SOURCES:
+                raise SourceUnavailable('invalid memory source proofs')
+            if self.check_memory_sources(command, sources):
+                return 'blocked:memory-source-changed'
+            mark('initialMemoryChecked')
+            # 常规群没有固定的 triggerSenderId，用本条消息的发送人做成员核对对象。
+            target = dict(peer, anchorText=command.get('anchorText'),
+                          triggerSenderId=peer.get('triggerSenderId') or command.get('senderId'))
+            target.pop('proactiveOrigin', None)
+            if is_proactive:
+                target.update(triggerSenderId=command['accountId'], proactiveOrigin=True)
+            if target.get('chatType') == 'group':
+                if not self.verify_group or command['focusPolicy'] != 'background-only':
+                    raise UIBlocked('test group identity could not be verified')
+                target['verifiedGroupMemberCount'] = self.verify_group(target)
+                if not is_proactive and not self.evidence.group_origin_current(command, target):
+                    raise UIBlocked('test group source message was recalled or changed')
+            elif is_proactive and self.verify_proactive_private:
+                self.verify_proactive_private(target)
+            elif not is_proactive and command.get('sourceCursor') and not self.evidence.private_origin_current(command):
+                # 私聊也要在「动手之前」复核源行，不能等打完字才发现被撤回。
+                # 真机事故：用户在私聊发了「好的」又秒撤回，源行被原地改成 revokemsg；
+                # 我们直到 write() 之后才发现，于是留下一条 unknown，把整个会话堵了 8 分钟。
+                # 老版本入队、没有 sourceCursor 的命令走兼容分支（租约内自然排空）。
+                raise UIBlocked('private source message was recalled or changed')
+            mark('initialSourceChecked')
+            self.ui.prepare(command['accountId'], target, command['focusPolicy'])
+            mark('chatPrepared')
+            baseline = self.evidence.baseline(command['chatId'])
+            mark('baselineReady')
+        except (UIBlocked, SourceUnavailable) as exc:
+            # 只暴露适配器固定诊断，不把 SDK 路径、正文或凭据写入公共状态。
+            reasons={'profile identity unavailable or ambiguous':'profile-unavailable','logged-in account mismatch':'account-mismatch',
+                     'close existing WeChat dialog first':'dialog-open','WeChat UIA tree unavailable':'uia-unavailable',
+                     'WeChat foreground unavailable':'foreground-unavailable','draft is not known empty':'draft-busy',
+                     'foreground fullscreen blocks focus change':'fullscreen','target profile ID mismatch':'target-mismatch',
+                     'test group must be open in foreground':'group-not-open',
+                     'test group window could not be verified':'group-window-unverified',
+                     'test group chat could not be opened':'group-chat-unavailable',
+                     'private chat could not be opened':'private-chat-unavailable',
+                     'private chat window could not be verified':'private-chat-unverified',
+                     'zero focus channel unavailable':'uia-unavailable',
+                     'test group chat anchor unavailable':'group-anchor-unavailable',
+                     'wechat foreground unavailable':'foreground-unavailable',
+                     'wechat popup open':'popup-open',
+                     'test group identity changed or ambiguous':'target-mismatch',
+                     'test group membership changed':'target-mismatch',
+                     'proactive target identity changed or ambiguous':'target-mismatch',
+                     'test group source message was recalled or changed':'group-source-changed',
+                     'private source message was recalled or changed':'source-changed'}
+            code = 'blocked:'+reasons.get(str(exc),'source-unavailable' if isinstance(exc,SourceUnavailable) else 'ui-guard')
+            # 源消息已撤回/改动、目标成员已变化：重试不会变好，反而会让这条 received
+            # 命令永久占住同会话，后面的消息全部发不出去。直接失败收尾，让 host 解锁。
+            if code in ('blocked:group-source-changed', 'blocked:source-changed', 'blocked:target-mismatch'):
+                proof = (dict(kind='changed-memory-source', sourceEventId=command['sourceEventId'])
+                         if code != 'blocked:target-mismatch' and command.get('sourceEventId') else None)
+                self.fail_permanent(command, code, proof)
+            return code
+        except Exception as exc:
+            # 单条命令出错不能把整条桥挂成 blocked：给固定诊断码，下一轮继续。
+            code = type(exc).__name__ if type(exc).__name__.isalnum() else 'error'
+            return 'blocked:sender-'+code.lower()
+        if self.stop.is_set():
+            return 'stopped'
+        authorized = self.host.request('executing',commandId=command['commandId'],leaseId=command['leaseId'])
+        if is_proactive and authorized.get('executing') is False:
+            self.fail_permanent(command, 'blocked:proactive-cancelled')
+            return 'blocked:proactive-cancelled'
+        authorization = {k:authorized[k] for k in ('commandId','leaseId','executing')}
+        try:
+            self.spool.begin(command['commandId'], authorization, self.clock(), attempt=baseline)
+            mark('executionAuthorized')
+        except ValueError as exc:
+            # host 已进入 executing，但 begin 拒绝了这条命令（常见：同会话前一条
+            # unknown/received 还堵着）。不主动收尾的话，host 会卡到租约过期，
+            # transport 的 received 也会继续阻塞后面的消息。
+            reason = 'chat-busy' if 'chat blocked' in str(exc) else 'rejected'
+            self.fail_permanent(command, 'blocked:begin-' + reason)
+            return 'blocked:begin-' + reason
+        check_memory = lambda: self.check_memory_sources(command, sources, executing=True)
+        try:
+            if self.stop.is_set():
+                raise UIBlocked('stopped before text entry')
+            if self._retry_source_check(command, check_memory):
+                return 'blocked:memory-source-changed'
+            mark('executionMemoryChecked')
+            self.ui.write(command['text'])
+            if self.stop.is_set():
+                raise UIBlocked('stopped before send')
+            self.before_action()
+            if self._retry_source_check(command, check_memory):
+                return 'blocked:memory-source-changed'
+            mark('finalMemoryChecked')
+            group = peer.get('chatType') == 'group'
+            if is_proactive:
+                current = True
+            elif group:
+                current = self._retry_source_check(command, lambda: self.evidence.group_origin_current(command, target))
+            else:
+                current = not command.get('sourceCursor') or self._retry_source_check(command, lambda: self.evidence.private_origin_current(command))
+            if not current:
+                proof = (dict(kind='changed-memory-source', sourceEventId=command['sourceEventId'])
+                         if command.get('sourceEventId') else None)
+                self.spool.complete(command['commandId'], 'failed', proof)
+                return 'blocked:group-source-changed' if group else 'blocked:source-changed'
+            if self.stop.is_set() or self.clock() >= min(command['leaseUntil'], command['expiresAt']):
+                raise UIBlocked('send authorization expired before action')
+            mark('finalSourceChecked')
+        except Exception as exc:
+            # Only commit can send. A failure above cannot leave a possibly delivered message.
+            self.spool.complete(command['commandId'], 'failed')
+            if isinstance(exc, (SourceUnavailable, sqlite3.OperationalError)):
+                return 'blocked:source-unavailable'
+            if self.stop.is_set():
+                return 'stopped'
+            return 'blocked:pre-send'
+        try:
+            self.ui.commit(mark=mark)
+        except UIBlocked as exc:
+            text = str(exc).lower()
+            if text.startswith('zero focus send failed'):
+                reason = '-'.join(text.partition(':')[2].strip().replace('_', '-').split())
+                if reason in {
+                    'input-unreadable', 'encoding-unverified', 'draft-mismatch', 'chat-mismatch',
+                    'chat-not-found', 'no-input-field', 'no-send-button', 'input-not-empty',
+                    'tree-not-ready', 'gbk-unsupported', 'uipi-denied',
+                    'need-switch', 'no-window', 'minimized', 'empty',
+                }:
+                    self.spool.complete(command['commandId'], 'failed')
+                    return 'blocked:zero-'+reason
+            # 可能残留输入或已经点击，只核对数据库回执。
+        except Exception:
+            # 打字或点击可能已经发生；只核对数据库，绝不在这里再次调用动作。
+            pass
+        mark('confirmationStarted')
+        deadline = time.monotonic() + self.ack_seconds
+        while True:
+            try:
+                proof = self.evidence.find(command, baseline)
+                if proof:
+                    mark('confirmed')
+                    self.spool.complete(command['commandId'],'confirmed',proof)
+                    return 'confirmed'
+            except Exception:
+                # 源库瞬时 locked、行内容异常等都不能让命令停在这里：留成 executing
+                # 会触发 begin() 的全局单飞检查，把之后所有发送一起挡死。
+                pass
+            if self.stop.is_set() or time.monotonic() >= deadline:
+                break
+            self.stop.wait(0.15)
+        self.spool.complete(command['commandId'],'unknown')
+        return 'unknown'

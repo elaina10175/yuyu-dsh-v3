@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "mode": "test-private",
+  "accountId": "replace-with-your-account-id",
+  "generation": "epoch-1",
+  "pythonPath": "python",
+  "dbRoot": "/path/to/local/db_root",
+  "accountDirectory": "replace-with-account-dir",
+  "keysFile": "/path/to/local/keys.json",
+  "memoryBackend": "legacy",
+  "memoryGrowthEnabled": true,
+  "memoryAutoEpisode": true,
+  "memoryGroupEnabled": true,
+  "webSearch": {
+    "enabled": false
+  },
+  "biliBridge": {
+    "enabled": false
+  },
+  "proactive": {
+    "enabled": false,
+    "threadFollowupEnabled": false
+  },
+  "peers": [
+    {
+      "chatType": "private",
+      "chatId": "replace-with-owner-chat-id",
+      "displayName": "Owner",
+      "alias": "Owner",
+      "isMaster": true,
+      "replying": true,
+      "focusPolicy": "background-only"
+    }
+  ]
+}
