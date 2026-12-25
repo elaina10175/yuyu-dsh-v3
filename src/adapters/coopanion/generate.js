@@ -25,6 +25,9 @@ export function createDesktopGenerator(ctx, workspace, core, memorySources) {
     signal.addEventListener('abort', onAbort, { once: true });
     try {
       core.persona.useTurnSnapshot(sessionId, snapshot.context.persona);
+      await ctx.yuyu?.prepareExtensionContext?.(sessionId, {
+        scope: 'desktop', chatType: 'desktop', isOwner: true, query: event.payload.text ?? '', signal,
+      }).catch(() => '');
       const history=recent.length?'【本桌宠对话最近已显示的内容】\n'+recent.map(pair=>`用户：${pair.input}\n羽羽：${pair.reply}`).join('\n'):'';
       const text = [history, memory?.text, '【当前消息】\n'+event.payload.text, retry && RETRY_INSTRUCTION]
         .filter(Boolean).join('\n\n');
@@ -45,6 +48,7 @@ export function createDesktopGenerator(ctx, workspace, core, memorySources) {
       signal.removeEventListener('abort', onAbort);
       await cancellation;
       core.persona.endTurn(sessionId);
+      ctx.yuyu?.clearExtensionContext?.(sessionId);
       try { await ctx.workspaceRegistry.archiveSession(sessionId, { stopActivity: true }); } catch {}
     }
   }

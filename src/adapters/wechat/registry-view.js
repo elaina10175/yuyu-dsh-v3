@@ -6,8 +6,10 @@ import { ChatRegistry } from '../../delivery/chat-registry.js';
 export function withWechatRegistry(file, config, run) {
   const seeds = [...(config?.peers ?? []), ...(config?.groups ?? []), ...(config?.testGroup ? [config.testGroup] : [])];
   const byKey = new Map(seeds.map(chat => [JSON.stringify([chat.chatType, chat.chatId]), chat]));
-  const db = config && existsSync(file) ? new DatabaseSync(file, { readOnly: true }) : null;
+  let db;
   try {
+    db = config && existsSync(file) ? new DatabaseSync(file, { readOnly: true }) : null;
+    db?.exec('PRAGMA busy_timeout = 2000');
     if (db?.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chats'").get()) {
       const ledger = { listChats: (account, epoch) => db.prepare(
         'SELECT * FROM chats WHERE account_id=? AND generation=? ORDER BY chat_type,display_name'
@@ -15,13 +17,17 @@ export function withWechatRegistry(file, config, run) {
       const persisted = new ChatRegistry({ ledger, accountId: config.accountId, generation: config.generation });
       for (const chat of persisted.list()) byKey.set(JSON.stringify([chat.chatType, chat.chatId]), chat);
     }
-    const chats = [...byKey.values()];
-    return run({
-      list: () => chats,
-      get: id => chats.find(chat => chat.chatId === id),
-      has: (type, id) => byKey.has(JSON.stringify([type, id])),
-    });
+  } catch (error) {
+    if (![5, 6].includes(error?.errcode) && !/SQLITE_(?:BUSY|LOCKED)|database is locked/iu.test(error?.message)) throw error;
+    // 登记簿不可读时不采用可能已被撤销的初始授权。
+    byKey.clear();
   } finally {
     db?.close();
   }
+  const chats = [...byKey.values()];
+  return run({
+    list: () => chats,
+    get: id => chats.find(chat => chat.chatId === id),
+    has: (type, id) => byKey.has(JSON.stringify([type, id])),
+  });
 }

@@ -1,8 +1,8 @@
 const name = 'yuyu_bili_control';
 const actions = ['status', 'pause', 'resume', 'wakeNow', 'listenNow', 'setPeakOffload'];
 const blocked = '仅限主人私聊使用 B 站控制权限';
-const unavailable = 'SurfCore B 站控制服务未就绪';
-const failed = 'SurfCore B 站操作暂未完成';
+const unavailable = 'B 站控制服务未就绪';
+const failed = 'B 站操作暂未完成';
 const controlErrors = new Set([unavailable, failed, 'B 站主人远程控制未开启', '正在备份羽羽数据，请稍后重试',
   'B 站操作参数无效', '不支持的 B 站操作']);
 const skipReasons = { peak: '当前是高峰时段', 'peak-hours': '当前是高峰时段', 'peak-offload': '高峰时段已顺延',
@@ -69,6 +69,9 @@ export function registerBiliControl(ctx) {
     if (agent && typeof agent === 'object') turnStates.delete(agent);
   };
   function allowed(agent) {
+    if (ctx.yuyu.isBiliExtensionActive?.() === false) return false;
+    // 若 B 站内置扩展已通过动态工具注册了 bili_control，则让位给扩展工具避免重复暴露
+    if (ctx.yuyu.extensionBridge?.listTools?.().some(t => t.name === 'bili_control')) return false;
     const sessionId = agent?.id ?? agent?.session?.id;
     const config = ctx.yuyu.biliBridgeConfig?.();
     const state = agent && typeof agent === 'object' ? turnStates.get(agent) : null;

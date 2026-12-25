@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm } from 'node:fs/promises';
+import { writeFileDurableAtomic } from '../host/atomic-file.js';
 import { createServer } from 'node:http';
 import path from 'node:path';
 import { CoreRequestError, isCoreId, matchesCore, publicSnapshot } from './protocol.js';
@@ -54,14 +55,7 @@ function requireCapability(identity, capability) {
 
 async function publishDiscovery(file, info) {
   if (!file) return;
-  const temp = `${file}.${info.generation}.pending`;
-  await mkdir(path.dirname(file), { recursive: true });
-  try {
-    await writeFile(temp, JSON.stringify(info) + '\n', { mode: 0o600, flag: 'wx' });
-    await rename(temp, file);
-  } finally {
-    await rm(temp, { force: true });
-  }
+  await writeFileDurableAtomic(file, JSON.stringify(info) + '\n', { mode: 0o600 });
 }
 
 export async function startCoreApi({ turns, authenticate, health, snapshot, native, accepting = () => true, port = 0, discoveryFile = null }) {

@@ -7,6 +7,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "transport" / "python"))
 from yuyu_transport.spool import Spool
+from yuyu_transport.capture import TextCapture
 from yuyu_transport.owner import AccountOwner
 from yuyu_transport.host_client import HostClient
 
@@ -48,5 +49,26 @@ with AccountOwner(Path(root) / "owners", "fixture-account"):
     replays = client.pump_receipts(spool)
     assert client.request("claim")["command"] is None
     pending = len(spool.pending_receipts())
+
+    # A separately observed real-format source is later replaced in place.
+    chat = "fixture-peer"
+    spool.initialize_cursor(chat, 0)
+    capture = TextCapture(spool, spool.account_id, [chat])
+    raw = dict(local_id=12, sort_seq=12, shard=r"message\message_0.db", type="文本",
+               sender_username=chat, create_time=1, content="撤回前的正文")
+    capture.commit_page(chat, [raw], expected_cursor=0, through_seq=12, complete=True, position_field="local_id")
+    assert client.pump_events(spool) == 1
+    replaced = dict(raw, type="系统消息", content='<sysmsg type="revokemsg"/>')
+    capture.commit_page(chat, [replaced], expected_cursor=12, through_seq=12, complete=True, position_field="local_id")
+    try:
+        client.pump_revocations(spool)
+    except RemoteDisconnected:
+        assert len(spool.pending_revocations()) == 1
+    else:
+        raise AssertionError("expected the revocation acknowledgement connection to drop")
+    spool.close()
+    spool = Spool(file, "fixture-account", "epoch-a")
+    client.pump_revocations(spool)
+    assert not spool.pending_revocations()
     spool.close()
 print(json.dumps(dict(virtualActions=virtual_actions, receiptReplays=replays, pendingReceipts=pending)))

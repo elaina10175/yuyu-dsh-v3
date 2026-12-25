@@ -125,7 +125,7 @@ test('Fix 1 (3.2.10): clearSessionHistory 重置 sessionUsage 计数水位，终
   assert.equal(ledger.db.prepare('SELECT count(*) AS n FROM session_usage_resets').get().n, 0);
 });
 
-test('Fix 2 (3.2.10): 关闭 lifeState 仍固定注入北京时间锚点、当前消息时间戳、时间间隔与正确本地日期', t => {
+test('关闭事件心境仍固定注入北京时间锚点、当前消息时间戳、时间间隔与正确本地日期', t => {
   const dir = mkdtempSync(path.join(tmpdir(), 'yuyu-time-'));
   const ledger = new Ledger(path.join(dir, 'host.sqlite'));
   const transportFile = path.join(dir, 'transport.sqlite');
@@ -154,10 +154,10 @@ test('Fix 2 (3.2.10): 关闭 lifeState 仍固定注入北京时间锚点、当�
   const dispatcher = new TextDispatcher({
     ledger, sessions: {}, workspace: { id: 'ws' }, accountId: ACCOUNT, generation: EPOCH, boundary,
     peers: [
-      { chatId: MASTER_ID, chatType: 'private', displayName: '测试主人', isMaster: true, replying: true },
-      { chatId: GROUP_ID, chatType: 'group', displayName: '张哥粉丝群', groupMode: 'regular', replying: true, members: { [FRIEND_ID]: 'xin', [MASTER_ID]: '测试主人' } },
+      { chatId: MASTER_ID, chatType: 'private', displayName: '示例主人', isMaster: true, replying: true },
+      { chatId: GROUP_ID, chatType: 'group', displayName: '示例测试群', groupMode: 'regular', replying: true, members: { [FRIEND_ID]: 'xin', [MASTER_ID]: '示例主人' } },
     ],
-    groupChat: { enabled: true, continuous: true, lifeState: false },
+    groupChat: { enabled: true, continuous: true, lifeState: false, moodEnabled: false },
     crossTalk: { mode: 'off' }, groupToolReplies: true,
     signal: new AbortController().signal, now: () => nowMs,
   });
@@ -169,7 +169,7 @@ test('Fix 2 (3.2.10): 关闭 lifeState 仍固定注入北京时间锚点、当�
   };
   const body = dispatcher.turnBody(groupEvent, true, '', '', 's1', new Set());
   assert.match(body, /【当前时间】2026-11-24 08:20（周二，北京时间）/u);
-  assert.doesNotMatch(body, /【现在】|【你此刻】/u, '关闭 lifeState 时不注入【现在】/【你此刻】');
+  assert.doesNotMatch(body, /【现在】|【此刻心境】|【你此刻】/u);
   assert.match(body, /--- 以上距当前消息已过约 7 小时 35 分钟 ---/u);
   assert.match(body, /【当前群消息】\[11\/24 08:20:20\]/u);
   assert.ok(body.indexOf('【当前时间】') < body.indexOf('【群聊现场】'));
@@ -184,7 +184,7 @@ test('Fix 2 (3.2.10): 关闭 lifeState 仍固定注入北京时间锚点、当�
   assert.match(snapWithMidGap, /--- 间隔约 7 小时 34 分钟 ---/u);
   assert.doesNotMatch(snapWithMidGap, /以上距当前消息已过/u, '最后一条距今仅 1 分 20 秒时不插尾间隔');
 
-  // 私聊在 lifeState=false 时也有【当前时间】
+  // 私聊也保留【当前时间】。
   const pmBody = dispatcher.turnBody({
     version: 1, accountId: ACCOUNT, generation: EPOCH, chatType: 'private', chatId: MASTER_ID,
     senderId: MASTER_ID, eventId: wxId(5), sourceCursor: '1', sentAt: nowMs, kind: 'text', text: '几点了',
@@ -353,7 +353,7 @@ test('Fix 4 (3.2.10): 跨端记忆/私聊召回/群记忆/人物回填严格区�
   assert.equal(store.person(OTHER_MEMBER_ID).count, 1, '回填昵称不应增加互动次数');
   assert.equal(store.person('wxid_unknown_nobody'), null, '未建档人员不应凭空新增行');
 
-  // 1) 信任群内由 xin 说「体育课」，召回必须清晰标明：私聊是测试主人（主人），别群是张三，本群是测试主人（主人）
+  // 1) 信任群内由 xin 说「体育课」，召回必须清晰标明：私聊是示例主人（主人），别群是张三，本群是示例主人（主人）
   let turns = 0;
   let capturedPrompt = '';
   let capturedDesc = '';
@@ -372,10 +372,10 @@ test('Fix 4 (3.2.10): 跨端记忆/私聊召回/群记忆/人物回填严格区�
   const registry = new ChatRegistry({
     ledger, accountId: ACCOUNT, generation: EPOCH,
     seeds: [
-      { chatType: 'private', chatId: MASTER_ID, displayName: '测试主人', isMaster: true, replying: true },
+      { chatType: 'private', chatId: MASTER_ID, displayName: '示例主人', isMaster: true, replying: true },
       { chatType: 'group', chatId: OTHER_GROUP_ID, displayName: '隔壁群', groupMode: 'regular', replying: true, members: { [OTHER_MEMBER_ID]: '张三' } },
-      { chatType: 'group', chatId: GROUP_ID, displayName: '张哥粉丝群', groupMode: 'regular', replying: true,
-        members: { [MASTER_ID]: '测试主人', [FRIEND_ID]: 'xin', wxid_dup1: '阿杰', wxid_dup2: '阿杰', wxid_impostor: '测试主人' } },
+      { chatType: 'group', chatId: GROUP_ID, displayName: '示例测试群', groupMode: 'regular', replying: true,
+        members: { [MASTER_ID]: '示例主人', [FRIEND_ID]: 'xin', wxid_dup1: '阿杰', wxid_dup2: '阿杰', wxid_impostor: '示例主人' } },
     ],
     now: () => nowMs,
   });
@@ -392,16 +392,16 @@ test('Fix 4 (3.2.10): 跨端记忆/私聊召回/群记忆/人物回填严格区�
   const groupPeer = dispatcher.chatOf(GROUP_ID);
   assert.notEqual(dispatcher.memberName(groupPeer, 'wxid_dup1'), dispatcher.memberName(groupPeer, 'wxid_dup2'));
   assert.match(dispatcher.memberName(groupPeer, 'wxid_dup1'), /^阿杰#[a-f0-9]{4}$/u);
-  assert.equal(dispatcher.memberName(groupPeer, 'wxid_impostor'), '测试主人');
+  assert.equal(dispatcher.memberName(groupPeer, 'wxid_impostor'), '示例主人');
 
   assert.deepEqual(dispatcher.groupAdmission.admit([currentGroupEv]), [currentGroupEv.eventId]);
   await dispatcher.tick();
 
   assert.match(capturedPrompt, /【相关记忆】（开头标明了来源与当事人，别张冠李戴）/u);
-  assert.match(capturedPrompt, /\[微信私聊\] 11\/24 测试主人（主人）：现在在上体育课 \| 羽羽：自由活动时间？/u);
+  assert.match(capturedPrompt, /\[微信私聊\] 11\/24 示例主人（主人）：现在在上体育课 \| 羽羽：自由活动时间？/u);
   assert.match(capturedPrompt, /\[其他群\] 11\/24 张三：今天体育课也取消了 \| 羽羽：那刚好歇着/u);
-  assert.match(capturedPrompt, /\[11\/24\] 测试主人（主人）：体育课差点被抓玩手机 \| 羽羽：活该/u);
-  assert.doesNotMatch(capturedPrompt, /\[微信私聊\]\s*对方：|\[其他群\]\s*群友：|测试主人（主人）：群友：/u);
+  assert.match(capturedPrompt, /\[11\/24\] 示例主人（主人）：体育课差点被抓玩手机 \| 羽羽：活该/u);
+  assert.doesNotMatch(capturedPrompt, /\[微信私聊\]\s*对方：|\[其他群\]\s*群友：|示例主人（主人）：群友：/u);
   assert.match(capturedDesc, /分清每件事发生在谁身上/u);
   assert.doesNotMatch(capturedDesc, /\d+\s*字/u);
 
@@ -454,14 +454,14 @@ test('Fix 4 (3.2.10): 跨端记忆/私聊召回/群记忆/人物回填严格区�
       body: JSON.stringify({
         version: 1, accountId: ACCOUNT, generation: EPOCH,
         chats: [{
-          chatId: GROUP_ID, chatType: 'group', displayName: '张哥粉丝群',
+          chatId: GROUP_ID, chatType: 'group', displayName: '示例测试群',
           members: { [MASTER_ID]: '', wxid_newcomer: '  天蚕土豆  ', [FRIEND_ID]: 'xin' },
         }],
       }),
     });
     assert.equal(resp.status, 200);
     const updatedPeer = registry.get(GROUP_ID);
-    assert.equal(updatedPeer.members[MASTER_ID], '测试主人', '空串发现不应擦除已有非空群成员名');
+    assert.equal(updatedPeer.members[MASTER_ID], '示例主人', '空串发现不应擦除已有非空群成员名');
     assert.equal(updatedPeer.members.wxid_newcomer, '天蚕土豆');
     assert.deepEqual(Object.keys(updatedPeer.members), [FRIEND_ID, MASTER_ID, 'wxid_newcomer'].sort(), '退群成员应随最新群快照剪除');
     assert.equal(store.personLabel('wxid_newcomer'), '天蚕土豆', 'discover 应回填 people 空昵称');
@@ -486,10 +486,10 @@ test('Fix 5 (3.2.10): 审计加固 — 私聊真名优先于群花名、防伪�
   const registry = new ChatRegistry({
     ledger, accountId: ACCOUNT, generation: EPOCH,
     seeds: [
-      { chatType: 'private', chatId: MASTER_ID, displayName: '测试主人', isMaster: true, replying: true },
+      { chatType: 'private', chatId: MASTER_ID, displayName: '示例主人', isMaster: true, replying: true },
       { chatType: 'private', chatId: 'wxid_outside', displayName: '阿敏', replying: true },
-      { chatType: 'group', chatId: GROUP_ID, displayName: '张哥粉丝群', groupMode: 'regular', replying: true,
-        members: { [MASTER_ID]: '测试主人', wxid_in_group: '阿敏', wxid_spoof1: '路人（主人）', wxid_spoof2: '主人', wxid_spoof3: '羽羽' } },
+      { chatType: 'group', chatId: GROUP_ID, displayName: '示例测试群', groupMode: 'regular', replying: true,
+        members: { [MASTER_ID]: '示例主人', wxid_in_group: '阿敏', wxid_spoof1: '路人（主人）', wxid_spoof2: '主人', wxid_spoof3: '羽羽' } },
     ],
     now: () => nowMs,
   });

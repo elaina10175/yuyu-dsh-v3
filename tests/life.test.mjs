@@ -38,15 +38,16 @@ test('群里带群名和发言人，私聊带对方名字与主人标记', () =>
   const now = at('2026-11-10T20:30:00+08:00');
   const group = lifeLine({now, chatType: 'group', chatName: '脚臭爱好者', senderName: '张哥'});
   assert.match(group, /【现在】2026-11-10 星期二 20:30/u);
-  assert.match(group, /【你此刻】/u);
+  assert.match(group, /【此刻心境】/u);
+  assert.doesNotMatch(group, /【你此刻】/u);
   assert.match(group, /在群「脚臭爱好者」里/u);
   assert.match(group, /「张哥」在说/u);
   assert.doesNotMatch(group, /（主人）/u);
   assert.doesNotMatch(group, /话是对谁说的要自己判断/u);
 
-  const groupMaster = lifeLine({now, chatType: 'group', chatName: '脚臭爱好者', senderName: '测试主人', senderIsMaster: true});
+  const groupMaster = lifeLine({now, chatType: 'group', chatName: '脚臭爱好者', senderName: '示例主人', senderIsMaster: true});
   assert.match(groupMaster, /在群「脚臭爱好者」里/u);
-  assert.match(groupMaster, /「测试主人」（主人）在说/u);
+  assert.match(groupMaster, /「示例主人」（主人）在说/u);
 
   const groupMasterAnon = lifeLine({now, chatType: 'group', chatName: '脚臭爱好者', senderName: '', senderIsMaster: true});
   assert.match(groupMasterAnon, /这条是主人在说/u);

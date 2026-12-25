@@ -52,12 +52,21 @@ export function createBiliApi({ home, configPath, credentialsPath, fetchImpl = g
   async function readConfig() {
     const config = await readBiliFile(configPath);
     const mid = String(config?.self?.mid ?? '');
+    const ownerMid = String(config?.owner?.mid ?? '');
     return {
       mid: /^\d+$/u.test(mid) ? mid : '',
+      ownerMid: /^\d+$/u.test(ownerMid) ? ownerMid : '',
       selfName: typeof config?.self?.name === 'string' ? config.self.name : '',
       ownerName: typeof config?.owner?.name === 'string' ? config.owner.name : '',
       ownerTitle: typeof config?.persona?.ownerTitle === 'string' ? config.persona.ownerTitle : '',
     };
+  }
+
+  function safeYuyuCredentials(credentials, { mid, ownerMid }) {
+    if (typeof credentials?.sessdata !== 'string' || !credentials.sessdata) return null;
+    const credMid = String(credentials?.mid ?? '').trim();
+    if (ownerMid && (!mid || ownerMid !== mid) && credMid && credMid === ownerMid) return null;
+    return credentials;
   }
 
   async function request(route, params, credentials) {
@@ -98,8 +107,10 @@ export function createBiliApi({ home, configPath, credentialsPath, fetchImpl = g
   }
 
   async function fetchDynamics() {
-      const [{ mid }, credentials] = await Promise.all([readConfig(), readBiliFile(credentialsPath)]);
-      if (!mid || typeof credentials?.sessdata !== 'string' || !credentials.sessdata) return { ok: false, skipped: true };
+      const [cfg, rawCred] = await Promise.all([readConfig(), readBiliFile(credentialsPath)]);
+      const credentials = safeYuyuCredentials(rawCred, cfg);
+      const { mid } = cfg;
+      if (!mid || !credentials) return { ok: false, skipped: true };
       const result = await request('/x/polymer/web-dynamic/v1/feed/space', { host_mid: mid, timezone_offset: '-480', features: 'itemOpusStyle' }, credentials);
       if (!result.ok) return result;
       if (!Array.isArray(result.data?.items)) return { ok: false, error: 'B 站动态格式无效' };
@@ -123,8 +134,10 @@ export function createBiliApi({ home, configPath, credentialsPath, fetchImpl = g
       if (typeof dynamicId !== 'string' || !/^\d{12,24}$/u.test(dynamicId)) {
         return { ok: false, retracted: false, transient: true, error: '动态 ID 无效' };
       }
-      const [{ mid }, credentials] = await Promise.all([readConfig(), readBiliFile(credentialsPath)]);
-      if (!mid || typeof credentials?.sessdata !== 'string' || !credentials.sessdata) {
+      const [cfg, rawCred] = await Promise.all([readConfig(), readBiliFile(credentialsPath)]);
+      const credentials = safeYuyuCredentials(rawCred, cfg);
+      const { mid } = cfg;
+      if (!mid || !credentials) {
         return { ok: false, retracted: false, transient: true, error: '缺少 B 站账号凭据' };
       }
       const result = await request('/x/polymer/web-dynamic/v1/detail',

@@ -130,6 +130,30 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(reader.polls, 0)
         self.assertEqual(loop.health('queue-capacity')['consecutiveReadFailures'], 0)
 
+    def test_storage_hysteresis(self):
+        from yuyu_transport.worker import _storage_paused
+        paused = False
+        for size, expected in [(255, False), (256, True), (255, True), (225, True), (224, False), (240, False)]:
+            paused = _storage_paused(size * 1024**2, paused)
+            self.assertEqual(paused, expected)
+
+    def test_storage_capacity_drains_without_reading_or_claiming(self):
+        from unittest.mock import Mock, patch
+        loop, spool, reader = build()
+        loop.host = Mock(oversized={})
+        loop.sender = Mock()
+        self.assertEqual(loop.step(storage_full=True), 'storage-capacity')
+        self.assertEqual(reader.polls, 0)
+        loop.host.pump_events.assert_called_once_with(spool)
+        loop.sender.reconcile.assert_called_once()
+        loop.host.pump_receipts.assert_called_once_with(spool)
+        loop.host.request.assert_not_called()
+        limit = 256 * 1024 * 1024
+        for size in (limit * 4 // 5, limit * 4 // 5 + 1, limit):
+            with patch('yuyu_transport.bridge_loop.storage_bytes', return_value=size):
+                health = loop.health('storage-capacity')
+                self.assertEqual(health['storageWarning'], size >= 0.8 * limit)
+
     def test_health_contains_no_paths_or_content(self):
         loop, spool, _ = build()
         spool.db.execute("INSERT INTO inbound(event_id,payload,acked) VALUES ('e1',?,0)", (PAYLOAD(7),))
@@ -138,6 +162,7 @@ class HealthTests(unittest.TestCase):
             'at', 'state', 'readAttempts', 'lastReadOkAt', 'lastReadFailureAt', 'lastReadFailureCode',
             'consecutiveReadFailures', 'inboundUnacked', 'oldestInboundAt', 'openCommands',
             # dev.63 自动发现：几个聊天在采集、几个读不了、枚举轮次与失败码。
+            'storageBytes', 'storageLimitBytes', 'storageWarning', 'oversizedEvents',
             'chats', 'chatsFailing', 'discoveryCount', 'discoveryError'})
         # 新增字段也只放计数与固定错误码，不带聊天 ID、路径或正文。
         self.assertEqual(health['chats'], 1)
@@ -177,6 +202,7 @@ class PerChatFailureTests(unittest.TestCase):
         self.assertIsNotNone(healthy['lastReadOkAt'])
         self.assertEqual(healthy['lastReadFailureCode'], 'chat-unavailable')
         self.assertEqual(healthy['chatsFailing'], 1)
+        self.assertEqual(healthy['state'], 'chat-unavailable')
 
     def test_all_chats_broken_is_still_source_unavailable(self):
         loop, _, _ = self.build({'ok', 'bad'})

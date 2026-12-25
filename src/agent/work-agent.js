@@ -1,6 +1,4 @@
-import { DatabaseSync } from 'node:sqlite';
-import { existsSync } from 'node:fs';
-import { WORK_MEMORY, workArchiveState, workProject } from './work-archive.js';
+import { workMemory, workArchiveState, workProject } from './work-archive.js';
 
 export const name = 'yuyu-work-agent';
 export const inject = ['commands', 'systemPrompt', 'yuyu'];
@@ -44,14 +42,7 @@ export function selectWorkNotes(rows,query) {
 }
 
 function projectNotes(ctx,project,excludeSession,query='') {
-  const filename=ctx.dshHomePath?.('surfcore','characters','yuyu','memory','work.sqlite');
-  if(!filename||!existsSync(filename))return selectWorkNotes(ctx.get(WORK_MEMORY)?.recent(project,excludeSession)??[],query);
-  const db=new DatabaseSync(filename,{readOnly:true});
-  try{
-    const rows=db.prepare(`SELECT ended_at,summary FROM work_summaries WHERE project_key=? AND session_id<>?
-      ORDER BY ended_at DESC,rowid DESC LIMIT 240`).all(project,excludeSession);
-    return selectWorkNotes(rows.map(row=>({endedAt:row.ended_at,summary:JSON.parse(row.summary)})),query);
-  }finally{db.close();}
+  return selectWorkNotes(workMemory(ctx)?.recent(project,excludeSession,240)??[],query);
 }
 
 export function apply(ctx) {
@@ -68,13 +59,14 @@ export function apply(ctx) {
     handler({ agent }) {
       const session = agent?.session;
       const project = workProject(session);
-      const memory = ctx.get(WORK_MEMORY);
-      if (!project || !memory) return { kind: 'error', text: '工作记忆暂不可用。确认已打开有效项目且 SurfCore 已启动，再试一次。' };
+      const memory = workMemory(ctx);
+      if (!project || !memory) return { kind: 'error', text: '工作记忆暂不可用。确认已打开有效项目且羽羽工作记忆已启用，再试一次。' };
       try {
         const items = projectNotes(ctx,project,'');
         const state = workArchiveState(session);
         const status = {
           pending: '最近一轮正在整理，稍等再查看。',
+          cancelled: '本轮整理已中止，未归档。',
           failed: '最近一轮归档失败，可以重新发「把刚才的项目结论记下来」。',
           empty: '最近一轮没有可归档的工作结论。',
           saved: '最近一轮的工作摘要已归档。',
@@ -90,7 +82,9 @@ export function apply(ctx) {
     name: 'yuyu:work-persona', order: 10, interpolate: false,
     text: ({ agent } = {}) => {
       if (!agent) return '';
-      const persona = ctx.yuyu.personaSnapshot('work-private');
+      let persona;
+      try { persona = ctx.yuyu.personaSnapshot('work-private'); }
+      catch { return '羽羽工作人设暂不可用，请提示用户先完成原生数据迁移或恢复迁移。'; }
       return `${persona.text}\n\n${instructions}`;
     },
   });

@@ -46,12 +46,12 @@ const QUESTION_WORD_RE = /(?:吗|嘛|么|咋|怎么|为什么|为啥|什么|哪�
 const QUESTION_MID_RE = /(?<!没|不|不管|无论|随便)(?:几点|几号|周几|星期几|咋|怎么|为什么|为啥|什么|哪个|哪里|哪儿|多少|是不是|有没有|能不能|可不可以|要不要|好不好|对不对|行不行)/u;
 const QUESTION_LEAD_RE = /^(?:那|你|那你)?(?:要不要|需不需要|想不想|还想不想)/u;
 const NON_QUESTION_PHRASE_RE = /(?:不知道为什么|怎么都行|怎样都行|什么都好|什么时候都可以|哪里都可以|没什么)/u;
-const REQUEST_RE = /(?:帮我|帮忙|麻烦你|请你|能不能帮我|可以帮我|教我|告诉我|说说|讲讲|发我|给我|推荐|查一下|搜一下|找一下|看一下|写一个|弄一个|来个|整一个)/u;
+const REQUEST_RE = /(?:^改(?:成|为)?[^了口错]|值不值|帮我|帮忙|麻烦你|请你|能不能帮我|可以帮我|教我|告诉我|说说|讲讲|发我|给我|推荐|查一下|搜一下|找一下|看一下|写一个|弄一个|来个|整一个)/u;
 const INVITE_RE = /(?:陪我(?:再)?(?:聊|说(?:说)?话)|(?:再|继续|一起)聊(?:一?会(?:儿)?|一?下|聊|吧)|聊聊(?:嘛|吧|呗|呀)|别(?:急着)?(?:走|睡)(?:[，,、\s]+)?(?:再)?聊|^别(?:走|睡)[吧啦呀。！!～~]*$)/u;
 const ASSISTANT_INVITE_RE = /^(?:那|要不)?我(?:再)?陪你(?:聊(?:一?会(?:儿)?|聊)|说说话)[吧呀。！!～~]*$/u;
 const ACK_RE = /^(?:嗯+|哦+|噢+|喔+|好+|行+|想|可以|愿意|收到|了解|明白|懂了|知道了|ok|okay|没问题|谢谢|多谢|感谢|辛苦了|哈哈+|hhh+|嘻嘻|草|艹|笑死|绝了|666|在|嗯哼|确实|对的|是啊|是的|成|没什么)[呀啦哦喔呢吧啊嘛的滴嘞~～。！!…，,、\s]*$/iu;
 const SETTLED_RE = /(?:说好了|就这么定|扯平|一言为定|成交|定了|好啦|行啦|算啦|先这样|以后再说|下次再说|不说了|不提了|到此为止|翻篇)/u;
-const RETRACT_RE = /^(?:算了|(?:先)?不用(?:了|(?:查|找|讲|说|搜|看|回|管)(?:了)?)|没事了|当我没问|当我没说)[吧啦呀哦喔~～。！!…\s]*$/u;
+const RETRACT_RE = /^(?:(?:算了)?(?:我)?(?:已经)?(?:找到了|解决了|搞定了|弄好了)|算了(?:不用了)?|(?:先)?不用(?:了|(?:推荐|查|找|讲|说|搜|看|回|管)(?:了)?)|没事了|当我没问|当我没说)[吧啦呀哦喔~～。！!…\s]*$/u;
 
 function messageText(msg) {
   return String((typeof msg === 'string' ? msg : (msg?.plain ?? msg?.text)) ?? '')
@@ -67,6 +67,12 @@ export function classifyMessage(msg) {
   }
   if (RETRACT_RE.test(t)) {
     return { kind: 'substantive', text: t, length, settled: true };
+  }
+  const parts = messageClauses(t);
+  if (parts.length > 1 && parts.some(part => RETRACT_RE.test(part))) {
+    const remaining = parts.filter(part => !RETRACT_RE.test(part));
+    if (!remaining.length) return { kind: 'substantive', text: t, length, settled: true };
+    return { ...classifyMessage(remaining.join('，')), text: t, length };
   }
   const ack = ACK_RE.test(t);
   if (QUESTION_MARK_RE.test(t) || QUESTION_LEAD_RE.test(t)) {
@@ -101,11 +107,35 @@ export function hasOpenQuestion(msg) {
 }
 
 function speakerKey(msg) {
-  if (msg && typeof msg === 'object') {
-    if (msg.senderId != null && String(msg.senderId).trim()) return 'id:' + String(msg.senderId).trim();
-    if (msg.senderName != null && String(msg.senderName).trim()) return 'name:' + String(msg.senderName).trim();
-  }
-  return '__default__';
+  // Bare strings are the single-speaker API. Display names cannot authenticate a group member.
+  if (typeof msg === 'string') return '__default__';
+  return typeof msg?.senderId === 'string' && msg.senderId.trim() ? 'id:' + msg.senderId.trim() : null;
+}
+
+function messageClauses(msg) {
+  return messageText(msg).split(/[，,；;。！!\n]+|(?<=[？?])/u).map(s => s.trim()).filter(Boolean);
+}
+
+export function requestChange(msg) {
+  if (msg?.isQuote || msg?.quotedSourceId || msg?.forwarded || msg?.isForwarded || msg?.revoked || msg?.isRevoked) return null;
+  const parts = messageClauses(msg);
+  if (!parts.some(part => RETRACT_RE.test(part))) return null;
+  const other = parts.filter(part => !RETRACT_RE.test(part));
+  const replacement = other.some(part => hasOpenQuestion(part) || INVITE_RE.test(part));
+  if (!replacement && other.some(part => !END_CLAUSE_RE.test(part) && !ACK_RE.test(part))) return null;
+  return replacement ? 'replace' : 'cancel';
+}
+
+export function resolvesRequest(original, msg) {
+  if (!speakerKey(original) || speakerKey(original) !== speakerKey(msg) || !requestChange(msg) ||
+      original.isQuote || original.quotedSourceId || original.isRevoked || original.revoked) return false;
+  const requests = messageClauses(original).filter(hasOpenQuestion);
+  if (requests.length !== 1) return false;
+  const change = messageClauses(msg).find(part => RETRACT_RE.test(part));
+  if (/推荐/u.test(change)) return /推荐/u.test(requests[0]);
+  if (/不用(?:查|搜|找)/u.test(change)) return /找|查|搜|哪|多少|价格|天气/u.test(requests[0]);
+  if (/找到了/u.test(change)) return /找|查|搜|哪|多少|价格|多少钱/u.test(requests[0]);
+  return true;
 }
 
 function continuationReason(list, lastAssistantMessage) {
@@ -113,21 +143,29 @@ function continuationReason(list, lastAssistantMessage) {
   const previous = classifyMessage(lastAssistantMessage);
   let answeringAssistant = previous.kind === 'question' || previous.kind === 'invitation' || ASSISTANT_INVITE_RE.test(previous.text);
   for (const msg of list) {
-    const who = speakerKey(msg);
-    const info = classifyMessage(msg);
-    if (info.kind === 'silence') continue;
-    if (RETRACT_RE.test(info.text)) {
-      pending.delete(who);
-    } else if (info.kind === 'question' || info.kind === 'request' || info.kind === 'invitation') {
-      pending.set(who, info.kind === 'invitation' ? 'invitation' : 'open-question');
-    } else if (info.kind === 'ack' && answeringAssistant) {
-      pending.set(who, 'assistant-answer');
-    } else if (info.kind === 'ending' && pending.get(who) === 'assistant-answer') {
-      pending.delete(who);
+    if (msg.revoked || msg.isRevoked || msg.isSelf) continue;
+    const who = speakerKey(msg) ?? Symbol();
+    const open = pending.get(who) ?? [];
+    for (const part of messageClauses(msg)) {
+      const info = classifyMessage(part);
+      if (RETRACT_RE.test(part)) {
+        if (open.length === 1 && !msg.isQuote && !msg.quotedSourceId && !msg.isForwarded && !msg.forwarded &&
+            (open[0].reason !== 'open-question' || resolvesRequest(open[0].msg, typeof msg === 'string' ? part : { ...msg, plain: part }))) {
+          open.pop();
+        }
+      } else if (info.kind === 'question' || info.kind === 'request' || info.kind === 'invitation') {
+        open.push({ msg: typeof msg === 'string' ? part : { ...msg, plain: part },
+          reason: info.kind === 'invitation' ? 'invitation' : 'open-question' });
+      } else if (info.kind === 'ack' && answeringAssistant && !open.length) {
+        open.push({ reason: 'assistant-answer' });
+      } else if (info.kind === 'ending' && open[0]?.reason === 'assistant-answer') {
+        open.shift();
+      }
+      answeringAssistant = false;
     }
-    answeringAssistant = false;
+    pending.set(who, open);
   }
-  const reasons = [...pending.values()];
+  const reasons = [...pending.values()].flat().map(item => item.reason);
   if (reasons.includes('open-question')) return 'open-question';
   if (reasons.includes('invitation')) return 'invitation';
   return reasons[0] ?? null;

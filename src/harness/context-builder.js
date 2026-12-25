@@ -37,13 +37,33 @@ export function budgetSegments(segments = [], { budgetChars = 1600, dedupeContex
       lines.push(line);
     }
     if (lines.length < min) continue;
-    const block = [header, ...lines].filter(Boolean).join('\n');
-    const cost = block.length + (kept.length ? 2 : 0);
-    if (used + cost > budget) continue;
+    let adoptedLines = lines;
+    let block = [header, ...adoptedLines].filter(Boolean).join('\n');
+    let cost = block.length + (kept.length ? 2 : 0);
+    if (used + cost > budget) {
+      const avail = budget - used - (kept.length ? 2 : 0) - (header ? header.length + 1 : 0);
+      if (avail <= 0) continue;
+      const trimmed = [];
+      let total = 0;
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const add = lines[i].length + (trimmed.length ? 1 : 0);
+        if (total + add > avail) break;
+        trimmed.unshift(lines[i]);
+        total += add;
+      }
+      if (trimmed.length < min) continue;
+      adoptedLines = trimmed;
+      block = [header, ...adoptedLines].filter(Boolean).join('\n');
+      cost = block.length + (kept.length ? 2 : 0);
+    }
     kept.push(block);
     used += cost;
-    for (const key of blockKeys) seen.add(key);
+    for (const line of adoptedLines) {
+      const key = dedupeContext && !/^---\s.+\s---$/u.test(line) ? lineKey(line) : null;
+      if (key) seen.add(key);
+    }
     for (const id of segment.sourceIds ?? []) sourceIds?.add(id);
+    segment.onAdopt?.(adoptedLines);
   }
   return kept.join('\n\n');
 }

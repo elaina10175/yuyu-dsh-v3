@@ -1,6 +1,6 @@
-import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { writeFileDurableAtomic } from '../host/atomic-file.js';
 
 export const failureCooldownMs = count => ([0, 15, 60, 180][Math.min(count, 3)]) * 60_000;
 
@@ -24,15 +24,8 @@ export function proactiveState(dataDir, filename, defaults) {
       return state;
     },
     async save(next) {
-      await mkdir(dataDir, { recursive: true });
-      const tmp = `${file}.${randomUUID()}.tmp`;
-      try {
-        await writeFile(tmp, JSON.stringify(next), { flag: 'wx', mode: 0o600 });
-        await rename(tmp, file);
-        state = next;
-      } finally {
-        await unlink(tmp).catch(() => {});
-      }
+      await writeFileDurableAtomic(file, JSON.stringify(next), { mode: 0o600 });
+      state = next;
     },
   };
 }

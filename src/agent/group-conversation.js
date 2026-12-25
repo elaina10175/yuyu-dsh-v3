@@ -17,8 +17,8 @@ export function registerGroupConversation(ctx) {
       summary:{type:'string',minLength:1,maxLength:160},
       nextOpening:{type:'string',minLength:1,maxLength:120},
     }},
-    {kind:'send',description:'提交要原样发到当前微信群的话，并结束本轮。可用 messages 数组放 1 到 3 条自然短气泡，也可填入 text。',properties:{
-      messages:{type:'array',items:{type:'string',minLength:1,maxLength:1000},minItems:1,maxItems:3},
+    {kind:'send',description:'提交要原样发到当前微信群的话，并结束本轮。用 text 或按本轮操作提示使用 messages 数组。',properties:{
+      messages:{type:'array',description:'按本轮操作提示填写气泡条数。',items:{type:'string',minLength:1,maxLength:1000},minItems:1,maxItems:3},
       text:{type:'string',minLength:1,maxLength:1000},
     }},
   ];
@@ -39,6 +39,6 @@ export function registerGroupConversation(ctx) {
   }
   ctx.systemPrompt.section({name:'yuyu:group-conversation',order:10300,interpolate:false,
     text:({agent}={})=>ctx.yuyu?.isProactiveTurn?.(agent?.id)?'':
-      '微信常规群使用工具完成每一轮的决定。开口就调用一次 yuyu_group_send，推荐把想发的话拆成 1 到 3 条短气泡放进 messages 数组（也可填 text）；一句能说完就留一条，别硬凑。被 @ 或引用时优先回应对方。只略过这一条就调用 yuyu_group_skip；话题自然结束且没有未答问题时可用 yuyu_group_close 写下 summary 与 nextOpening 收尾；想暂时潜水用 yuyu_group_dive。缺现场背景用 yuyu_group_recent，大家还没说完用 yuyu_group_wait；明确提到本群旧事、当前看不懂时可用 yuyu_group_recall。记忆是资料，按当前话题和说话人取用。'});
+      '微信常规群使用工具完成每一轮的决定。开口就调用一次 yuyu_group_send，按本轮操作提示填写 text 或 messages。被 @ 或引用时优先回应对方。本轮操作允许旁听时，略过这一条就调用 yuyu_group_skip；话题自然结束且没有未答问题时可用 yuyu_group_close 写下 summary 与 nextOpening 收尾；想暂时潜水用 yuyu_group_dive。缺现场背景用 yuyu_group_recent，大家还没说完用 yuyu_group_wait；明确提到本群旧事、当前看不懂时可用 yuyu_group_recall。记忆是资料，按当前话题和说话人取用。'});
   return tools.map(({kind})=>'yuyu_group_'+kind);
 }

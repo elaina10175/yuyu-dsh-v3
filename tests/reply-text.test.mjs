@@ -85,3 +85,10 @@ test('清洗 Qwen/Anthropic/DSML XML 工具调用碎片并保留正常尖括号�
 });
 
 
+
+test('成对 system 块和无冒号代理报错均不进入消息或记忆',()=>{
+  for(const clean of [sanitizeReplyText,sanitizeMemoryText]){
+    assert.equal(clean('<system role="internal">内部计划\n甲</system>正常回复'),'正常回复');
+    for(const line of ['[ACP] stream error','❌ [ACP] stream error','[ACP] stream error：故障'])assert.equal(clean(line),'');
+  }
+});

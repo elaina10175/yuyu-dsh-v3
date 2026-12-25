@@ -1,6 +1,9 @@
+import { redactDiagnostic } from '../text/redact.js';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
+import { captureStreamUsage } from '../host/token-usage.js';
+import { generateGeminiTextViaProxy, isGeminiSessionRoute, resolveProviderApiKey, resolveProxyUrl } from '../host/gemini-search.js';
 
 const books = ['public', 'private'];
 const scheduleModes = ['after-midnight', 'same-day'];
@@ -14,7 +17,7 @@ const maxUsedSources = 4;
 const maxSelectedItems = 16;
 const maxProactiveItems = 5;
 const maxQueuedRuns = 6;
-const confidential = /(?:别|不要|不用|请勿|不许)(?!\s*(?:忘|漏|落)).{0,10}(?:写进日记|记进日记|写到日记|记录|归档|记下来)|(?:密码|口令|密钥|令牌|验证码|\b(?:api[\s_-]?key|access[\s_-]?token|refresh[\s_-]?token|token|password|passcode|otp))\s*(?:是|为|[:：=])|\bsk-[A-Za-z0-9_-]{12,}|\bAuthorization\s*[:：]\s*(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}|\bBearer\s+[A-Za-z0-9._~+/=-]{12,}|\b(?:SESSDATA|bili_jct|DedeUserID|ac_time_value)\s*=\s*[^;\s]+/iu;
+const confidential = /(?:别|不要|不用|请勿|不许)(?!\s*(?:忘|漏|落)).{0,10}(?:写进日记|记进日记|写到日记|记录|归档|记下来)|(?:密码|口令|密钥|令牌|验证码|\b(?:api[\s_-]?key|access[\s_-]?token|refresh[\s_-]?token|token|password|passcode|otp))\s*(?:[:：=]\s*(?!(?:null|true|false|undefined)\b)\S+|(?:是|为)\s*(?=[A-Za-z0-9._~+/=-]{4,}|\d{4,})\S+)|\bsk-[A-Za-z0-9_-]{12,}|\bAuthorization\s*[:：]\s*(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}|\bBearer\s+[A-Za-z0-9._~+/=-]{12,}|\b(?:SESSDATA|bili_jct|DedeUserID|ac_time_value)\s*=\s*[^;\s]+/iu;
 const identifiers = /https?:\/\/|@|(?<!\d)\d{5,}(?!\d)|(?:[a-z]:[\\/]|[\w.+-]+@[\w.-]+\.)/iu;
 const publicQuote = /[“「][^”」]{12,}[”」]|(?:说|问|回|讲)[：:]\s*[“「]/u;
 const deterministicErrorCodes = new Set([
@@ -52,13 +55,14 @@ const cleanText = value => {
 const clip = (value, max) => Array.from(cleanText(value)).slice(0, max).join('');
 const safeText = value => typeof value === 'string' && Boolean(cleanText(value).trim()) && !confidential.test(value);
 const failure = (code, detail = '') => {
-  const clipped = clip(detail, 240).trim();
+  const clipped = clip(redactDiagnostic(detail), 240).trim();
   const message = clipped ? `日记暂未完成（${code}）：${clipped}` : '日记暂未完成';
   return Object.assign(new Error(message), { diaryCode: code, diaryDetail: clipped });
 };
 
 function failureCode(finish) {
   const { code, message = '' } = finish?.failure ?? {};
+  if (code === 'model-unavailable') return code;
   if (code === 'TRANSPORT') {
     const detail = /stream ended (?:before|without)/iu.test(message) ? 'premature-eof' :
       /ECONNRESET|other side closed|premature close|terminated/iu.test(message) ? 'connection-closed' :
@@ -72,7 +76,7 @@ function failureCode(finish) {
 function failureDetail(finish, route) {
   const routeLabel = route?.provider && route?.model ? `${route.provider}/${route.model}` : 'model';
   const code = finish?.failure?.code || finish?.kind || 'error';
-  const message = cleanText(finish?.failure?.message ?? '').trim();
+  const message = cleanText(redactDiagnostic(finish?.failure?.message)).trim();
   return clip(message ? `${routeLabel}: ${code} - ${message}` : `${routeLabel}: ${code}`, 240);
 }
 
@@ -125,7 +129,9 @@ function readWork(file, { start, end }, keys) {
       db.prepare(`SELECT project_key,session_id,turn,ended_at,summary FROM work_summaries
         WHERE ended_at>=? AND ended_at<? ORDER BY ended_at DESC,rowid DESC LIMIT 24`).all(start, end);
     return rows.flatMap(row => {
-      const summary = JSON.parse(row.summary);
+      let summary;
+      try { summary = JSON.parse(row.summary); } catch { return []; }
+      if (!summary || typeof summary !== 'object') return [];
       const text = ['goal', 'outcome', 'verification', 'decisions', 'next'].map(key => summary[key]).filter(Boolean).join('\n');
       if (!safeText(text)) return [];
       return [{ id: 'work:' + JSON.stringify([row.project_key, row.session_id, row.turn]), digest: hash(row.summary), text, scope: 'work', occurredAt: row.ended_at }];
@@ -265,19 +271,6 @@ export function parseDiaryJson(raw) {
   }
 }
 
-function publicVoice(persona) {
-  const [character, traits = ''] = (persona?.text ?? '').split('【羽羽逐渐形成的个性】');
-  return [
-    '日常口吻直接、自然。',
-    /嘴硬|别扭|吐槽/u.test(character) ? '有时会嘴硬，适合时轻轻吐槽一句。' : '',
-    /自信|主见/u.test(character) ? '可以保留自己的主见。' : '',
-    /短句|简短|句子很短/u.test(traits) ? '偏向短句和自然停顿。' : '',
-    /直接|坦率|直截了当/u.test(traits) ? '直接说一点自己的看法。' : '',
-    /玩笑|吐槽|幽默/u.test(traits) ? '适合时轻轻调侃一句。' : '',
-    /细节|接话/u.test(traits) ? '可以从一个细节写起。' : '',
-  ].filter(Boolean).join('');
-}
-
 export function diaryRequest(book, persona, items) {
   return [
     { role: 'system', content: [{ type: 'text', text: guide + '\n' + (book === 'public'
@@ -293,9 +286,36 @@ export function diaryRequest(book, persona, items) {
   ];
 }
 
+const validId = (id, max) => typeof id === 'string' && id.trim() && id.length <= max && !/[\x00-\x1f\x7f]/u.test(id);
+export function validateDiaryModel(values) {
+  if (!values || typeof values !== 'object' || Array.isArray(values) ||
+      Object.keys(values).some(key => !['op', 'mode', 'model', 'provider'].includes(key)) ||
+      ('op' in values && values.op !== 'model')) throw new Error('日记模型参数无效');
+  const { mode, provider, model } = values;
+  if (mode === 'auto' && provider === undefined && model === undefined) return { mode };
+  if (mode === 'custom' && validId(provider, 128) && validId(model, 256)) {
+    return { mode, provider: provider.trim(), model: model.trim() };
+  }
+  throw new Error('日记模型模式、提供商或模型名称无效');
+}
+
+export function catalogRoutes(catalog) {
+  const routes = [];
+  for (const entry of catalog?.providers ?? catalog ?? []) {
+    if (!entry || entry.configured === false || entry.enabled === false || entry.available === false) continue;
+    const provider = entry.provider ?? entry.id;
+    for (const item of entry.models ?? [entry.model ?? (entry.provider ? entry.id : null)]) {
+      const model = item?.id ?? item;
+      if (validId(provider, 128) && validId(model, 256) && item?.enabled !== false && item?.configured !== false && item?.available !== false)
+        routes.push({ provider, model });
+    }
+  }
+  return routes;
+}
+
 export class Diary {
-  constructor({ store, readSource, verifySource, write, snapshot, now = Date.now, signal, busy = () => false, onProblem = () => {} }) {
-    Object.assign(this, { store, readSource, verifySource, write, snapshot, now, signal, busy, onProblem });
+  constructor({ store, readSource, verifySource, resolveRecallSources, write, snapshot, now = Date.now, signal, busy = () => false, onProblem = () => {} }) {
+    Object.assign(this, { store, readSource, verifySource, resolveRecallSources, write, snapshot, now, signal, busy, onProblem });
     this.running = null;
     this.queued = [];
     this._queueTail = Promise.resolve();
@@ -316,6 +336,56 @@ export class Diary {
     }
   }
 
+  recentRecall({ book = 'private', days = 3, maxChars = 320, now = Date.now(), onSources } = {}) {
+    const recall = { text: '', sourceIds: [], dates: [] };
+    if (!books.includes(book) || !Number.isSafeInteger(days) || days < 1 ||
+        !Number.isSafeInteger(maxChars) || maxChars < 1 || !Number.isFinite(now)) return recall;
+    const header = '【你这几天的日记印象（自然记得就好，没聊到不用硬提）】';
+    const rows = this.store.db.prepare(`SELECT date,title,body,sources FROM diary_entries
+      WHERE book=? AND status='ready' AND date BETWEEN ? AND ? ORDER BY date DESC`);
+    const ids = new Set();
+    const wxIds = new Set();
+    const revoked = id => this.store.policy?.sourceIsRevoked(id);
+    for (const row of rows.iterate(book, dateAt(now - (days - 1) * dayMs), dateAt(now))) {
+      let sources;
+      try { sources = JSON.parse(row.sources); } catch { continue; }
+      if (!Array.isArray(sources) || sources.some(src => typeof src?.id !== 'string' || !src.id || revoked(src.id))) continue;
+      const resolved = this.resolveRecallSources ? this.resolveRecallSources(sources, book, this.range(row.date)) : [];
+      if (!resolved || resolved.some(revoked)) continue;
+      if (!safeText(row.title) || !safeText(row.body)) continue;
+      const title = row.title.replace(/\s+/gu, ' ').trim();
+      const sentence = row.body.trim().match(/^[^。！？!?\r\n]+[。！？!?]?/u)?.[0];
+      if (!sentence) continue;
+      const prefix = `\n- ${row.date.slice(5)}《${clip(title, 42)}》：`;
+      const left = maxChars - (recall.text || header).length - prefix.length;
+      if (left < 2) continue;
+      const excerpt = sentence.length <= Math.min(left, 90) ? sentence :
+        sentence.slice(0, Math.min(left, 90) - 1).replace(/[\uD800-\uDBFF]$/u, '') + '…';
+      recall.text = (recall.text || header) + prefix + excerpt;
+      recall.dates.push(row.date);
+      for (const source of sources) {
+        ids.add(source.id);
+        if (source.kind !== undefined && source.kind !== 'text') continue;
+        if (/^wxdb:[a-f0-9]{64}$/u.test(source.id)) wxIds.add(source.id);
+      }
+      for (const id of resolved) {
+        ids.add(id);
+        if (/^wxdb:[a-f0-9]{64}$/u.test(id)) wxIds.add(id);
+      }
+    }
+    recall.sourceIds = [...wxIds];
+    if (recall.text) onSources?.([...ids]);
+    return recall;
+  }
+
+  get modelConfig() {
+    try { return validateDiaryModel(JSON.parse(this.store.meta('yuyu_diary_model'))); }
+    catch { return { mode: 'auto' }; }
+  }
+  setModel(values = {}) {
+    this.store.setMeta('yuyu_diary_model', JSON.stringify(validateDiaryModel(values)));
+    return this.view();
+  }
   get time() { return this.store.meta('yuyu_diary_time') ?? defaultTime; }
   get mode() {
     const stored = this.store.meta('yuyu_diary_mode');
@@ -356,7 +426,7 @@ export class Diary {
       status=excluded.status,title=excluded.title,body=excluded.body,sources=excluded.sources,
       updated_at=excluded.updated_at,retry_at=excluded.retry_at,error_code=excluded.error_code,
       error_detail=excluded.error_detail,attempts=excluded.attempts`)
-      .run(date, book, status, title, body, JSON.stringify(sources), this.now(), retryAt, errorCode ?? '', clip(errorDetail ?? '', 240), Number(attempts) || 0);
+      .run(date, book, status, title, body, JSON.stringify(sources), this.now(), retryAt, errorCode ?? '', clip(redactDiagnostic(errorDetail), 240), Number(attempts) || 0);
   }
   emptyNeedsRecheck(date, row, now = this.now()) {
     if (!row || row.status !== 'empty') return false;
@@ -390,7 +460,7 @@ export class Diary {
       retryAt: row.retry_at,
     };
     if (row.error_code) item.errorCode = row.error_code;
-    if (row.error_detail) item.errorDetail = row.error_detail;
+    if (row.error_detail) item.errorDetail = redactDiagnostic(row.error_detail);
     if (Number(row.attempts) > 0) item.attempts = Number(row.attempts);
     if (row.status === 'retry' && row.retry_at == null) item.autoRetryPaused = true;
     const recheckAt = !willWrite ? this.emptyPendingRecheckAt(date, row) : null;
@@ -406,12 +476,30 @@ export class Diary {
         book: row.book,
         status: row.status,
         errorCode: row.error_code || '',
-        errorDetail: row.error_detail || '',
+        errorDetail: redactDiagnostic(row.error_detail),
         attempts: Number(row.attempts) || 0,
         updatedAt: row.updated_at,
         retryAt: row.retry_at ?? null,
         autoRetryPaused: row.status === 'retry' && row.retry_at == null,
       }));
+  }
+  calendarIndex(limit = 90) {
+    const cap = Math.max(1, Math.min(180, Number(limit) || 90));
+    const rows = this.store.db.prepare(`SELECT date,book,status FROM diary_entries
+      ORDER BY date DESC, book ASC LIMIT ?`).all(cap * 2);
+    const byDate = new Map();
+    for (const row of rows) {
+      if (!row?.date) continue;
+      let item = byDate.get(row.date);
+      if (!item) {
+        if (byDate.size >= cap) continue;
+        item = { date: row.date, publicStatus: null, privateStatus: null };
+        byDate.set(row.date, item);
+      }
+      if (row.book === 'public') item.publicStatus = row.status ?? null;
+      else if (row.book === 'private') item.privateStatus = row.status ?? null;
+    }
+    return [...byDate.values()];
   }
   defaultViewDate() {
     const now = this.now();
@@ -428,10 +516,15 @@ export class Diary {
       date,
       today,
       latest: today,
+      modelConfig: this.modelConfig,
+      effectiveRoute: this.routes?.()[0] ?? (this.modelConfig.mode === 'custom'
+        ? { provider: this.modelConfig.provider, model: this.modelConfig.model } : null),
+      ...(this.availableModels ? { availableModels: this.availableModels() } : {}),
       time: this.time,
       mode: this.mode,
       books: books.map(book => this.entry(date, book, range)),
       retryableDates: this.retryableList(),
+      calendar: this.calendarIndex(),
     };
   }
   idle() {
@@ -470,9 +563,9 @@ export class Diary {
         }
         const usedRaw = result?.used;
         const usedValidArray = Array.isArray(usedRaw) && usedRaw.every(index => Number.isInteger(index) && items[index - 1]);
-        const uniqueUsed = usedValidArray ? [...new Set(usedRaw)] : [];
-        if (!safeText(result?.title) || result.title.length > 42 || !safeText(result?.body) || result.body.length > 900 ||
-            !usedValidArray || uniqueUsed.length < 1 || uniqueUsed.length > maxUsedSources) {
+        const uniqueUsed = usedValidArray ? [...new Set(usedRaw)].slice(0, maxUsedSources) : [];
+        if (!safeText(result?.title) || result.title.length > 60 || !safeText(result?.body) || result.body.length > 1500 ||
+            !usedValidArray || uniqueUsed.length < 1) {
           throw failure('invalid-fields', '返回字段或禁记内容校验未通过');
         }
         const sources = uniqueUsed.map(index => {
@@ -486,7 +579,7 @@ export class Diary {
           if (!this.signal?.aborted) {
             const code = error?.diaryCode ?? (error?.name === 'AbortError' ? 'aborted' : 'source-or-runtime');
             const detail = error?.diaryDetail ?? (error?.message && error.message !== '日记暂未完成' ? clip(error.message, 240) : '');
-            this.onProblem({ date, book, code, detail });
+            this.onProblem({ date, book, code, detail:redactDiagnostic(detail) });
           }
           throw error;
         }
@@ -496,7 +589,7 @@ export class Diary {
           const attempts = (Number(previous?.attempts) || 0) + 1;
           const retryAt = nextRetryAt(this.now(), attempts, code);
           this.save(date, book, 'retry', { retryAt, errorCode: code, errorDetail: detail, attempts });
-          this.onProblem({ date, book, code, detail });
+          this.onProblem({ date, book, code, detail:redactDiagnostic(detail) });
         }
       }
     }
@@ -541,8 +634,7 @@ export class Diary {
   }
 }
 
-export function openDiary({ ctx, core, signal, workFile, withSources, busy }) {
-  if (!core.store || !core.retrieval?.diarySources) return null;
+export function trackSessionRoute({ ctx, core, signal }) {
   let sessionRoute = null;
   try {
     const saved = JSON.parse(core.store.meta('yuyu_diary_last_session_route') || 'null');
@@ -566,9 +658,114 @@ export function openDiary({ ctx, core, signal, workFile, withSources, busy }) {
       signal.addEventListener('abort', () => detach(), { once: true });
     }
   }
+  return () => sessionRoute;
+}
+
+export function createProxyWriter({ ctx, providerConfig, credentialsPath, env, proxyUrl, resolveProxyUrl: getProxy = resolveProxyUrl, requestImpl, tokenUsageStore }) {
+  return async function proxyWrite(route, messages, signal) {
+    if (!['google', 'google-free'].includes(route.provider) && !isGeminiSessionRoute(route)) return null;
+    let config;
+    try { config = await providerConfig?.(route.provider); } catch { return null; }
+    const baseUrl = config?.baseURL || undefined;
+    // Leave third-party endpoints and their own credentials to the configured DSH adapter.
+    if (baseUrl && !/^https:\/\/generativelanguage\.googleapis\.com(?::443)?(?:\/|$)/i.test(baseUrl)) return null;
+    const apiKey = await resolveProviderApiKey(route.provider, { env, credentialsPath, apiKeyEnv: config?.apiKeyEnv });
+    if (!apiKey) return null;
+    const proxy = typeof proxyUrl === 'function' ? await proxyUrl() : proxyUrl ?? await getProxy({ env });
+    if (!proxy) return null;
+    const result = await generateGeminiTextViaProxy({ model: route.model, messages, apiKey, baseUrl,
+      proxyUrl: proxy, signal, requestImpl });
+    if (result.usage) {
+      const usage = { bucket: 'background', ...route, usage: result.usage };
+      try {
+        if (tokenUsageStore) tokenUsageStore.record(usage);
+        else (ctx.get?.('yuyu') ?? ctx.yuyu)?.recordTokenUsage?.(usage);
+      } catch {}
+    }
+    if (!result.ok) throw Object.assign(new Error(result.error), { code: result.code });
+    return result.text;
+  };
+}
+
+export function openDiary({ ctx, core, signal, workFile, withSources, busy, credentialsPath = '', listModels,
+  providerConfig, proxyUrl, resolveProxyUrl: getProxy = resolveProxyUrl, requestImpl, env, tokenUsageStore }) {
+  if (!core.store || !core.retrieval?.diarySources) return null;
+  const currentSessionRoute = trackSessionRoute({ ctx, core, signal });
   const withOptions = (book, range, action) => withSources(allowsScope =>
     action({ ...range, allowsScope, book, owner: 'person:owner' }));
-  return new Diary({
+  const resolveSources = (sources, book, range) => withOptions(book, range, options => {
+    const eventIds = new Set();
+    for (const { id, digest } of sources) {
+      let reference;
+      if (id.startsWith('work:')) {
+        if (book !== 'private') return null;
+        let keys;
+        try { keys = JSON.parse(id.slice(5)); } catch { return null; }
+        if (!Array.isArray(keys) || keys.length !== 3 || typeof keys[0] !== 'string' ||
+            typeof keys[1] !== 'string' || !['string', 'number'].includes(typeof keys[2])) return null;
+        reference = readWork(workFile, range, keys)[0];
+      } else {
+        reference = core.retrieval.diaryReference(id, options);
+      }
+      const digestMatches = reference?.digest === digest
+        || (typeof reference?.legacyDigest === 'string' && reference.legacyDigest === digest);
+      if (!digestMatches || !safeText(reference?.text) ||
+          (reference.input && !safeText(reference.input))) return null;
+      for (const eventId of reference.eventIds ?? []) eventIds.add(eventId);
+    }
+    return [...eventIds];
+  });
+  let available = [], refreshing, refreshedAt = 0;
+  const refresh = () => {
+    if (!listModels || Date.now() - refreshedAt < 60_000) return;
+    if (refreshing) return refreshing;
+    try {
+      const result = listModels();
+      if (!result?.then) {
+        available = catalogRoutes(result);
+        refreshedAt = Date.now();
+        return;
+      }
+      refreshing = result.then(data => { available = catalogRoutes(data); refreshedAt = Date.now(); })
+        .catch(() => {}).finally(() => { refreshing = null; });
+      return refreshing;
+    } catch {}
+  };
+  refresh();
+  const primaryRoutes = () => {
+    if (diary.modelConfig.mode === 'custom') {
+      const { provider, model } = diary.modelConfig;
+      return validId(provider, 128) && validId(model, 256) ? [{ provider, model }] : [];
+    }
+    let selection;
+    try { selection = ctx.get?.('agentDefaultModel')?.currentSelection?.(); } catch {}
+    const candidates = [];
+    const append = route => {
+      if (!validId(route?.provider, 128) || !validId(route.model, 256)) return;
+      const { provider, model } = route;
+      if (!candidates.some(r => r.provider === provider && r.model === model)) candidates.push({ provider, model });
+    };
+    
+    append(currentSessionRoute());
+    append(selection);
+    return candidates;
+  };
+  const fallbacks = primary => {
+    const providers = new Set(primary.map(r => r.provider));
+    const extra = [];
+    for (const route of available) {
+      if (extra.length === 2) break;
+      if (!/^(?:deepseek(?:-account)?|dashscope(?:-\d+)?|workbuddy|qwen-token-plan-cn)$/i.test(route.provider) ||
+          /embed|rerank|image|audio|tts|video|vision|ocr|wanx|stable-diffusion/i.test(route.model) ||
+          providers.has(route.provider)) continue;
+      providers.add(route.provider);
+      extra.push({ ...route });
+    }
+    return extra;
+  };
+  const proxyWrite = createProxyWriter({ ctx, providerConfig, credentialsPath, env, proxyUrl, resolveProxyUrl: getProxy, requestImpl, tokenUsageStore });
+
+  const diary = new Diary({
     store: core.store,
     signal,
     busy,
@@ -580,35 +777,45 @@ export function openDiary({ ctx, core, signal, workFile, withSources, busy }) {
       if (book === 'public') return interleave([desktop, groups]);
       return interleave([desktop, groups, core.retrieval.diarySources(options, 'private'), readWork(workFile, range)]);
     }),
-    verifySource: (sources, book, range) => withOptions(book, range, options => sources.every(({ id, digest }) => {
-      const reference = id.startsWith('work:') ? (book === 'private' && readWork(workFile, range, JSON.parse(id.slice(5)))[0]) :
-        core.retrieval.diaryReference(id, options);
-      return reference?.digest === digest && safeText(reference.text) &&
-        (!reference.input || safeText(reference.input));
-    })),
+    verifySource: (sources, book, range) => resolveSources(sources, book, range) !== null,
+    resolveRecallSources: resolveSources,
     async write(messages, lifetime) {
       const llm = ctx.get?.('llm');
-      const defaultSelection = ctx.get?.('agentDefaultModel')?.currentSelection?.();
-      const candidates = [];
-      const seen = new Set();
-      for (const candidate of [sessionRoute, defaultSelection]) {
-        if (!candidate?.provider || !candidate?.model) continue;
-        const route = { provider: String(candidate.provider), model: String(candidate.model) };
-        const key = `${route.provider}\0${route.model}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        candidates.push(route);
+      const pending = refresh();
+      const locked = diary.modelConfig.mode === 'custom';
+      const candidates = primaryRoutes();
+      const canRetry = () => lastCode.startsWith('model-transport-') || lastCode === 'model-unavailable';
+      // Start the preferred model immediately. Only wait for discovery when a fallback is needed.
+      async function* attempts() {
+        for (const route of candidates) {
+          yield route;
+          if (locked || !canRetry() || lifetime?.aborted) return;
+        }
+        if (locked) return;
+        if (!canRetry() || lifetime?.aborted) return;
+        if (pending) {
+          let timer;
+          try { await Promise.race([pending, new Promise(resolve => { timer = setTimeout(resolve, 1500); })]); }
+          finally { clearTimeout(timer); }
+        }
+        for (const route of fallbacks(candidates)) {
+          yield route;
+          if (!canRetry()) break;
+        }
       }
-      if (!candidates.length || !llm) throw failure('model-unavailable', '未检测到可用模型路由');
-
       const errors = [];
-      let lastCode = 'source-or-runtime';
-      for (const route of candidates) {
+      let lastCode = 'model-unavailable';
+      for await (const route of attempts()) {
         if (lifetime?.aborted) break;
         const reqSignal = lifetime ? AbortSignal.any([lifetime, AbortSignal.timeout(60_000)]) : AbortSignal.timeout(60_000);
         let text = '', finish;
+        const meter = captureStreamUsage(ctx, route);
         try {
+          const generated = await proxyWrite(route, messages, reqSignal);
+          if (generated !== null) return parseDiaryJson(generated);
+          if (!llm?.stream) throw failure('model-unavailable');
           for await (const chunk of llm.stream({ provider: route.provider, model: route.model, purpose: 'compaction', maxTokens: 4096, signal: reqSignal, messages })) {
+            meter.observe(chunk);
             if (chunk.type === 'text-delta') text += chunk.text;
             if (chunk.type === 'finish') finish = chunk.reason;
           }
@@ -619,19 +826,28 @@ export function openDiary({ ctx, core, signal, workFile, withSources, busy }) {
           errors.push(failureDetail(finish, route));
         } catch (error) {
           if (lifetime?.aborted) throw error;
+          if (['invalid-json', 'invalid-fields'].includes(error?.diaryCode)) throw error;
           if (error?.diaryCode) {
             lastCode = error.diaryCode;
             errors.push(`${route.provider}/${route.model}: ${error.diaryCode}${error.diaryDetail ? ' - ' + error.diaryDetail : ''}`);
           } else {
-            lastCode = failureCode({ failure: error });
+            lastCode = /^(?:AUTH|QUOTA|INVALID_REQUEST|400|401|403|429)$/u.test(error?.code) ? failureCode({failure:error}) :
+              reqSignal.aborted || /fetch failed|network|socket|ECONN|ENOTFOUND/i.test(error?.message)
+              ? 'model-transport-network' : failureCode({ failure: error });
             errors.push(failureDetail({ kind: error?.name ?? 'error', failure: error }, route));
           }
+        } finally {
+          meter.record();
         }
       }
       if (lifetime?.aborted) throw Object.assign(new Error('日记写作已取消'), { name: 'AbortError' });
-      throw failure(lastCode, errors.join('；'));
+      throw failure(lastCode, errors.join('；') || '未检测到可用模型路由');
     },
   });
+  diary.currentSessionRoute = currentSessionRoute;
+  diary.routes = () => { const primary = primaryRoutes(); return primary.length || diary.modelConfig.mode === 'custom' ? primary : fallbacks(primary); };
+  if (listModels) diary.availableModels = () => { refresh(); return available.map(route => ({ ...route })); };
+  return diary;
 }
 
 function interleave(lists) {

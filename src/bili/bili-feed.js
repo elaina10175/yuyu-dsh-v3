@@ -1,9 +1,9 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, rename, unlink, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
+import { writeFileDurableAtomic } from '../host/atomic-file.js';
 import { BVID_PATTERN, createBiliApi, dynamicNote, isPublicBiliRecord, readBiliFile } from './bili-api.js';
 
-const BLOCKED = /私信|私聊|\bdm\b|dm-|陌生人|m[id]{2}\s*\d|\bQQ\b|报备|收件|额度|发给我|推给我|仅自己可见|仅好友可见|仅粉丝可见|政治|政党|政坛|时政|选举|政府|领导人|国家主席|党派|娱乐八卦|娱乐新闻|娱乐圈|娱圈|饭圈|明星|绯闻|塌房|狗仔|热搜|吃瓜|群聊|群友|聊天记录|评论区吵|互关|互粉|求关注|抽奖转发|喊话|调试|堆栈|测试日志|运行日志|\b(?:debug|traceback|stack trace|dry[- ]run|sessdata|bili_jct|buvid3|wxid_\w+)\b|@chatroom|space\.bilibili\.com\/\d+/iu;
+const BLOCKED = /私信|私聊|dm-|仅自己可见|仅好友可见|仅粉丝可见|聊天记录|堆栈|\b(?:traceback|stack trace|sessdata|bili_jct|buvid3|wxid_\w+)\b|@chatroom/iu;
 const TYPES = { diary: '随记', score: '评分', favorite: '收藏', dynamic: '动态', quota: '公开随记',
   video: '视频', comment: '公开评论', anecdote: '趣事', thought: '感想' };
 const FIELDS = ['title', 'text', 'quote', 'reason', 'anecdote'];
@@ -107,8 +107,9 @@ function normalizeEntry(row, type, account) {
   const bvid = [row.bvid, row.bv, row.bvId, video.bvid, video.bv, link, rawTitle, rawText].map(value => string(value).match(BVID_PATTERN)?.[0]).find(Boolean) ?? '';
   const dynamicId = type === 'dynamic' ? String(row.id ?? row.id_str ?? '').match(/^(?:dynamic:)?(\d{12,24})$/u)?.[1] ?? '' : '';
   const url = bvid ? `https://www.bilibili.com/video/${bvid}` : dynamicId ? `https://www.bilibili.com/opus/${dynamicId}` : '';
-  const cover = row.pic || row.cover || video.pic || video.cover;
-  const pic = /^https:\/\/[\w.-]+\.hdslb\.com\/[\w./-]+$/iu.test(string(cover)) ? cover : '';
+  const cover = string(row.pic || row.cover || video.pic || video.cover).trim();
+  const pic = /^https?:\/\/[\w.-]+\.hdslb\.com\/[\w./@%-]+(?:\?[\w=&.%-]+)?$/iu.test(cover)
+    ? cover.replace(/^http:\/\//iu, 'https://') : '';
   const at = timestamp(row.at ?? row.pub_ts ?? row.createdAt ?? row.created_at ?? row.updatedAt ?? row.timestamp ?? row.date);
   const scoreValue = row.score ?? row.rating ?? video.score ?? (['score', 'video'].includes(type) ? row.value : null);
   const score = (typeof scoreValue === 'number' || /^(?:\d+\.?\d*|\.\d+)$/u.test(string(scoreValue))) && Number.isFinite(Number(scoreValue))
@@ -234,16 +235,8 @@ export function createBiliFeed({ home, stateDir, biliDir, accountDir, cacheFile,
     for (const entry of safeEntries.sort(compareRecent)) if (!byId.has(entry.id)) byId.set(entry.id, entry);
     const snapshot = { generatedAt: new Date(now()).toISOString(), entries: [...byId.values()] };
     signal?.throwIfAborted();
-    await mkdir(path.dirname(cacheFile), { recursive: true });
-    const pending = `${cacheFile}.${randomUUID()}.tmp`;
-    try {
-      await writeFile(pending, JSON.stringify(snapshot, null, 2), { flag: 'wx', mode: 0o600 });
-      signal?.throwIfAborted();
-      await rename(pending, cacheFile);
-      setMemory(snapshot, account);
-    } finally {
-      await unlink(pending).catch(() => {});
-    }
+    await writeFileDurableAtomic(cacheFile, JSON.stringify(snapshot, null, 2), { mode: 0o600, signal });
+    setMemory(snapshot, account);
   }
 
   function refresh({ force = false } = {}) {

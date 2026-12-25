@@ -1,4 +1,5 @@
-import {mkdirSync,readFileSync,renameSync,writeFileSync} from 'node:fs';
+import {readFileSync} from 'node:fs';
+import {writeFileDurableAtomicSync} from '../host/atomic-file.js';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 
@@ -7,12 +8,11 @@ const read=(file,fallback='')=>{try{return readFileSync(file,'utf8');}catch{retu
 const scenes=new Set(['wechat-private','wechat-group','desktop-private','work-private']);
 
 /**
- * 羽羽人设视图：SurfCore 固定角色是唯一真源；服务不可用时退回本地只读文件，
- * 保证微信仍能启动，但不会悄悄改用 SurfCore 的“当前角色”。
+ * 原生模式只读取发布版本。旧后端保留远端服务与本地只读回退。
  */
 export class PersonaService {
- constructor({service=null,localDir,cacheDir,logger=()=>{}}={}){
-  Object.assign(this,{serviceSource:service,localDir,cacheDir,logger});
+ constructor({store=null,service=null,localDir,cacheDir,logger=()=>{}}={}){
+  Object.assign(this,{store,serviceSource:service,localDir,cacheDir,logger});
   this.turns=new Map();
   this.published=new Map();
   this.local={core:'',tone:'',style:{},revision:null};
@@ -22,6 +22,11 @@ export class PersonaService {
  // SurfCore 插件可能比羽羽晚加载；每次用时再解析，不把 null 固化在构造时。
  resolveService(){const value=this.serviceSource;try{return typeof value==='function'?value():value;}catch{return null;}}
  initialize(){
+  if(this.store){
+   const status=this.store.initialize({seedDir:this.localDir});
+   this.last.source=status.source;
+   return status;
+  }
   const core=read(path.join(this.localDir,'character.md'));
   const tone=read(path.join(this.localDir,'voice.md'));
   let style={};try{style=JSON.parse(read(path.join(this.localDir,'style.json'),'{}'));}catch{}
@@ -49,10 +54,8 @@ export class PersonaService {
   this.published.set(scene,snapshot);
   if(!this.cacheDir)return;
   try{
-   mkdirSync(this.cacheDir,{recursive:true});
    const file=path.join(this.cacheDir,scene+'.json');
-   writeFileSync(file+'.pending',JSON.stringify(snapshot),{mode:0o600});
-   renameSync(file+'.pending',file);
+   writeFileDurableAtomicSync(file,JSON.stringify(snapshot),{mode:0o600});
   }catch{this.last.error='persona.cache-write-failed';}
  }
  cachedSnapshot(scene){
@@ -73,6 +76,11 @@ export class PersonaService {
   return{...snapshot,mode:'full'};
  }
  snapshot(scene='wechat-private',{mode='full'}={}){
+  if(this.store){
+   const snap=this.withGrowth(this.store.snapshot(scene,{mode}));
+   this.last={scene,mode,revision:snap.revision,source:snap.source,at:Date.now(),error:null,layers:snap.layers,truncated:snap.truncated};
+   return snap;
+  }
   if(!scenes.has(scene))throw new Error('不支持的羽羽场景');
   let service=this.resolveService();
   if(service?.ensure&&!this.remoteReady){this.initialize();service=this.resolveService();}
@@ -97,15 +105,18 @@ export class PersonaService {
   return this.withGrowth(fallback);
  }
  withGrowth(snapshot){
-  const growth=this.selfGrowthContext?.();
+  let highlightSourceIds=[];
+  const growth=this.highlightsContext?.({onSources:ids=>{highlightSourceIds=ids;}});
   if(!growth)return snapshot;
   const text=snapshot.text+'\n\n'+growth;
-  return{...snapshot,text,revision:hash(snapshot.revision+'\n'+growth)};
+  const revision=hash(snapshot.revision+'\n'+growth);
+  return{...snapshot,text,revision,...(this.store?{runtimeRevision:revision}:{}),highlightSourceIds,textWithoutHighlights:snapshot.text};
  }
+ highlightsRevoked(snapshot){return snapshot?.highlightSourceIds?.some(id=>this.highlightSourceIsRevoked?.(id))===true;}
  // 回合开始时冻结；同一个 session 的工具调用、重试、超时恢复都读这份文本。
  beginTurn(sessionId,scene='wechat-private',turnKey=null,{mode='full'}={}){
   const current=this.turns.get(sessionId);
-  if(turnKey&&current?.turnKey===turnKey&&current.scene===scene&&current.mode===mode)return current;
+  if(turnKey&&current?.turnKey===turnKey&&current.scene===scene&&current.mode===mode&&!this.highlightsRevoked(current))return current;
   const snap=this.snapshot(scene,{mode});
   const frozen={...snap,style:structuredClone(snap.style??this.local.style),scene,mode:snap.mode??mode,turnKey,at:Date.now()};
   this.turns.set(sessionId,frozen);
@@ -114,9 +125,26 @@ export class PersonaService {
  endTurn(sessionId){this.turns.delete(sessionId);}
  useTurnSnapshot(sessionId,snapshot){this.turns.set(sessionId,structuredClone(snapshot));}
  turnScene(sessionId){return this.turns.get(sessionId)?.scene??null;}
- textFor(sessionId){return this.turns.get(sessionId)?.text??this.localSnapshot('wechat-private').text;}
- styleFor(sessionId){return structuredClone(this.turns.get(sessionId)?.style??this.local.style);}
+ textFor(sessionId){
+  const turn=this.turns.get(sessionId);
+  return (this.highlightsRevoked(turn)?turn.textWithoutHighlights:turn?.text)??(this.store?this.store.snapshot('wechat-private'):this.localSnapshot('wechat-private')).text;
+ }
+ styleFor(sessionId){return structuredClone(this.turns.get(sessionId)?.style??(this.store?this.store.snapshot().style:this.local.style));}
+ revisionFor(scene,{mode='full'}={}){
+  if(!scenes.has(scene))throw new Error('不支持的羽羽场景');
+  if(this.store)return this.withGrowth(this.store.snapshot(scene,{mode})).revision;
+  let remote;
+  try { remote=this.resolveService()?.snapshot?.({scene}); } catch {}
+  const valid=remote?.ok&&remote.text&&remote.revision&&(!remote.characterId||remote.characterId==='yuyu');
+  const view=valid?remote:this.published.get(scene)??this.localSnapshot(scene);
+  return this.withGrowth(this.applyMode(view,mode)).revision;
+ }
  status(){
+  if(this.store){
+   const native=this.store.status();
+   return{...native,native,remote:null,turns:this.turns.size,last:this.last,
+    runtimeRevision:native.initialized?this.revisionFor(this.last.scene??'wechat-private',{mode:this.last.mode}):null};
+  }
   let remote=null;
   try{remote=this.resolveService()?.status?.()??null;}catch{}
   return{localRevision:this.local.revision,turns:this.turns.size,last:this.last,remote};

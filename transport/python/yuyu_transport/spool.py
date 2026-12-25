@@ -1,12 +1,37 @@
 """单进程拥有的 SQLite spool。提交失败向上抛出，不返回成功确认。"""
 import hashlib
+import re
 import json
 import sqlite3
+import time
+from pathlib import Path
 from contextlib import contextmanager
 
 
 # SQLite needs this predicate explicitly to use the partial index, even for a single active state.
 _ACTIVE_COMMANDS = "state IN ('received','executing','unknown')"
+_SETTLED_STATES = "state IN ('confirmed','failed','cancelled')"
+_MIB = 1024 * 1024
+STORAGE_LIMIT = 256 * _MIB
+_RETENTION_MS = 7 * 24 * 3600 * 1000
+
+
+def failure_code(code):
+    if isinstance(code, str) and re.fullmatch(r"[a-z0-9:-]{1,64}", code):
+        return {"code": code}
+    return {}
+
+
+def storage_bytes(name):
+    if not name:
+        return 0
+    total = 0
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        try:
+            total += Path(name + suffix).stat().st_size
+        except FileNotFoundError:
+            pass
+    return total
 
 
 def encoded(value):
@@ -46,7 +71,19 @@ class Spool:
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,event_id TEXT UNIQUE NOT NULL,
                 payload TEXT NOT NULL,hash TEXT NOT NULL,acked INTEGER NOT NULL DEFAULT 0);
               CREATE INDEX IF NOT EXISTS idx_inbound_unacked ON inbound(seq) WHERE acked=0;
+              CREATE TABLE IF NOT EXISTS inbound_retention(
+                seq INTEGER PRIMARY KEY, stream TEXT NOT NULL, through_seq INTEGER NOT NULL, acked_at INTEGER);
               CREATE TABLE IF NOT EXISTS observations(source_id TEXT PRIMARY KEY,payload TEXT NOT NULL,hash TEXT NOT NULL);
+              CREATE INDEX IF NOT EXISTS idx_observation_verification ON observations(
+                json_extract(payload,'$.chatId'),json_extract(payload,'$.shard'),json_extract(payload,'$.localId'))
+                WHERE json_extract(payload,'$.disposition') IN ('text','media','pat');
+              CREATE TABLE IF NOT EXISTS revocations(
+                source_id TEXT PRIMARY KEY REFERENCES observations(source_id), payload TEXT NOT NULL,
+                acked INTEGER NOT NULL DEFAULT 0);
+              -- The interjection query covers all observed kinds in a short time range.
+              CREATE INDEX IF NOT EXISTS idx_observations_group_time
+                ON observations(CAST(json_extract(payload,'$.sentAt') AS INTEGER))
+                WHERE json_extract(payload,'$.chatType')='group';
               CREATE INDEX IF NOT EXISTS idx_observations_group_text_recent
                 ON observations(
                   json_extract(payload,'$.accountId'),
@@ -96,15 +133,34 @@ class Spool:
                 outcome TEXT NOT NULL, command_id TEXT, lease_id TEXT, stages TEXT NOT NULL);
             """)
             with self.transaction():
+                if "quarantined" not in {row[1] for row in self.db.execute("PRAGMA table_info(inbound)")}:
+                    self.db.execute("ALTER TABLE inbound ADD COLUMN quarantined INTEGER NOT NULL DEFAULT 0")
                 for key, value in (("schema", "1"), ("account", account_id), ("generation", generation)):
                     row = self.db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
                     if row and row[0] != value:
                         raise ValueError("spool binding/schema mismatch")
                     self.db.execute("INSERT OR IGNORE INTO meta VALUES (?,?)", (key, value))
+                # Legacy rows lack an acknowledgement time. Start a full retention
+                # window now, and only map rows with corroborating shard evidence.
+                if not self.db.execute("SELECT 1 FROM meta WHERE key='retention-v1'").fetchone():
+                    self.db.execute("""
+                        INSERT OR IGNORE INTO inbound_retention(seq,stream,through_seq,acked_at)
+                        SELECT i.seq,c.stream,json_extract(o.payload,'$.localId'),
+                               CASE WHEN i.acked=1 THEN ? END
+                        FROM inbound i JOIN observations o ON o.source_id=i.event_id
+                        JOIN cursor c ON c.stream='wxdb-local-id:' || json_array(
+                            json_extract(o.payload,'$.chatId'),json_extract(o.payload,'$.shard'))
+                        WHERE json_type(o.payload,'$.localId')='integer'
+                          AND json_extract(o.payload,'$.localId') BETWEEN 1 AND c.value
+                          AND json_extract(i.payload,'$.chatId')=json_extract(o.payload,'$.chatId')
+                          AND json_extract(i.payload,'$.sourceCursor')=json_extract(o.payload,'$.sourceCursor')
+                    """, (int(time.time() * 1000),))
+                    self.db.execute("INSERT INTO meta VALUES ('retention-v1','true')")
                 # 已写 executing 但没有持久结果，进程重启后只允许核对，不再调用发送器。
                 for row in self.db.execute(f"SELECT command_id,lease_id FROM commands WHERE state='executing' AND {_ACTIVE_COMMANDS}").fetchall():
                     receipt = encoded(dict(commandId=row[0], leaseId=row[1], status="unknown", evidence=None))
                     self.db.execute("UPDATE commands SET state='unknown',receipt=?,receipt_acked=0 WHERE command_id=?", (receipt, row[0]))
+            self.compact_settled_commands()
         except BaseException:
             self.db.close()
             raise
@@ -157,6 +213,45 @@ class Spool:
         row = self.db.execute("SELECT payload FROM observations WHERE source_id=?", (source_id,)).fetchone()
         return json.loads(row[0]) if row else None
 
+    def observed_ids(self, chat, shard, limit, before=None):
+        # Keyset pagination, including observation-only group context and pre-upgrade rows.
+        bound = "" if before is None else "AND json_extract(payload,'$.localId')<?"
+        params = (chat, shard, limit) if before is None else (chat, shard, before, limit)
+        return [row[0] for row in self.db.execute(f"""
+            SELECT json_extract(payload,'$.localId') FROM observations
+            WHERE json_extract(payload,'$.chatId')=? AND json_extract(payload,'$.shard')=?
+              AND json_extract(payload,'$.disposition') IN ('text','media','pat')
+              {bound} ORDER BY json_extract(payload,'$.localId') DESC LIMIT ?""", params)]
+
+    def revoke_observation(self, source_id):
+        with self.transaction():
+            self._revoke_observation(source_id)
+
+    def _revoke_observation(self, source_id):
+        original = self.source_observation(source_id)
+        if not original or original.get("disposition") not in ("text", "media", "pat"):
+            return
+        self._binding(original)
+        notice = {k: original[k] for k in ("version", "accountId", "generation", "chatId", "chatType",
+                                           "shard", "localId", "sentAt")}
+        notice.update(kind="revoked", sourceEventId=source_id, eventId="revoke:" + source_id)
+        self.db.execute("INSERT OR IGNORE INTO revocations(source_id,payload) VALUES (?,?)",
+                        (source_id, encoded(notice)))
+        # Exclude the original from local recall and future scans, even while the host is offline.
+        original.update(disposition="revoked", text="")
+        original.pop("media", None)
+        payload = encoded(original)
+        self.db.execute("UPDATE observations SET payload=?,hash=? WHERE source_id=?",
+                        (payload, hashlib.sha256(payload.encode()).hexdigest(), source_id))
+
+    def pending_revocations(self):
+        return [json.loads(row[0]) for row in self.db.execute(
+            "SELECT payload FROM revocations WHERE acked=0 ORDER BY rowid LIMIT 100")]
+
+    def acknowledge_revocation(self, notice):
+        self.db.execute("UPDATE revocations SET acked=1 WHERE source_id=? AND payload=?",
+                        (notice["sourceEventId"], encoded(notice)))
+
     def ingest(self, stream, expected_cursor, next_cursor, events, observations=()):
         """事件与读取水位一笔事务；水位必须由可信 reader 提供，不能来自模型。"""
         integer(expected_cursor, "expected_cursor"); integer(next_cursor, "next_cursor")
@@ -166,7 +261,11 @@ class Spool:
             if self.cursor(stream) != expected_cursor:
                 raise ValueError("cursor conflict")
             for observation in observations:
-                self.record_observation(observation)
+                if observation.get("disposition") == "recall-notice":
+                    self._binding(observation)
+                    self._revoke_observation(observation["sourceId"])
+                else:
+                    self.record_observation(observation)
             for event in events:
                 self._binding(event)
                 for key in ("eventId", "chatId", "senderId", "sourceCursor"):
@@ -183,12 +282,25 @@ class Spool:
                 row = self.db.execute("SELECT hash FROM inbound WHERE event_id=?", (event["eventId"],)).fetchone()
                 if row and row[0] != digest:
                     raise ValueError("event identity conflict")
-                self.db.execute("INSERT OR IGNORE INTO inbound(event_id,payload,hash) VALUES (?,?,?)", (event["eventId"], payload, digest))
+                if not row:
+                    inserted = self.db.execute("INSERT INTO inbound(event_id,payload,hash) VALUES (?,?,?)",
+                                               (event["eventId"], payload, digest))
+                    self.db.execute("INSERT INTO inbound_retention VALUES (?,?,?,NULL)",
+                                    (inserted.lastrowid, stream, next_cursor))
             self.db.execute("UPDATE cursor SET value=? WHERE stream=?", (next_cursor, stream))
 
-    def pending_events(self, limit=100):
+    def quarantine_oversized(self, event_id, at_ms):
+        with self.transaction():
+            self.db.execute("UPDATE inbound SET quarantined=1 WHERE event_id=? AND acked=0", (event_id,))
+
+    def pending_events(self, limit=100, *, exclude=()):
         if not 1 <= limit <= 100:
             raise ValueError("batch limit")
+        if exclude:
+            return [json.loads(r[0]) for r in self.db.execute("""
+                SELECT payload FROM inbound WHERE acked=0
+                AND event_id NOT IN (SELECT value FROM json_each(?)) ORDER BY seq LIMIT ?
+            """, (encoded(list(exclude)), limit))]
         return [json.loads(r[0]) for r in self.db.execute("SELECT payload FROM inbound WHERE acked=0 ORDER BY seq LIMIT ?", (limit,))]
 
     def acknowledge_events(self, receipts):
@@ -196,8 +308,11 @@ class Spool:
             for receipt in receipts:
                 if receipt.get("durable") is not True:
                     raise ValueError("host did not confirm durable commit")
-                if self.db.execute("UPDATE inbound SET acked=1 WHERE event_id=?", (receipt["eventId"],)).rowcount != 1:
+                if self.db.execute("UPDATE inbound SET acked=1,quarantined=0 WHERE event_id=?", (receipt["eventId"],)).rowcount != 1:
                     raise ValueError("unknown event receipt")
+                self.db.execute("""UPDATE inbound_retention SET acked_at=COALESCE(acked_at,?)
+                    WHERE seq=(SELECT seq FROM inbound WHERE event_id=?)""",
+                                (int(time.time() * 1000), receipt["eventId"]))
 
     def accept_command(self, command, now):
         self._binding(command); integer(now, "now")
@@ -235,10 +350,12 @@ class Spool:
             row = self.db.execute("SELECT * FROM commands WHERE command_id=?", (command_id,)).fetchone()
             if not row:
                 raise ValueError("unknown command")
-            command = json.loads(row["payload"])
             if authorization != dict(commandId=command_id, leaseId=row["lease_id"], executing=True):
                 raise ValueError("missing host execution authorization")
-            if row["state"] != "received" or min(row["lease_until"], command["expiresAt"]) <= now:
+            if row["state"] != "received":
+                raise ValueError("not executable")
+            command = json.loads(row["payload"])
+            if min(row["lease_until"], command["expiresAt"]) <= now:
                 raise ValueError("not executable")
             # 确定从未执行且已过业务期限的旧命令不永久阻塞后续命令。
             self.db.execute(f"UPDATE commands SET state='expired' WHERE state='received' AND {_ACTIVE_COMMANDS} AND command_id<>? AND json_extract(payload,'$.expiresAt')<=?", (command_id, now))
@@ -290,14 +407,14 @@ class Spool:
                                 (command_id,))
         return expired
 
-    def abort(self, command_id, state='failed', evidence=None):
+    def abort(self, command_id, state='failed', evidence=None, code=None):
         """结束一条还没进入 UI、但 host 已经标记 executing 的命令。
 
         begin() 可能因为同会话旧命令而拒绝执行；此时 transport 里这条命令仍是
         received，host 却已经进入 executing。必须同时收尾两边，否则 host 会一直
         等到租约过期（表现为回复卡住），transport 也会继续阻塞同会话。
         """
-        if state not in ('failed', 'expired'):
+        if state not in ('failed', 'unsupported', 'expired'):
             raise ValueError('invalid abort state')
         with self.transaction():
             row = self.db.execute("SELECT * FROM commands WHERE command_id=?", (command_id,)).fetchone()
@@ -307,12 +424,13 @@ class Spool:
                 raise ValueError("started command requires reconciliation")
             if row["state"] != "received":
                 return row["state"]
-            receipt = encoded(dict(commandId=command_id, leaseId=row["lease_id"], status="failed", evidence=evidence)) if state == "failed" else None
+            receipt = encoded(dict(commandId=command_id, leaseId=row["lease_id"], status=state,
+                                   evidence=evidence, **failure_code(code))) if state != "expired" else None
             self.db.execute("UPDATE commands SET state=?,receipt=?,receipt_acked=? WHERE command_id=?",
                             (state, receipt, 0 if receipt else 1, command_id))
         return state
 
-    def complete(self, command_id, status, evidence=None):
+    def complete(self, command_id, status, evidence=None, code=None):
         if status not in ("confirmed", "failed", "unknown", "unsupported"):
             raise ValueError("invalid result status")
         with self.transaction():
@@ -320,6 +438,8 @@ class Spool:
             if not row:
                 raise ValueError("unknown command")
             receipt = dict(commandId=command_id, leaseId=row["lease_id"], status=status, evidence=evidence)
+            if status in ("failed", "unsupported"):
+                receipt.update(failure_code(code))
             result = encoded(receipt)
             if row["receipt"] == result:
                 return receipt
@@ -366,9 +486,64 @@ class Spool:
             self.db.execute("DELETE FROM claim_timing WHERE seq <= (SELECT max(seq)-256 FROM claim_timing)")
 
     def acknowledge_receipt(self, receipt):
+        command_id = receipt["commandId"]
         with self.transaction():
-            if self.db.execute("UPDATE commands SET receipt_acked=1 WHERE command_id=? AND receipt=?", (receipt["commandId"], encoded(receipt))).rowcount != 1:
+            if self.db.execute(f"""UPDATE commands SET receipt_acked=1,
+                payload=CASE WHEN {_SETTLED_STATES} THEN '{{}}' ELSE payload END
+                WHERE command_id=? AND receipt=?""", (command_id, encoded(receipt))).rowcount != 1:
                 raise ValueError("receipt conflict")
+            self.db.execute(f"""DELETE FROM attempt_context WHERE command_id IN (
+                SELECT command_id FROM commands WHERE command_id=? AND {_SETTLED_STATES})""", (command_id,))
+
+    def compact_settled_commands(self, vacuum_threshold_mb=16):
+        """Trim legacy commands and reclaim file space between spool transactions."""
+        with self.transaction():
+            payloads = self.db.execute(f"""UPDATE commands SET payload='{{}}'
+                WHERE {_SETTLED_STATES} AND receipt_acked=1 AND LENGTH(payload)>512""").rowcount
+            attempts = self.db.execute(f"""DELETE FROM attempt_context WHERE EXISTS (
+                SELECT 1 FROM commands WHERE command_id=attempt_context.command_id
+                    AND {_SETTLED_STATES} AND receipt_acked=1)""").rowcount
+
+            cutoff = int(time.time() * 1000) - _RETENTION_MS
+            for table, stamp in (("claim_timing", "ended_at"), ("delivery_timing", "recorded_at")):
+                self.db.execute(f"""DELETE FROM {table} WHERE {stamp} < ? AND NOT EXISTS (
+                    SELECT 1 FROM commands WHERE commands.command_id={table}.command_id
+                    AND ({_ACTIVE_COMMANDS} OR receipt_acked=0))""", (cutoff,))
+
+            # Only discard duplicate bodies behind a continuous, durable prefix.
+            # Preserve identity/hash forever, plus observations used by recall, group
+            # context and evidence. Legacy rows without a proven stream stay intact.
+            rows = self.db.execute(f"""
+                SELECT i.seq FROM inbound_retention r JOIN inbound i ON i.seq=r.seq
+                JOIN cursor c ON c.stream=r.stream AND c.value>=r.through_seq
+                WHERE i.acked=1 AND i.quarantined=0 AND r.acked_at<?
+                AND NOT EXISTS (
+                    SELECT 1 FROM inbound u LEFT JOIN inbound_retention ru ON ru.seq=u.seq
+                    WHERE u.acked=0 AND u.quarantined=0 AND u.seq<i.seq
+                    AND (ru.stream=r.stream OR (ru.stream IS NULL
+                        AND json_extract(u.payload,'$.chatId')=json_extract(i.payload,'$.chatId'))))
+                AND NOT EXISTS (SELECT 1 FROM commands WHERE {_ACTIVE_COMMANDS}
+                    AND chat_id=json_extract(i.payload,'$.chatId'))
+                ORDER BY r.seq LIMIT 4096""", (cutoff,)).fetchall()
+            self.db.executemany("UPDATE inbound SET payload='{}' WHERE seq=? AND acked=1", rows)
+            self.db.executemany("DELETE FROM inbound_retention WHERE seq=?", rows)
+
+        page_size = self.db.execute("PRAGMA page_size").fetchone()[0]
+        free_bytes = self.db.execute("PRAGMA freelist_count").fetchone()[0] * page_size
+        file_bytes = self.db.execute("PRAGMA page_count").fetchone()[0] * page_size
+        vacuum = payloads or attempts or (bool(rows) and vacuum_threshold_mb == 0) or (free_bytes > 0 and (
+            free_bytes >= vacuum_threshold_mb * _MIB or file_bytes >= 192 * _MIB))
+        if (not vacuum and vacuum_threshold_mb != 0) or not self.db.execute("PRAGMA database_list").fetchone()[2]:
+            return
+        try:
+            # A zero threshold also allows the worker to reclaim an oversized WAL on its own.
+            if self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0 and vacuum:
+                self.db.execute("VACUUM")
+                # VACUUM writes to the WAL too. Flush it before checking the file sizes again.
+                self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        except sqlite3.OperationalError as exc:
+            if (exc.sqlite_errorcode & 0xff) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
 
     def close(self):
         self.db.close()

@@ -18,7 +18,8 @@ const event=(id,over={})=>({
 function fixture(t,{groups=true,memory,groupChat,random,defer=false,members,memoryGroup=false,memoryGroupRecallCharacters=300,memoryGroupMentionedRecallCharacters=0,groupContextTurns=0,groupContextChars=900,finalText='在',sparseGroupCapture=false,deferGroupContext=false,sourcePolicy,sessionRotation,memoryGroupActiveContextTurns,memoryGroupMentionedContextTurns}={}){
   const dir=mkdtempSync(path.join(tmpdir(),'yuyu-group-'));
   const ledger=new Ledger(path.join(dir,'host.sqlite'));
-  t.after(()=>ledger.close());
+  const controller = new AbortController();
+  t.after(()=>{controller.abort();ledger.close();});
   const calls=[];
   const counter={n:0};
   const made=new Map();
@@ -52,7 +53,7 @@ function fixture(t,{groups=true,memory,groupChat,random,defer=false,members,memo
   ];
   const dispatcher=new TextDispatcher({
     ledger,sessions:privateSessions,groupSessions:testSessions,regularGroupSessions:regularSessions,
-    workspace:{id:'ws'},accountId:'account',generation:'epoch',peers,signal:new AbortController().signal,
+    workspace:{id:'ws'},accountId:'account',generation:'epoch',peers,signal:controller.signal,
     now,replyTtlMs:600000,maxAgeMs:60000,memory,groupChat,random,
     memoryGroup,memoryGroupRecallCharacters,memoryGroupMentionedRecallCharacters,groupContextTurns,groupContextChars,
     sparseGroupCapture,deferGroupContext,sessionRotation,memoryGroupActiveContextTurns,memoryGroupMentionedContextTurns,
@@ -64,6 +65,17 @@ function fixture(t,{groups=true,memory,groupChat,random,defer=false,members,memo
 const states=ledger=>Object.fromEntries(ledger.db.prepare('SELECT event_id,state FROM inbox').all().map(r=>[r.event_id,r.state]));
 const outbox=ledger=>ledger.db.prepare('SELECT event_id,chat_id,text,status FROM outbox ORDER BY seq').all();
 
+test('严肃群消息期间的直接唤醒附带语气提醒', async t => {
+  const {ledger,dispatcher,submitted}=fixture(t,{defer:true,groupChat:{enabled:true,freeChatChance:1}});
+  ledger.receive([event('serious',{mentionedSelf:false,text:'我家里人住院了，很难过'})]);
+  await dispatcher.tick();
+  assert.equal(submitted.length,0);
+  ledger.receive([event('serious-direct',{text:'@羽羽 你在吗'})]);
+  await dispatcher.tick();
+  assert.equal(submitted.length,1);
+  assert.match(submitted[0],/【当前气氛偏严肃：正常安抚或简短认真回应，收起调侃与玩梗。】/u);
+});
+
 test('常规群：真实原生 @ 就准入，不再要求正文 marker',async t=>{
   const {ledger,dispatcher}=fixture(t);
   ledger.receive([event('a1')]);
@@ -71,6 +83,25 @@ test('常规群：真实原生 @ 就准入，不再要求正文 marker',async t=
   assert.deepEqual(states(ledger),{'wxdb:a1':'outbox-created'});
   assert.equal(outbox(ledger).length,1);
   assert.equal(outbox(ledger)[0].chat_id,'123@chatroom');
+});
+
+test('群消息在建立会话前被多次轮询时只记一次人物出现',async t=>{
+  const noted=[];
+  const {ledger,dispatcher}=fixture(t,{memory:{hasPending:()=>false,notePerson:message=>noted.push(message.eventId)}});
+  const ensureSession=dispatcher.ensureSession.bind(dispatcher);
+  const errors=t.mock.method(console,'error',()=>{});
+  dispatcher.ensureSession=async()=>null;
+  const message=event('person-dedup');
+  ledger.receive([message]);
+  for(let tick=0;tick<4;tick++){
+    await dispatcher.tick();
+    assert.equal(states(ledger)[message.eventId],'received');
+  }
+  dispatcher.ensureSession=ensureSession;
+  await dispatcher.tick();
+  errors.mock.restore();
+  assert.equal(states(ledger)[message.eventId],'outbox-created');
+  assert.deepEqual(noted,[message.eventId]);
 });
 
 test('两段读取只准入抽中和原生 @，背景消息不触发也不再抽签',async t=>{
@@ -104,6 +135,7 @@ test('群会话跨过旧的 80 条来源继续复用，并仍有有界的核验�
   for(let n=1;n<=81;n++){
     ledger.receive([make(n)]);
     await dispatcher.tick();
+    ledger.db.prepare("UPDATE outbox SET status='confirmed',executed_at=? WHERE event_id=?").run(now(),make(n).eventId);
   }
   assert.equal(sessionOf(41),sessionOf(1));
   assert.equal(sessionOf(80),sessionOf(1));
@@ -331,6 +363,7 @@ test('S3 观察环去重：同一行被多个 tick 重处理，也不重复进�
   // 同一会话一个 tick 只出一个回合：s2 先走，s3 等它收尾；tick 每 500ms 会把未落定的行整行重跑。
   await dispatcher.tick();
   await dispatcher.tick();
+  ledger.db.prepare("UPDATE outbox SET status='confirmed',executed_at=? WHERE event_id='wxdb:s2'").run(now());
   await dispatcher.tick();
   assert.equal(submitted.length,2);
   assert.equal(dispatcher.stats().groupChatState['123@chatroom'].buffered,2,'三个 tick 后观察环仍只有两条');
@@ -623,6 +656,9 @@ test('已准入的群回合在配额用完后仍完成，下一条主动接话�
   await dispatcher.tick();
   await dispatcher.tick();
   assert.equal(states(ledger)['wxdb:admitted'],'outbox-created');
+  assert.equal(states(ledger)['wxdb:new'],'received');
+  ledger.db.prepare("UPDATE outbox SET status='confirmed',executed_at=? WHERE event_id='wxdb:admitted'").run(now());
+  await dispatcher.tick();
   assert.equal(states(ledger)['wxdb:new'],'ignored');
   assert.equal(submitted.length,1);
   assert.equal(outbox(ledger).length,1);
@@ -696,3 +732,16 @@ test('回复去重跟随投递状态，发送失败释放占位',t=>{
   assert.deepEqual(dispatcher.guardReplies('123@chatroom',[text]),[]);
 });
 
+
+test('45 秒自主窗口不影响点名、主人或延续轮，0 可以关闭',async t=>{
+  for (const mode of ['expired','off','direct','master','engaged','edge']) {
+    const {ledger,dispatcher,submitted}=fixture(t,{defer:true,random:()=>0,groupChat:{enabled:true,freeChatChance:1,
+      wakeJudge:{maxAutonomousAgeSec:mode==='off'?0:45}}});
+    if(mode==='engaged')dispatcher.groupGate.noteReply('123@chatroom',{turnKey:'prior',senderId:'wxid_friend'});
+    ledger.receive([event(mode,{mentionedSelf:mode==='direct',senderId:mode==='master'?'wxid_master':'wxid_friend',
+      sentAt:now()-(mode==='edge'?45000:46000)})], now());
+    await dispatcher.tick();
+    assert.equal(submitted.length,mode==='expired'?0:1,mode);
+    if(mode==='expired')assert.equal(states(ledger)['wxdb:expired'],'skipped');
+  }
+});

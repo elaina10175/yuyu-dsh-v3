@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs';
+import {readFileSync,mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -56,4 +56,10 @@ test('指纹随内容变化，且忽略 __pycache__ 与非 Python 文件',()=>{
     writeFileSync(path.join(root,'a.py'),'print(2)\n');
     assert.notEqual(transportFingerprint(root).value,before);
   }finally{rmSync(root,{recursive:true,force:true});}
+});
+
+test('4.0.1 候选包与锁文件根版本一致',()=>{
+  const read=file=>JSON.parse(readFileSync(new URL('../'+file,import.meta.url),'utf8'));
+  const lock=read('package-lock.json');
+  assert.deepEqual([read('package.json').version,lock.version,lock.packages[''].version],Array(3).fill('4.0.1'));
 });

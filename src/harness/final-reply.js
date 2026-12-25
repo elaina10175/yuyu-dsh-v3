@@ -2,7 +2,7 @@
 // lastChunk 由本机公开的 dsh-llm.lastAssistantStreamChunk 提供。
 // 独立安装包不重复安装宿主模块；默认仅按 rc.2 的公开紧凑流格式读取原始 finish。
 import {isProxyToolNudge,PROXY_STREAM_ERROR,sanitizeReplyText} from '../text/reply-text.js';
-import {isMixedReasoningReply} from '../text/meta-reply.js';
+import {isMetaLine,isMixedReasoningReply} from '../text/meta-reply.js';
 export const lastRawChunk=(stream,type)=>stream.findLast(r=>r.type==='chunk'&&r.chunk?.type===type)?.chunk;
 export function selectBoundTurn(events,requestId,{active=false}={}) {
   if(typeof requestId!=='string'||!requestId)throw new TypeError('需要可信 requestId');
@@ -62,14 +62,13 @@ export function selectFinalReply(events,requestId,lastChunk) {
   const looped=inputs.some(e=>e.data.source?.kind==='repeat-tool-reminder');
   const steps=turn.events.filter(e=>e.type==='assistant/message'&&e.data.turn===turn.id);
   const toolSteps=steps.filter(m=>m.data.message.content.some(b=>b.type==='tool-call')).length;
-  // 工具循环后模型只吐几个字（「群」「近」「没怎么」），没有标点也不是完整句子；
-  // 不能等 repeat-tool-reminder——两三次调用时宿主还没插提醒，残片已经发出去了。
-  const tiny=text.length<=8&&!/[，。！？,.!?~～…]/u.test(text);
+  // 工具循环后模型只吐一两个字的残片（「群」「近」），没有标点也不是完整句子；
+  // 放行 3-8 字的正常微信短答（如「记好了」「没问题」「明天晴 22度」）。
+  const tiny=text.length<=2&&!/[，。！？,.!?~～…]/u.test(text);
   if(toolSteps>=2&&tiny)return{status:'rejected',reason:'degenerate-fragment'};
   if(looped&&text.length<=12&&reasoning.includes(text))return{status:'rejected',reason:'degenerate-fragment'};
-  // 更糟的一种：把推理句整段当正文（前面可能还带着 </thinking>）。
-  // 推理是内部思考，正常人不会逐字复述超过一句；命中就按退化处理。
+  // 更糟的一种：把推理分析/计划句原样当成正文；放行模型在思考区预演的正常自然回复草稿。
   const leaked=reasoning.split(/[。！？!?\n]/u).map(s=>s.trim()).filter(s=>s.length>=10);
-  if(leaked.some(s=>text.includes(s)))return{status:'rejected',reason:'thinking-leak'};
+  if(leaked.some(s=>text.includes(s)&&(isMetaLine(s)||/(?:@我|群聊|回复.{0,8}就行|一句回复|接一句|回一句|调侃|我应该|分析|判断|用户问|有人问|主人说|这轮|不用回)/u.test(s))))return{status:'rejected',reason:'thinking-leak'};
   return{status:'ready',requestId,turnId:String(turn.id),assistantSeq:assistant.seq,text,sanitized:text!==raw};
 }

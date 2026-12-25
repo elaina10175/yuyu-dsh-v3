@@ -43,29 +43,26 @@ function validated(entry) {
 
 const escapeMarkdown = value => value.replace(/[\\`*_\[\]<>「」]/gu, '\\$&');
 
-function publicSection(links) {
+function isLinkPubliclySafe(link, allLinks) {
+  const fields = [link.biliName, link.label].map(fold);
+  if (fields.some(value => WECHAT_MARKERS.test(value) || PUBLIC_FIELD_LOCATOR.test(value))) return false;
+  for (const other of allLinks) {
+    const wid = fold(other.wechatId);
+    if (wid && fields.some(value => value.includes(wid))) return false;
+  }
+  return true;
+}
+
+function publicSection(links, { strict = true } = {}) {
   if (!links.length) return '';
-  const section = [ALIGN_BEGIN, ...links.map(({ biliName, biliMid, label, isOwner }) =>
-    `- B站「${escapeMarkdown(biliName || biliMid)}」(mid ${biliMid}) → **以后只叫 TA「${escapeMarkdown(label)}」**${isOwner ? '（主人）' : ''}`),
-  '在 B 站公开评论、私信或动态中，绝不提及对方的微信身份或私聊内容。', ALIGN_END].join('\n');
-  const publicFields = links.flatMap(({ biliName, label }) => [biliName, label]).map(fold);
-  const publicValues = [fold(section), ...publicFields];
-  if (publicValues.some(value => WECHAT_MARKERS.test(value)) ||
-      publicFields.some(value => PUBLIC_FIELD_LOCATOR.test(value)) ||
-      links.some(link => {
-        const wechatId = fold(link.wechatId);
-        const note = fold(link.note);
-        return publicValues.some(value => value.includes(wechatId) || (note && value.includes(note)));
-      })) {
+  const validLinks = strict ? links : links.filter(link => isLinkPubliclySafe(link, links));
+  if (strict && !links.every(link => isLinkPubliclySafe(link, links))) {
     throw new Error(PRIVACY_ERROR);
   }
-  if (links.some(link => {
-    const name = fold(link.wechatName);
-    return Boolean(name) && publicValues.some(value => value.includes(name));
-  })) {
-    throw new Error(SAME_NAME_PRIVACY_ERROR);
-  }
-  return section;
+  if (!validLinks.length) return '';
+  return [ALIGN_BEGIN, ...validLinks.map(({ biliName, biliMid, label, isOwner }) =>
+    `- B站「${escapeMarkdown(biliName || biliMid)}」(mid ${biliMid}) → **以后只叫 TA「${escapeMarkdown(label)}」**${isOwner ? '（主人）' : ''}`),
+  '在 B 站公开评论、私信或动态中，绝不提及对方的微信身份或私聊内容。', ALIGN_END].join('\n');
 }
 
 export function createIdentityAlign({ dataDir, targetPath, legacyTargetPath, getConfig, signal, now = Date.now }) {
@@ -112,7 +109,7 @@ export function createIdentityAlign({ dataDir, targetPath, legacyTargetPath, get
   async function needsSync() {
     if (corrupted) return state.pendingCleanup;
     if (state.pendingCleanup || (isEnabled() && state.syncState !== 'synced')) return true;
-    try { return !await matches(isEnabled() ? publicSection(state.links) : ''); }
+    try { return !await matches(isEnabled() ? publicSection(state.links, { strict: false }) : ''); }
     catch { return true; }
   }
 
@@ -133,7 +130,7 @@ export function createIdentityAlign({ dataDir, targetPath, legacyTargetPath, get
   async function synchronize(next, { clear = false } = {}) {
     let section = '', lastError = null;
     if (isEnabled() && !clear) {
-      try { section = publicSection(next.links); }
+      try { section = publicSection(next.links, { strict: false }); }
       catch (error) { lastError = error?.message === SAME_NAME_PRIVACY_ERROR ? SAME_NAME_PRIVACY_ERROR : PRIVACY_ERROR; }
     }
     await persist({ ...next, lastError, pendingCleanup: !section, syncState: section ? 'pending-sync' : 'pending-cleanup' });
@@ -183,7 +180,7 @@ export function createIdentityAlign({ dataDir, targetPath, legacyTargetPath, get
       if (corrupted) return clearCorruptedExport();
       let section = '';
       if (isEnabled() && !state.pendingCleanup) {
-        try { section = publicSection(state.links); }
+        try { section = publicSection(state.links, { strict: false }); }
         catch (error) { state = { ...state, syncState: 'pending-sync', lastError: error?.message === SAME_NAME_PRIVACY_ERROR ? SAME_NAME_PRIVACY_ERROR : PRIVACY_ERROR }; }
       }
       const actual = await inspectExport(targetPath, section);

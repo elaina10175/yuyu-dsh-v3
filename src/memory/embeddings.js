@@ -4,15 +4,14 @@ import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 
-// 统一的 Embedding 入口：优先调用 SurfCore 的版本化宿主服务；服务不可用时才按显式配置直连。
-// 不读取 SurfCore 的任何角色目录，也不把 apiKey 写进日志/异常。
-const DEFAULT_CLOUD_CONFIG=path.join(process.env.DSH_HOME||path.join(os.homedir(),'.dsh'),'surfcore','embedding-packs','cloud','config.json');
+// 统一的 Embedding 入口：v4 原生模式读取 yuyu-v3/embedding/config.json，不读取 SurfCore 目录，也不把 apiKey 写进日志/异常。
+const defaultCloudConfig=()=>path.join(process.env.DSH_HOME||path.join(os.homedir(),'.dsh'),'yuyu-v3','embedding','config.json');
 // Node 24 在 NODE_USE_ENV_PROXY=1 时会把环境代理注入全局 http(s) 请求；显式 agent 才是真正的直连。
 const DIRECT_HTTPS_AGENT=new https.Agent({keepAlive:false});
 const DIRECT_HTTP_AGENT=new http.Agent({keepAlive:false});
 const cleanText=text=>String(text??'').replace(/\s+/g,' ').trim().slice(0,6000);
 
-export function readCloudProfile({configFile=DEFAULT_CLOUD_CONFIG}={}){
+export function readCloudProfile({configFile=defaultCloudConfig()}={}){
  let raw;
  try{raw=JSON.parse(readFileSync(configFile,'utf8'));}catch(error){const err=new Error('Embedding 云端配置不可读');err.code='embedding.no-profile';err.hint=configFile;throw err;}
  const id=raw?.active,profile=raw?.providers?.[id];
@@ -24,8 +23,8 @@ export function readCloudProfile({configFile=DEFAULT_CLOUD_CONFIG}={}){
 }
 
 // 直连不走 fetch：Node 24 的 fetch 会继承 HTTP(S)_PROXY，本机代理未启动时会直接 ECONNREFUSED。
-export async function embedDirect({texts,profile,timeoutMs=8000,signal}={}){
- const list=(Array.isArray(texts)?texts:[]).map(cleanText);
+export async function embedDirect({texts,profile,timeoutMs=8000,signal,strict=false}={}){
+ const list=(Array.isArray(texts)?texts:[]).map(strict?text=>text:cleanText);
  if(!list.length)return{vectors:[],dimension:0,modelSpace:profile?.modelSpace??'',usage:{},source:'direct-profile'};
  if(list.some(text=>!text))throw Object.assign(new Error('Embedding 输入包含空文本'),{code:'embedding.empty-text'});
  if(!profile)profile=readCloudProfile();
@@ -56,6 +55,10 @@ export async function embedDirect({texts,profile,timeoutMs=8000,signal}={}){
      const err=Object.assign(new Error(`Embedding 服务返回 HTTP ${res.statusCode}`),{code:`embedding.http-${res.statusCode}`,hint:payload?.hint??''});
      return finish(err);
     }
+    if(strict){
+     if(!Array.isArray(payload?.data))return finish(Object.assign(new Error('Embedding 返回无效'),{code:'embedding.bad-response'}));
+     return finish(null,payload);
+    }
     const rows=Array.isArray(payload?.data)?[...payload.data].sort((a,b)=>Number(a?.index??0)-Number(b?.index??0)):[];
     if(rows.length!==list.length)return finish(Object.assign(new Error('Embedding 返回数量与输入不一致'),{code:'embedding.bad-response'}));
     const dimension=Number(payload?.dimension)||rows[0]?.embedding?.length||0;
@@ -71,9 +74,9 @@ export async function embedDirect({texts,profile,timeoutMs=8000,signal}={}){
  });
 }
 
-/** 有界、可降级的 Embedding 客户端。service.embed 由 SurfCore 版本化服务提供。 */
+/** 有界、可降级的 Embedding 客户端（支持原生 profile 直连或注入宿主 service.embed）。 */
 export class EmbeddingClient {
- constructor({service=null,profile=null,profileFile=DEFAULT_CLOUD_CONFIG,timeoutMs=2000,directFallback=false,now=Date.now}={}){
+ constructor({service=null,profile=null,profileFile=defaultCloudConfig(),timeoutMs=2000,directFallback=false,now=Date.now}={}){
   Object.assign(this,{service,profile,profileFile,timeoutMs,directFallback,now});
   this.last={at:null,source:null,ms:null,code:null};
  }

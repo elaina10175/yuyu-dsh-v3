@@ -1,7 +1,9 @@
 // 回复卫生过滤与防退化规则（纯逻辑，无状态、无 I/O）。
-import { isMetaLine } from '../text/meta-reply.js';
+import { isMetaLine, isMixedReasoningReply } from '../text/meta-reply.js';
 import { sanitizeReplyText } from '../text/reply-text.js';
-import { isSilenceToken } from '../text/silence.js';
+import { hasSilenceMarker, isSilenceToken } from '../text/silence.js';
+import { isShortReaction } from '../text/reply-bubbles.js';
+import { guardOutboundText } from '../text/leak-guard.js';
 
 export const RETRYABLE_REPLIES = new Set([
   'proxy-stream-error',
@@ -49,15 +51,27 @@ export function stripNarration(text) {
     .trim();
 }
 
-export function filterReplyBubbles(texts, { seen = new Set(), repeat = true, spectator = true } = {}) {
+export function filterReplyBubbles(texts, { seen = new Set(), repeat = true, spectator = true, allowShortReaction = false } = {}) {
+  if (texts.some(text => isMixedReasoningReply(text) || hasSilenceMarker(text))) return [];
   const kept = [];
+  let reacted = false;
   for (const text of texts) {
+    if (isShortReaction(text)) {
+      if (allowShortReaction === true && !reacted) {
+        kept.push(text.trim());
+        reacted = true;
+      }
+      continue;
+    }
+    if (allowShortReaction === true) {
+      const guarded = guardOutboundText(text);
+      if (guarded.blocked || guarded.stripped) continue;
+    }
     const clean = stripNarration(sanitizeReplyText(text));
-    if (!clean) continue;
+    if (!clean || /^[\p{P}\s~～]+$/u.test(clean)) continue;
     if (spectator && SPECTATOR_GUARD.test(clean)) continue;
     const key = replyKey(clean);
-    if (!key) continue;
-    // 三个字以内的短语气（嗯/好呀/哼/…）允许自然重复。
+    // 三个字以内的短语气（嗯/好呀/哼）允许自然重复。
     const short = key.length <= 3;
     if (repeat && !short && seen.has(key)) continue;
     seen.add(key);

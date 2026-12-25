@@ -21,7 +21,7 @@ const publicRow = (item, at) => {
   return { id, note, at: millis(published, at), text: formatDynamic(note) };
 };
 
-export function createBiliDynamics({ dataDir, biliApi, config, enabled, targets, dispatch, ledger, canTarget = () => true,
+export function createBiliDynamics({ dataDir, biliApi, config, enabled, targets, dispatch, ledger, accountId, generation, canTarget = () => true,
   maxBackfillMs = 48 * 3600_000, now = Date.now }) {
   const state = proactiveState(dataDir, 'proactive-bili-dynamics.json', {
     baselineAt: 0, seenIds: [], pending: [], terminated: {}, lastPollAt: null, lastPushedAt: null, lastError: null,
@@ -36,7 +36,10 @@ export function createBiliDynamics({ dataDir, biliApi, config, enabled, targets,
   async function run(force, { preview = false } = {}) {
     const source = 'B 站公开动态与待发项复核';
     const candidates = [];
-    const targetEnabled = peer => peer.replying !== false && canTarget(peer);
+    const blocked = (peer, note, socialSince) => peer.chatType === 'private' && accountId && generation &&
+      ledger?.ownerContactBlock?.({ ...note, accountId, generation, chatType: peer.chatType, chatId: peer.chatId,
+        proactiveKind: 'bili-dynamic', socialSince }, now());
+    const targetEnabled = peer => peer.replying !== false && canTarget(peer) && !blocked(peer);
     const report = reason => ({ ok: true, skipped: Boolean(reason), reason, source, targets: targets().filter(targetEnabled).map(previewTarget), candidates });
     if (!enabled() || !config().dynamicsEnabled) return preview ? report('disabled') : { ok: true, skipped: true, reason: 'disabled' };
     const current = await state.load();
@@ -88,6 +91,8 @@ export function createBiliDynamics({ dataDir, biliApi, config, enabled, targets,
       const info = item.deliveries[target];
       return info && ledger?.proactiveOutcomeStatus(info.eventId);
     };
+    // A persisted attempt is occupied until the ledger proves pre-action failure.
+    const occupied = (item, target) => Boolean(item.deliveries[target]) && delivery(item, target) !== 'failed';
     let confirmed = 0;
     for (const item of waiting.values()) {
       item.remaining = item.remaining.filter(target => {
@@ -109,7 +114,7 @@ export function createBiliDynamics({ dataDir, biliApi, config, enabled, targets,
       if (at - item.at > maxBackfillMs) { terminate(item, 'expired'); continue; }
       if (visibleIds.has(item.id)) { terminate(item, 'retracted'); continue; }
       if (!biliApi.fetchDynamicDetail || checked >= 3 ||
-          !item.remaining.some(target => targetEnabled(scope.get(target)) && delivery(item, target) !== 'in-flight')) continue;
+          !item.remaining.some(target => targetEnabled(scope.get(target)) && !occupied(item, target))) continue;
       checked++;
       item.lastDetailAt = at;
       let detail;
@@ -122,7 +127,14 @@ export function createBiliDynamics({ dataDir, biliApi, config, enabled, targets,
         else terminate(item, 'retracted');
       }
     }
-    const sendable = (item, target) => scope.has(target) && targetEnabled(scope.get(target)) && delivery(item, target) !== 'in-flight';
+    const restricted = (item, target) => blocked(scope.get(target), publicRows.get(item.id)?.note, item.at);
+    // Mutate only the local copy, including targets outside this poll's three-item batch.
+    for (const item of waiting.values()) {
+      item.remaining = item.remaining.filter(target => occupied(item, target) || !restricted(item, target));
+      if (!item.remaining.length) terminate(item);
+    }
+    const sendable = (item, target) => scope.has(target) && targetEnabled(scope.get(target)) &&
+      !restricted(item, target) && !occupied(item, target);
     const ordered = [...waiting.values()].filter(item => publicRows.has(item.id) && item.remaining.some(target => sendable(item, target)))
       .sort((a, b) => a.at - b.at || a.id.length - b.id.length || a.id.localeCompare(b.id));
     if (!preview && ordered.length) {
@@ -150,13 +162,15 @@ export function createBiliDynamics({ dataDir, biliApi, config, enabled, targets,
         const base = `proactive:bili-dynamic:${item.id}:${peer.chatId}`;
         const eventId = attempt === 1 ? base : `${base}:retry-${attempt}`;
         const outcome = await dispatch({ eventId, proactiveKind: 'bili-dynamic',
-          chatType: peer.chatType, chatId: peer.chatId, directText, requiredUrl });
+          chatType: peer.chatType, chatId: peer.chatId, directText, requiredUrl, socialSince: item.at,
+          ...(bvid ? { sharedBvid: bvid, videoMaterial: text } : {}) });
         const deliveryStatus = outcome.deliveryStatus ?? ledger?.proactiveOutcomeStatus(eventId);
-        if (ledger && (deliveryStatus === 'failed' || deliveryStatus === 'in-flight' || outcome.accepted)) {
+        if (['in-flight', 'unknown', 'partial'].includes(deliveryStatus) ||
+            (ledger && (deliveryStatus === 'failed' || outcome.accepted))) {
           item.deliveries[target] = { eventId, attempt };
         }
         if (deliveryStatus === 'confirmed' || deliveryStatus === 'skipped' ||
-            (!ledger && (outcome.accepted || outcome.duplicate)) || (outcome.skipped && deliveryStatus !== 'failed')) {
+            (!ledger && (outcome.accepted || outcome.duplicate)) || (outcome.skipped && !item.deliveries[target])) {
           item.remaining = item.remaining.filter(id => id !== target);
         }
         if (deliveryStatus === 'confirmed') confirmed++;
@@ -166,7 +180,7 @@ export function createBiliDynamics({ dataDir, biliApi, config, enabled, targets,
       if (!item.remaining.length) terminate(item);
     }
     const skipReason = !scope.size ? 'no-dynamic-target' : !configuredTargets.some(targetEnabled) ? 'no-active-dynamic-target' :
-      [...waiting.values()].some(item => item.remaining.some(target => delivery(item, target) === 'in-flight')) ? 'delivery-in-flight' :
+      [...waiting.values()].some(item => item.remaining.some(target => occupied(item, target))) ? 'delivery-in-flight' :
       waiting.size ? 'waiting-reverification' : 'no-new-dynamics';
     if (preview) return report(candidates.length ? null : skipReason);
     next.seenIds = [...seen];

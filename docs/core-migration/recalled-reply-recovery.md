@@ -4,7 +4,7 @@
 
 发送器将原消息变化以带来源 ID 的失败回执上报。Core 立即撤销该来源。尚未执行且所有出站记录均为失败或取消的新消息，可以清掉其旧工作项，回到 received，在新策略版本下重新生成回复。原出站记录保留，按来源事件持久限制最多重新生成一次。已经进入执行、确认或结果未知的回复继续走原来的核对流程。过期消息沿用原来的时限。
 
-更新文件为 memory-boundary.js 和 sender.py。本机备份在 `<USER_HOME>/Desktop/yvyv/backup/recalled-source-20261118-143630/`，已在替换后重启 DSH。撤回场景的真实恢复待下次触发验证。JavaScript 与 Python 测试另见本次运行结果。
+更新文件为 memory-boundary.js 和 sender.py。本机备份在 `<local-backup>/recalled-source-sample/`，已在替换后重启 DSH。撤回场景的真实恢复待下次触发验证。JavaScript 与 Python 测试另见本次运行结果。
 
 ## 原会话恢复，core.11
 

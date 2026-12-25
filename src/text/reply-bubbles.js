@@ -1,14 +1,30 @@
-const targetLength = 80;
+const targetLength = 42;
 const minimumBubble = 16;
-const mediumBubbleMinTotal = 24;
+const mediumBubbleMinTotal = 34;
 const minimumShortBubble = 6;
 const length = text => Array.from(text).length;
 const hasWord = text => /[\p{L}\p{N}]/u.test(text);
+export const isShortReaction = text => /^[？?]$/u.test(String(text ?? '').trim());
+const numberedItem = /(?:^|\s|[，,；;])\s*(?:[（(][\d一二三四五六七八九十]+[）)]|[\d一二三四五六七八九十]+[、）)]|\d+\.(?=\s))/u;
+const closingMarks = new Map([['“', '”'], ['「', '」'], ['『', '』'], ['"', '"'], ['（', '）'], ['(', ')']]);
 
 function protectedRanges(text) {
   // Keep fenced code, inline code, and URLs intact even if they contain punctuation or newlines.
   const protectedText = /```[\s\S]*?(?:```|$)|`[^`\n]+`|(?:https?:\/\/|www\.)[^\s<>"'。，！？；、]+/giu;
-  return Array.from(text.matchAll(protectedText), match => [match.index, match.index + match[0].length]);
+  const ranges = [...outboundProtectedRanges(text), ...Array.from(text.matchAll(protectedText), match => [match.index, match.index + match[0].length])];
+  const openings = new Map();
+  for (const { 0: mark, index } of text.matchAll(/\\["\\]|[“”「」『』"（）()]/gu)) {
+    const close = closingMarks.get(mark);
+    const starts = openings.get(mark);
+    if (starts?.length && (!close || close === mark)) {
+      const start = starts.pop();
+      if (length(text.slice(start, index + 1)) <= 80) ranges.push([start, index + 1]);
+    } else if (close) {
+      if (!openings.has(close)) openings.set(close, []);
+      openings.get(close).push(index);
+    }
+  }
+  return ranges;
 }
 
 function insideRanges(start, end, ranges) {
@@ -103,6 +119,21 @@ function splitShortSentences(text, cuts, maxBubbles) {
   return merged.map(seg => text.slice(seg.start, seg.end).trim());
 }
 
+function splitAtPause(text, ranges) {
+  if (length(text) <= 32 || !/\p{Script=Han}/u.test(text) || /[\r\n]/u.test(text)) return [text];
+  let best = null;
+  for (const match of text.matchAll(/[，,；;]/gu)) {
+    const at = match.index;
+    if (insideRanges(at, at + 1, ranges) || (/\d/u.test(text[at - 1] ?? '') && /\d/u.test(text[at + 1] ?? ''))) continue;
+    const left = text.slice(0, at).trim();
+    const right = text.slice(at + 1).trim();
+    if (length(left) < 8 || length(right) < 8 || !hasWord(left) || !hasWord(right)) continue;
+    const imbalance = Math.abs(length(left) - length(right));
+    if (!best || imbalance < best.imbalance) best = { left, right, imbalance };
+  }
+  return best ? [best.left, best.right] : [text];
+}
+
 export function splitReplyBubbles(text, maxBubbles = 3) {
   if (!text || maxBubbles <= 1) return [text];
   let current = text;
@@ -114,9 +145,10 @@ export function splitReplyBubbles(text, maxBubbles = 3) {
     current = explicit.mergedSingle;
     ranges = protectedRanges(current);
   }
+  if (numberedItem.test(current)) return [current];
 
   const totalLen = length(current);
-  if (totalLen < mediumBubbleMinTotal) return [current];
+  if (totalLen < mediumBubbleMinTotal) return splitAtPause(current, ranges);
 
   const cuts = Array.from(current.matchAll(/\n[ \t]*\n+|(?:[。！？]+|[.!?]+(?=\s|$))["'”’」』）)]*/gu), match => ({
     start: match.index,
@@ -125,7 +157,8 @@ export function splitReplyBubbles(text, maxBubbles = 3) {
   })).filter(cut => !insideRanges(cut.start, cut.at, ranges));
 
   if (totalLen <= targetLength) {
-    return splitShortSentences(current, cuts, maxBubbles);
+    const bubbles = splitShortSentences(current, cuts, maxBubbles);
+    return bubbles.length > 1 ? bubbles : splitAtPause(current, ranges);
   }
 
   const bubbles = [];
@@ -141,5 +174,7 @@ export function splitReplyBubbles(text, maxBubbles = 3) {
     from = cut.at;
   }
   bubbles.push(current.slice(from).trim());
-  return bubbles;
+  return bubbles.length > 1 ? bubbles : splitAtPause(current, ranges);
 }
+import { outboundProtectedRanges } from './leak-guard.js';
+

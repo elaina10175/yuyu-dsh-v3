@@ -1,6 +1,9 @@
 """只读快照薄适配，通过可插拔外部适配器（YUYU_WECHAT_ADAPTER）读取已核对账号快照；缺 Key 时绝不扫描进程或换号。"""
 from contextlib import contextmanager
 from pathlib import Path
+import ctypes
+import sys
+from ctypes import wintypes as wt
 import hashlib
 import json
 import hmac
@@ -36,6 +39,81 @@ def fingerprint(file):
 def compatible_append(before, after):
     # 同一 WAL 世代只追加时，已验证的提交快照仍有效；主库 checkpoint/重置则重试。
     return before[:2] == after[:2] and before[4] == after[4] and after[3] >= before[3]
+
+
+def _database_holders(files):
+    class Process(ctypes.Structure):
+        _fields_ = [('pid', wt.DWORD), ('started', wt.FILETIME)]
+
+    class Info(ctypes.Structure):
+        _fields_ = [('process', Process), ('app', wt.WCHAR * 256), ('service', wt.WCHAR * 64),
+                    ('kind', ctypes.c_int), ('status', wt.DWORD), ('session', wt.DWORD),
+                    ('restartable', wt.BOOL)]
+
+    rm = ctypes.WinDLL("rstrtmgr")
+    session, key = wt.DWORD(), ctypes.create_unicode_buffer(33)
+    ref = ctypes.byref
+    if rm.RmStartSession(ref(session), 0, key):
+        return set()
+    try:
+        names = (wt.LPCWSTR * len(files))(*map(str, files))
+        if rm.RmRegisterResources(session, len(files), names, 0, None, 0, None):
+            return set()
+        needed, count, reboot = wt.UINT(), wt.UINT(), wt.DWORD()
+        entries = None
+        for _ in range(5):
+            status = rm.RmGetList(session, ref(needed), ref(count), entries, ref(reboot))
+            if status == 0:
+                return {entries[i].process.pid for i in range(count.value)}
+            if status != 234 or not needed.value:
+                break
+            count.value = needed.value
+            entries = (Info * count.value)()
+        return set()
+    finally:
+        rm.RmEndSession(session)
+
+
+def _process_tree():
+    class Entry(ctypes.Structure):
+        _fields_ = [('size', wt.DWORD), ('usage', wt.DWORD), ('pid', wt.DWORD),
+                    ('heap', ctypes.c_size_t), ('module', wt.DWORD), ('threads', wt.DWORD),
+                    ('parent', wt.DWORD), ('priority', wt.LONG), ('flags', wt.DWORD),
+                    ('name', wt.WCHAR * 260)]
+
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.CreateToolhelp32Snapshot.restype = wt.HANDLE
+    snapshot = wt.HANDLE(kernel.CreateToolhelp32Snapshot(2, 0))
+    if snapshot.value in (None, wt.HANDLE(-1).value):
+        return {}
+    try:
+        tree, entry = {}, Entry()
+        entry.size = ctypes.sizeof(entry)
+        more = kernel.Process32FirstW(snapshot, ctypes.byref(entry))
+        while more:
+            tree[entry.pid] = (entry.parent, entry.name.lower())
+            more = kernel.Process32NextW(snapshot, ctypes.byref(entry))
+        return tree if ctypes.get_last_error() == 18 else {}  # ERROR_NO_MORE_FILES
+    finally:
+        kernel.CloseHandle(snapshot)
+
+
+def _same_weixin_tree(pid, holders, tree):
+    def root(current):
+        seen = set()
+        last = None
+        while current in tree:
+            parent, name = tree[current]
+            if name.lower() != 'weixin.exe':
+                break
+            if current in seen:
+                return None
+            seen.add(current)
+            last, current = current, parent
+        return last
+
+    owner = root(pid)
+    return owner is not None and any(root(holder) == owner for holder in holders)
 
 
 class WeChatSnapshots:
@@ -130,6 +208,25 @@ class WeChatSnapshots:
         if self.db.wxid != account_id:
             raise SourceUnavailable("database account changed")
 
+    def verify_process_owner(self, pid):
+        if sys.platform != 'win32':
+            return True
+        if type(pid) is not int or pid <= 0:
+            return False
+        try:
+            storage = Path(self.db.account_dir) / 'db_storage'
+            files = [storage / name / (name + suffix) for name in ('contact', 'session')
+                     for suffix in ('.db', '.db-wal')]
+            if (storage / 'message').is_dir():
+                files.extend(storage / shard for shard in self.shards()[:4])
+            files = [file for file in files if file.is_file()]
+            if not files:
+                return False
+            holders = _database_holders(files)
+            return bool(holders) and (pid in holders or _same_weixin_tree(pid, holders, _process_tree()))
+        except Exception:
+            return False
+
     def shards(self):
         message = Path(self.db.account_dir) / "db_storage/message"
         return tuple("message" + os.sep + name for name in sorted(os.listdir(message)) if re.fullmatch(r"message_\d+\.db", name))
@@ -160,14 +257,14 @@ class WeChatSnapshots:
 
     @staticmethod
     def _verify_proactive_contact_name(db, peer):
-        # The UI selects by name. Without an inbound anchor that name must identify one contact.
+        # The UI selects by name. An inbound message alone cannot prove which chat is open.
         name = str(peer.get('displayName') or '').strip()
         normalized = norm_chat_name(name)
         exact, matches = set(), set()
         for uid, nick, remark in db.execute('SELECT username,nick_name,remark FROM contact'):
+            if name and str(remark or nick or '').strip() == name:
+                exact.add(uid)
             for label in (nick, remark):
-                if name and str(label or '').strip() == name:
-                    exact.add(uid)
                 if normalized and norm_chat_name(label) == normalized:
                     matches.add(uid)
         if exact != {peer.get('chatId')} or matches != exact:
@@ -187,8 +284,7 @@ class WeChatSnapshots:
             ).fetchall()
             if len(rows) != 1:
                 raise SourceUnavailable("test group identity changed or ambiguous")
-            if peer.get('proactiveOrigin') is True:
-                self._verify_proactive_contact_name(db, peer)
+            self._verify_proactive_contact_name(db, peer)
             members = db.execute(
                 "SELECT c.username FROM chatroom_member m JOIN contact c ON c.id=m.member_id WHERE m.room_id=?",
                 (rows[0][1],)

@@ -425,6 +425,17 @@ class ZeroFocusUI(WindowsUI):
     再加上 `account_profile()` 全程抢焦点。私聊是最高频路径，不能留这条老路。
     """
 
+    def __init__(self, verify_account_pid=None):
+        super().__init__()
+        self.verify_account_pid = verify_account_pid
+
+    def _account_window(self):
+        root = self.bind()
+        verify = getattr(self, 'verify_account_pid', None)
+        if callable(verify) and not verify(root.ProcessId):
+            raise UIBlocked('logged-in account mismatch')
+        return root
+
     def prepare(self, account_id, peer, focus_policy):
         """私聊与群聊统一入口：都走零焦点，都不抢前台、都不动真实鼠标。"""
         if peer.get('chatType') == 'group':
@@ -432,23 +443,23 @@ class ZeroFocusUI(WindowsUI):
         return self.prepare_private(account_id, peer, focus_policy)
 
     def prepare_private(self, account_id, peer, focus_policy):
-        root = self.bind()
-        # 绝不调 account_profile()：它会 _activate() 抢前台、用真实鼠标点头像、
-        # 再关弹出窗。账号归属改由数据库侧 generation/accountId 绑定保证。
+        root = self._account_window()
         zero = self._zero_module()
         info = zero['_ensure_tree'](root.NativeWindowHandle)
         if len(info['nodes']) < zero['MIN_NODES']:
             raise UIBlocked('WeChat UIA tree unavailable')
+        self._reject_duplicates(info, peer)
         info = zero['read_ui'](root.NativeWindowHandle)
-        exact = {'exact': True} if peer.get('proactiveOrigin') is True else {}
-        same, _ = zero['_chat_is_target'](info.get('chat'), [peer['displayName']], **exact)
-        if not same or exact:
+        self._reject_duplicates(info, peer)
+        same, _ = zero['_chat_is_target'](info.get('chat'), [peer['displayName']], exact=True)
+        if not same or peer.get('proactiveOrigin') is True:
             if not zero['open_chat'](zero['WeChatSender'](root.NativeWindowHandle),
-                                     [peer['displayName']], **exact):
+                                     [peer['displayName']], exact=True):
                 raise UIBlocked('private chat could not be opened')
             time.sleep(0.4)
             info = zero['read_ui'](root.NativeWindowHandle)
-            same, _ = zero['_chat_is_target'](info.get('chat'), [peer['displayName']], **exact)
+            self._reject_duplicates(info, peer)
+            same, _ = zero['_chat_is_target'](info.get('chat'), [peer['displayName']], exact=True)
         if not same:
             raise UIBlocked('private chat window could not be verified')
         if info.get('edit') is None:
@@ -457,6 +468,12 @@ class ZeroFocusUI(WindowsUI):
             raise UIBlocked('draft is not known empty')
         self.prepared = (root.NativeWindowHandle, root.ProcessId, peer.copy())
         return True
+
+    @staticmethod
+    def _reject_duplicates(info, peer):
+        name = norm_chat_name(peer['displayName'])
+        if not name or sum(norm_chat_name(row) == name for row, _ in info.get('rows', ())) > 1:
+            raise UIBlocked('target profile ID mismatch')
 
     def _zero_module(self):
         if getattr(self, '_zero', None) is None:
@@ -467,27 +484,25 @@ class ZeroFocusUI(WindowsUI):
         return self._zero
 
     def prepare_group(self, account_id, peer, focus_policy):
-        root = self.bind()
-        # 绝不在这里调 account_profile()：它会 _activate() 抢前台、用真实鼠标点头像、
-        # 最后发 {Escape} —— Escape 在微信里等于「关掉当前会话回列表」，用户看到的就是
-        # 「她把我的微信页面关了」。零焦点通道的前提是全程不碰前台，账号归属改由
-        # 数据库侧（generation/accountId 绑定）与 group_origin_current 的证据核对保证。
+        root = self._account_window()
         zero = self._zero_module()
         info = zero['_ensure_tree'](root.NativeWindowHandle)
         if len(info['nodes']) < zero['MIN_NODES']:
             raise UIBlocked('WeChat UIA tree unavailable')
         # 用 read_ui 校验当前是否已在目标群；不在就点会话列表行切过去（不碰搜索框、
         # 不抢前台）。找不到就明确失败，让命令留在队列里重试。
+        self._reject_duplicates(info, peer)
         info = zero['read_ui'](root.NativeWindowHandle)
-        exact = {'exact': True} if peer.get('proactiveOrigin') is True else {}
-        same, _ = zero['_chat_is_target'](info.get('chat'), [peer['displayName']], **exact)
-        if not same or exact:
+        self._reject_duplicates(info, peer)
+        same, _ = zero['_chat_is_target'](info.get('chat'), [peer['displayName']], exact=True)
+        if not same or peer.get('proactiveOrigin') is True:
             if not zero['open_chat'](zero['WeChatSender'](root.NativeWindowHandle),
-                                     [peer['displayName']], **exact):
+                                     [peer['displayName']], exact=True):
                 raise UIBlocked('test group chat could not be opened')
             time.sleep(0.4)
             info = zero['read_ui'](root.NativeWindowHandle)
-            same, _ = zero['_chat_is_target'](info.get('chat'), [peer['displayName']], **exact)
+            self._reject_duplicates(info, peer)
+            same, _ = zero['_chat_is_target'](info.get('chat'), [peer['displayName']], exact=True)
         if not same:
             raise UIBlocked('test group window could not be verified')
         if info.get('edit') is None:
@@ -513,12 +528,14 @@ class ZeroFocusUI(WindowsUI):
             return
         return super().write(text)
 
-    def commit(self, *, mark=None):
+    def commit(self, *, mark=None, before_click=None, authorization_error=None, max_typing_seconds=None):
         prepared = getattr(self, 'prepared', None)
         if not prepared or prepared[2].get('chatType') not in ('group', 'private'):
             return super().commit()
         _handle, _pid, peer = prepared
-        options = {'exact_chat': True} if peer.get('proactiveOrigin') is True else {}
+        options = dict(exact_chat=True, allow_switch=False, strip_unencodable=False,
+                       before_click=before_click, authorization_error=authorization_error,
+                       max_typing_seconds=max_typing_seconds, expected_pid=_pid)
         ok, reason = self._zero_module()['send'](self.draft, chat=peer['displayName'],
                                                  hwnd=_handle, verify=True, mark=mark, **options)
         self.draft = None

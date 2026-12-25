@@ -11,7 +11,7 @@ import {isMetaLine,isMixedReasoningReply,stripMetaLines} from '../src/text/meta-
 
 const event=(id,over={})=>({
   version:1,eventId:'wxdb:'+id,accountId:'account',generation:'epoch',chatType:'group',
-  chatId:'10000000003@chatroom',senderId:'wxid_mate',sourceCursor:id,sentAt:1_000_000-1000,
+  chatId:'10000000002@chatroom',senderId:'wxid_mate',sourceCursor:id,sentAt:1_000_000-1000,
   kind:'text',text:'nm',mentionedSelf:false,...over});
 
 function fixture(t,over={}){
@@ -32,7 +32,7 @@ function fixture(t,over={}){
   const dispatcher=new TextDispatcher({
     ledger,sessions,groupSessions:null,regularGroupSessions:sessions,
     workspace:{id:'ws'},accountId:'account',generation:'epoch',
-    peers:[{chatType:'group',chatId:'10000000003@chatroom',displayName:'艾尔登之王和他の仆人们',focusPolicy:'background-only',groupMode:'regular'}],
+    peers:[{chatType:'group',chatId:'10000000002@chatroom',displayName:'艾尔登之王和他の仆人们',focusPolicy:'background-only',groupMode:'regular'}],
     signal:new AbortController().signal,now:()=>1_000_000,replyTtlMs:600_000,maxAgeMs:600_000,
     groupChat:over.groupChat??{enabled:true,freeChatChance:1},
     requireGroupReplyFormat:over.requireGroupReplyFormat,

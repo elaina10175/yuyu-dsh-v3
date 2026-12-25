@@ -4,7 +4,7 @@ import {applyCapabilityConfig,capabilitiesFromConfig,DEFAULT_BILI_BRIDGE,DEFAULT
 
 const base={version:1,mode:'test-private',memoryEnabled:true,mediaEnabled:true,accountId:'wxid_fixture',generation:'g1',
  pythonPath:'C:/python/python.exe',dbRoot:'C:/db',accountDirectory:'wxid_fixture_dir',keysFile:'C:/keys.json',
- peers:[{chatType:'private',chatId:'wxid_fixture',displayName:'测试主人',alias:'fixture',focusPolicy:'foreground-allowed'}],
+ peers:[{chatType:'private',chatId:'wxid_fixture',displayName:'示例主人',alias:'fixture',focusPolicy:'foreground-allowed'}],
  vision:{enabled:true,model:'qwen3.8-flash',backend:'dashscope',baseUrl:'https://example.invalid/v1',maxPerTurn:3,cacheMinutes:10,screenshotChars:600}};
 
 test('旧桥接配置获得联网搜索和 B 站默认值，面板补丁保留已有设置',()=>{

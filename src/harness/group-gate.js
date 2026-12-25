@@ -21,6 +21,7 @@ const escape = s => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 export const DEFAULT_WAKE_JUDGE = Object.freeze({
   mode: 'rules', // rules = 只有规则；rules+model = 规则粗筛后再问模型
   provider: '',
+  maxAutonomousAgeSec: 45,
   minChars: 4,
   maxChars: 80,
   minIntervalSec: 120,
@@ -50,13 +51,14 @@ export const DEFAULT_GROUP_CHAT = Object.freeze({
   engagedQuota: true,
   globalRepliesPerMinute: 30,
   maxBubbles: 1,
-  // dev.79：每回合带一段「现在 / 心情 / 在干嘛」。关掉时与 dev.78 完全一致。
   lifeState: false,
+  moodEnabled: true,
   wakeJudge: DEFAULT_WAKE_JUDGE,
 });
 
 const WAKE_JUDGE_MODES = new Set(['rules', 'rules+model']);
 const WAKE_JUDGE_RULES = {
+  maxAutonomousAgeSec: {min: 0, max: 600, integer: true},
   minChars: {min: 1, max: 50, integer: true},
   maxChars: {min: 2, max: 300, integer: true},
   minIntervalSec: {min: 0, max: 3600, integer: true},
@@ -79,11 +81,23 @@ const NUMBER_RULES = {
   maxBubbles: {min: 1, max: 3, integer: true},
 };
 
-const BOOLEAN_KEYS = new Set(['continuous','enabled', 'quiet', 'masterAlwaysReply', 'requireAt', 'questionMarkGuard', 'engagedQuota', 'lifeState']);
+const BOOLEAN_KEYS = new Set(['continuous','enabled', 'quiet', 'masterAlwaysReply', 'requireAt', 'questionMarkGuard', 'engagedQuota', 'lifeState', 'moodEnabled']);
 
 const NAME_MAX_CHARS = 60;
 const FOLLOWUP_WINDOW_MS = 3 * 60_000;
 const RING_SIZE = 40;
+const SERIOUS_COOLDOWN_MS = 180_000;
+
+export function detectSeriousContext(text) {
+  const said = String(text ?? '');
+  const explicit = /(?:不是|别|不要|请勿)(?:再|在)?开玩笑/u.test(said);
+  const distress = /紧急求助|求助[^。！？\n]{0,16}(?:遇险|被困|失联|报警|急救|受伤|家暴|自残|自杀|撑不住|不知道该怎么办)/u;
+  if (explicit || /住院|去世|抢救|急诊|出事/u.test(said) || distress.test(said)) return true;
+  if (/狗头/u.test(said)) return false;
+  if (/出大事/u.test(said)) return true;
+  if (/哈哈|笑死|开玩笑/u.test(said)) return false;
+  return /说正事|聊正事|认真说|别玩梗|严肃点|去世|住院|分手了|失恋了|被辞退|吵架了|崩溃了|很难过|帮我想想怎么办/u.test(said);
+}
 
 /** 两段式闸门里的模型段：只接受显式给出的键，越界直接报错。 */
 export function normalizeWakeJudge(input) {
@@ -170,26 +184,45 @@ export function createGroupGate({
   const states = new Map();
   // 全局配额只在同一次宿主运行里累计；重启后靠账本 confirmed 回填每群配额，全局窗口从头算。
   const globalReplyTimes = [];
+  let inFlightCounts = new Map();
+  let globalInFlightCount = 0;
 
   const stateFor = chatId => {
     let st = states.get(chatId);
     if (!st) {
-      st = {seq: 0, ring: [], lastReplyAt: 0, replyTimes: [], engagedUntil: 0, engagedBy: '', lastReason: 'none', fedSeq: 0, countedTurns: new Set(), noted: new Map(),
+      st = {seq: 0, ring: [], lastReplyAt: 0, replyTimes: [], engagedUntil: 0, engagedBy: '', lastReason: 'none', fedSeq: 0, countedTurns: new Map(), noted: new Map(),
         recentEvents: new Map(), activitySeq: 0,
-        silentUntil: 0, coldTimes: [], pendingCold: false, askTimes: [], topicWakeTimes: [], lastAskAt: 0, asked: new Set(), softTimes: [], tier: 'small', tierSource: 'default'};
+        silentUntil: 0, seriousUntil: 0, seriousSeen: new Set(), coldTimes: [], pendingCold: false, askTimes: [], topicWakeTimes: [], lastAskAt: 0, asked: new Set(), softTimes: [], tier: 'small', tierSource: 'default'};
       states.set(chatId, st);
     }
     return st;
   };
 
+  // Roll back only a tentative engagement. Judge budgets and confirmed turns are independent.
+  const saveWake = (st, eventId) => {
+    if (st.tentative?.eventId === eventId) return;
+    const { engagedUntil, engagedBy, pendingCold } = st;
+    st.tentative = eventId ? { eventId, engagedUntil, engagedBy, pendingCold } : null;
+  };
+
+  const noteSerious = (st, text, eventId, nowMs) => {
+    if (st.seriousSeen.has(eventId) || !detectSeriousContext(text)) return;
+    st.seriousUntil = Math.max(st.seriousUntil, nowMs + SERIOUS_COOLDOWN_MS);
+    if (eventId != null) {
+      st.seriousSeen.add(eventId);
+      if (st.seriousSeen.size > 500) st.seriousSeen.delete(st.seriousSeen.values().next().value);
+    }
+  };
+
   const countSince = (st, nowMs, ms) => st.replyTimes.reduce((n, t) => (t > nowMs - ms ? n + 1 : n), 0);
   const coldSince = (st, nowMs) => st.coldTimes.reduce((n, t) => (t > nowMs - 600_000 ? n + 1 : n), 0);
-  const globalSince = nowMs => globalReplyTimes.reduce((n, t) => (t > nowMs - 60_000 ? n + 1 : n), 0);
+  const globalSince = nowMs => globalReplyTimes.reduce((n, t) => (t > nowMs - 60_000 ? n + 1 : n), globalInFlightCount);
 
-  const quotaReason = (st, nowMs) => {
-    if (config.maxRepliesPerMinute > 0 && countSince(st, nowMs, 60_000) >= config.maxRepliesPerMinute) return 'quota-minute';
-    if (config.maxRepliesPerTenMinutes > 0 && countSince(st, nowMs, 600_000) >= config.maxRepliesPerTenMinutes) return 'quota-ten-minutes';
-    if (config.maxRepliesPerHour > 0 && countSince(st, nowMs, 3_600_000) >= config.maxRepliesPerHour) return 'quota-hour';
+  const quotaReason = (chatId, st, nowMs) => {
+    const active = inFlightCounts.get(chatId) ?? 0;
+    if (config.maxRepliesPerMinute > 0 && countSince(st, nowMs, 60_000) + active >= config.maxRepliesPerMinute) return 'quota-minute';
+    if (config.maxRepliesPerTenMinutes > 0 && countSince(st, nowMs, 600_000) + active >= config.maxRepliesPerTenMinutes) return 'quota-ten-minutes';
+    if (config.maxRepliesPerHour > 0 && countSince(st, nowMs, 3_600_000) + active >= config.maxRepliesPerHour) return 'quota-hour';
     return null;
   };
 
@@ -278,6 +311,12 @@ export function createGroupGate({
   };
 
   return {
+    seriousContext(chatId, nowMs = now()) {
+      return (states.get(chatId)?.seriousUntil ?? 0) > nowMs;
+    },
+    noteSeriousContext(chatId, text, eventId = null) {
+      if (detectSeriousContext(text)) noteSerious(stateFor(chatId), text, eventId, now());
+    },
     settings() {
       return {...config};
     },
@@ -306,6 +345,7 @@ export function createGroupGate({
       if (config.quiet) return {allow: false, reason: 'quiet'};
       if (config.wakeJudge?.mode !== 'rules+model') return {allow: false, reason: 'not-rules-model'};
       const st = stateFor(chatId);
+      if (st.seriousUntil > nowMs) return {allow: false, reason: 'serious-cooldown'};
       if (st.silentUntil > nowMs) return {allow: false, reason: 'silence'};
       if (typeof closureCheck === 'function' && closureCheck(chatId, nowMs)?.active) {
         return {allow: false, reason: 'closure-cooldown'};
@@ -314,7 +354,7 @@ export function createGroupGate({
       if (st.lastReplyAt > 0 && nowMs - st.lastReplyAt < Math.max(0, config.cooldownSec) * 1000) {
         return {allow: false, reason: 'cooldown'};
       }
-      const quota = quotaReason(st, nowMs);
+      const quota = quotaReason(chatId, st, nowMs);
       if (quota !== null) return {allow: false, reason: quota};
       if (config.globalRepliesPerMinute > 0 && globalSince(nowMs) >= config.globalRepliesPerMinute) {
         return {allow: false, reason: 'quota-global'};
@@ -350,8 +390,16 @@ export function createGroupGate({
       st.lastAskAt = nowMs;
       return st;
     },
-    noteTopicWake(chatId, {senderId = '', reason = 'model-wake', nowMs = now()} = {}) {
+    undoTopicWake(chatId, eventId) {
+      const st = states.get(chatId);
+      if (!eventId || st?.tentative?.eventId !== eventId) return false;
+      const { engagedUntil, engagedBy, pendingCold } = st.tentative;
+      Object.assign(st, { engagedUntil, engagedBy, pendingCold, tentative: null });
+      return true;
+    },
+    noteTopicWake(chatId, {eventId = null, senderId = '', reason = 'model-wake', nowMs = now()} = {}) {
       const st = stateFor(chatId);
+      saveWake(st, eventId);
       st.engagedUntil = Math.max(st.engagedUntil, nowMs + engagedMs());
       st.engagedBy = String(senderId ?? '');
       st.pendingCold = true;
@@ -365,9 +413,10 @@ export function createGroupGate({
     /**
      * 记录群内 10 分钟活跃消息（包含早筛/抽样跳过但仍属于活跃度的消息），用于小群/大群升降档判断。
      */
-    noteActivity(chatId, {eventId = null, sentAt = null} = {}) {
+    noteActivity(chatId, {eventId = null, sentAt = null, text = ''} = {}) {
       const st = stateFor(chatId);
       const nowMs = now();
+      noteSerious(st, text, eventId, nowMs);
       recordActivity(st, eventId, sentAt ?? nowMs, nowMs);
       return pruneRecentEvents(st, nowMs);
     },
@@ -380,6 +429,7 @@ export function createGroupGate({
       const st = stateFor(chatId);
       const nowMs = now();
       const ts = sentAt ?? nowMs;
+      noteSerious(st, text, eventId, nowMs);
       if (eventId !== null && eventId !== undefined) {
         recordActivity(st, eventId, ts, nowMs);
         const seen = st.noted.get(eventId);
@@ -404,9 +454,9 @@ export function createGroupGate({
       const nowMs = now();
       if (turnKey !== null) {
         if (st.countedTurns.has(turnKey)) return st;
-        st.countedTurns.add(turnKey);
-        if (st.countedTurns.size > 500) st.countedTurns.delete(st.countedTurns.values().next().value);
+        st.countedTurns.set(turnKey, nowMs);
       }
+      st.tentative = null;
       st.lastReplyAt = nowMs;
       st.replyTimes.push(nowMs);
       st.replyTimes = st.replyTimes.filter(t => nowMs - t < 3_600_000);
@@ -414,8 +464,16 @@ export function createGroupGate({
       st.engagedBy = String(senderId ?? '');
       return st;
     },
+    syncInFlight(counts) {
+      inFlightCounts = new Map(counts);
+      globalInFlightCount = [...inFlightCounts.values()].reduce((total, count) => total + count, 0);
+      const cutoff = now() - 3_600_000;
+      for (const st of states.values()) {
+        for (const [turnKey, at] of st.countedTurns) if (at <= cutoff) st.countedTurns.delete(turnKey);
+      }
+    },
     /**
-     * 她确认发出这一轮之后才记配额。和 noteReply 的区别：
+     * 她确认发出这一轮之后才记送达。和 noteReply 的区别：
      * 这里的时间取真实送达时间（executed_at），不是「生成完成」的时间；
      * 重启后可以用账本里的 confirmed 记录回填，所以配额跨重启仍然准确。
      * turnKey 仍用来防止同一轮被重复记账。
@@ -424,13 +482,12 @@ export function createGroupGate({
       const st=stateFor(chatId);
       const atMs=at==null?now():Number(at);
       const nowMs=now();
-      if(!Number.isFinite(atMs))return st;
+      if(!Number.isFinite(atMs)||atMs<=nowMs-3_600_000)return st;
       if(turnKey!==null){
         if(st.countedTurns.has(turnKey))return st;
-        st.countedTurns.add(turnKey);
-        if(st.countedTurns.size>500)st.countedTurns.delete(st.countedTurns.values().next().value);
+        st.countedTurns.set(turnKey,atMs);
       }
-      if(atMs<=now()-3_600_000)return st;
+      st.tentative = null;
       st.replyTimes.push(atMs);
       st.replyTimes=st.replyTimes.filter(t=>now()-t<3_600_000);
       st.lastReplyAt=Math.max(st.lastReplyAt,atMs);
@@ -441,7 +498,7 @@ export function createGroupGate({
       return st;
     },
     /**
-     * @returns {{wake:boolean, reason:string, ask?:boolean}}
+     * @returns {{wake:boolean, reason:string, seriousContext:boolean, ask?:boolean}}
      * reason 取值：disabled / mentioned / quiet / engaged / followup / talking-to-others /
      *   quota-* / not-addressed / free-chat / model-wake*（dev.79 两段式）
      *
@@ -450,15 +507,19 @@ export function createGroupGate({
      * 下一轮 tick 再进来查表。**decide 本身绝不发网络请求**——tick 是 500ms 串行路径，
      * 同步等 8 秒会把她主人的私聊一起堵住。
      */
-    decide(chatId, {eventId = null, senderId = '', text = '', mentionedSelf = false, senderIsMaster = false, patKind = null, directed = false, sampled = false, memberCount = 0, activeReply = false, deferModelWake = false} = {}) {
+    decide(chatId, {eventId = null, senderId = '', text = '', mentionedSelf = false, senderIsMaster = false, patKind = null, directed = false, sampled = false, memberCount = 0, deferModelWake = false} = {}) {
       const st = stateFor(chatId);
       const nowMs = now();
       const said = String(text ?? '');
+      noteSerious(st, said, eventId, nowMs);
+      const seriousContext = nowMs < st.seriousUntil;
       const finish = value => {
         st.lastReason = value.reason;
-        return value;
+        return {...value, seriousContext};
       };
-      const engage = () => {
+      const engage = (autonomous = false) => {
+        if (autonomous) saveWake(st, eventId);
+        else st.tentative = null;
         st.engagedUntil = nowMs + engagedMs();
         st.engagedBy = String(senderId ?? '');
       };
@@ -533,8 +594,7 @@ export function createGroupGate({
         return null;
       };
 
-      const sameAsEngaged = (st.engagedUntil > nowMs && (config.continuous || String(senderId ?? '') === st.engagedBy))
-        || (config.continuous && activeReply === true);
+      const sameAsEngaged = st.engagedUntil > nowMs && (config.continuous || String(senderId ?? '') === st.engagedBy);
       const justSpoke = st.lastReplyAt > 0 && nowMs - st.lastReplyAt < FOLLOWUP_WINDOW_MS;
       const spokeWithin90s = st.lastReplyAt > 0 && nowMs - st.lastReplyAt < 90_000;
       // 单发一个问号：不接，除非正在跟她聊，或她 90 秒内刚说完。
@@ -542,11 +602,25 @@ export function createGroupGate({
         return finish({wake: false, reason: 'question-mark'});
       }
 
-      const quota = quotaReason(st, nowMs);
+      const quota = quotaReason(chatId, st, nowMs);
       // engagedQuota=true 时续聊也要过配额；被 @ 与主人已在上面放行。
-      if (quota !== null && (sampled || !sameAsEngaged || config.engagedQuota)) return finish({wake: false, reason: quota});
+      if (quota !== null && (seriousContext || sampled || !sameAsEngaged || config.engagedQuota)) return finish({wake: false, reason: quota});
       if (config.globalRepliesPerMinute > 0 && globalSince(nowMs) >= config.globalRepliesPerMinute) {
         return finish({wake: false, reason: 'quota-global'});
+      }
+      if (seriousContext) {
+        if (!sampled && !config.requireAt && namePattern.test(said)) {
+          if (config.coldReplyPer10Min > 0 && coldSince(st, nowMs) >= config.coldReplyPer10Min) {
+            return finish({wake: false, reason: 'cold-limit'});
+          }
+          const blocked = applySoftFilter('named');
+          if (blocked) return blocked;
+          recordSoftWake();
+          engage();
+          st.pendingCold = true;
+          return finish({wake: true, reason: 'named'});
+        }
+        return finish({wake: false, reason: 'serious-cooldown'});
       }
       if (sampled) {
         if (namesSomeoneElse(st, senderId, said) || mentionsThirdParty(said)) return finish({wake:false,reason:'talking-to-others'});
@@ -556,7 +630,7 @@ export function createGroupGate({
         const blocked = applySoftFilter('free-chat');
         if (blocked) return blocked;
         recordSoftWake();
-        engage();
+        engage(true);
         st.pendingCold = true;
         return finish({wake:true,reason:'free-chat'});
       }
@@ -603,7 +677,7 @@ export function createGroupGate({
         const blocked = applySoftFilter('free-chat');
         if (blocked) return blocked;
         recordSoftWake();
-        engage();
+        engage(true);
         st.pendingCold = true;
         return finish({wake: true, reason: 'free-chat'});
       };
@@ -621,7 +695,7 @@ export function createGroupGate({
         const verdict = typeof wakeVerdict === 'function' ? wakeVerdict(key) : undefined;
         if (verdict && verdict.pending !== true) {
           if (verdict.wake === true) {
-            engage();
+            engage(true);
             st.pendingCold = true;
             return finish({wake: true, reason: verdict.reason || 'model-wake'});
           }

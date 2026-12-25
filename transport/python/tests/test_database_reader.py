@@ -1,3 +1,5 @@
+from threading import Event
+from yuyu_transport.bridge_loop import BridgeLoop
 from contextlib import closing, contextmanager
 from pathlib import Path
 import hashlib
@@ -13,8 +15,7 @@ from yuyu_transport.spool import Spool
 from yuyu_transport.adapter import adapter_package_name
 from yuyu_transport.wechat_snapshots import mentions_account, pinned_module
 
-
-_TYPE_NAMES = {1: "文本", 3: "图片", 34: "语音", 43: "视频", 47: "动画表情", 49: "引用", 10000: "系统消息"}
+_TYPE_NAMES = {1: "文本", 3: "图片", 34: "语音", 43: "视频", 47: "动画表情", 49: "引用", 10000: "系统消息", 10002: "撤回"}
 
 
 def _fallback_decode_row(row, maps):
@@ -117,6 +118,81 @@ class DatabaseReaderTests(unittest.TestCase):
 
     def tearDown(self):
         self.spool.close(); self.temp.cleanup()
+
+    def test_in_place_revocation_is_durable_and_replayed_only_until_ack(self):
+        from yuyu_transport.host_client import HostClient
+        self.reader.initialize(CHAT)
+        file = self.root / "shard-a.db"
+        for local_id in (1, 2, 3):
+            insert(file, local_id)
+        self.assertEqual(self.reader.poll(CHAT), 2)
+        self.assertEqual(self.reader.poll(CHAT), 1)
+        self.assertFalse(self.spool.pending_revocations())
+        original = self.spool.pending_events()[0]
+        with closing(sqlite3.connect(file)) as conn:
+            conn.execute(f'UPDATE "{TABLE}" SET local_type=10000,message_content=? WHERE local_id=1',
+                         ('<sysmsg type="revokemsg"><revokemsg/></sysmsg>',))
+            conn.execute(f'UPDATE "{TABLE}" SET message_content=? WHERE local_id=2', ('撤回了一条消息',))
+            conn.commit()
+        for _ in range(2):
+            self.assertEqual(self.reader.poll(CHAT), 0)
+        notice, = self.spool.pending_revocations()
+        self.assertEqual(notice["kind"], "revoked")
+        self.assertEqual(notice["sourceEventId"], original["eventId"])
+        self.assertEqual(notice["sentAt"], original["sentAt"])
+        self.assertEqual(self.spool.source_observation(original["eventId"])["disposition"], "revoked")
+        client = HostClient("http://127.0.0.1:1234/yuyu/v1", "x"*32, self.source.account_id, self.source.generation)
+        client.request = Mock(return_value={"eventId": "wrong", "durable": True})
+        with self.assertRaises(RuntimeError):
+            client.pump_revocations(self.spool)
+        self.spool.close()
+        self.spool = Spool(str(self.root / "spool.sqlite"), self.source.account_id, self.source.generation)
+        self.assertEqual(self.spool.pending_revocations(), [notice])
+        client.request = Mock(return_value={"eventId": notice["eventId"], "durable": True})
+        client.pump_revocations(self.spool)
+        client.pump_revocations(self.spool)
+        client.request.assert_called_once_with("revocations", revocation=notice)
+
+    def test_verification_rotates_beyond_recent_window_without_treating_eviction_as_recall(self):
+        self.reader.page_size = 100
+        self.reader.initialize(CHAT)
+        file = self.root / "shard-a.db"
+        with closing(sqlite3.connect(file)) as conn:
+            conn.executemany(f'INSERT INTO "{TABLE}" VALUES (?,1,1,1000,?,NULL,NULL,NULL,?,?)',
+                             [(i, "正文", i, i) for i in range(1, 161)])
+            conn.commit()
+        self.reader.poll(CHAT)
+        self.reader.poll(CHAT)
+        with closing(sqlite3.connect(file)) as conn:
+            conn.execute(f'UPDATE "{TABLE}" SET local_type=10002,message_content=? WHERE local_id=1',
+                         ("好友撤回了一条消息",))
+            conn.commit()
+        self.assertFalse(self.spool.pending_revocations())
+        for _ in range(4):
+            self.reader.poll(CHAT)
+        self.assertEqual([item["localId"] for item in self.spool.pending_revocations()], [1])
+
+    def test_missing_rows_ordinary_system_messages_and_failed_snapshot_do_not_revoke(self):
+        self.reader.initialize(CHAT)
+        file = self.root / "shard-a.db"
+        for local_id in (1, 2, 3):
+            insert(file, local_id)
+        self.reader.poll(CHAT)
+        self.reader.poll(CHAT)
+        with closing(sqlite3.connect(file)) as conn:
+            conn.execute(f'DELETE FROM "{TABLE}" WHERE local_id=1')
+            conn.execute(f'UPDATE "{TABLE}" SET local_type=10000,message_content=? WHERE local_id=2', ('已加入群聊',))
+            conn.commit()
+        self.reader.poll(CHAT)
+        self.assertFalse(self.spool.pending_revocations())
+        with closing(sqlite3.connect(file)) as conn:
+            conn.execute(f'UPDATE "{TABLE}" SET message_content=? WHERE local_id=2', ('小明撤回了一条消息',))
+            conn.commit()
+        with closing(sqlite3.connect(self.root / "shard-b.db")) as conn:
+            conn.execute("DROP TABLE Name2Id")
+        with self.assertRaises(SourceUnavailable):
+            self.reader.poll(CHAT)
+        self.assertFalse(self.spool.pending_revocations())
 
     def test_group_quote_uses_same_chat_row_to_identify_the_target(self):
         chat, shard = "quotes@chatroom", "shard-a.db"
@@ -431,6 +507,77 @@ class DatabaseReaderTests(unittest.TestCase):
         with self.assertRaises(sqlite3.DatabaseError):
             self.reader.initialize(CHAT)
         self.assertEqual(self.spool.db.execute("SELECT count(*) FROM cursor").fetchone()[0], 0)
+
+    def test_cold_start_fills_only_missing_shards_for_known_and_discovered_chats(self):
+        peer = dict(chatId=CHAT, chatType="private")
+
+        def startup(peers):
+            loop = BridgeLoop(self.reader, self.spool, None, None, peers, Event(),
+                              chats={CHAT}, discover=lambda: [peer], report=lambda found: None)
+            loop.initialize()
+            loop._run_discovery()
+            return loop
+
+        loop = startup([peer])
+        insert(self.root / "shard-a.db", 1)
+        for name, peers in [("new.db", [peer]), ("discovered.db", [])]:
+            create_shard(self.root / name)
+            self.source.files.append(name)
+            insert(self.root / name, 1)
+            loop.discovered_at = 0
+            loop._run_discovery()
+            self.assertFalse(loop._read_chats())
+            self.assertNotEqual(loop.health("ready")["state"], "ready")
+            loop = startup(peers)
+            self.assertEqual(self.spool.cursor(self.reader.stream(CHAT, name)), 1)
+            insert(self.root / name, 2)
+            self.assertTrue(loop._read_chats())
+            self.assertEqual(loop.health("ready")["chatsFailing"], 0)
+        self.assertEqual(len(self.spool.pending_events()), 3)
+
+    def test_legacy_chat_baselines_empty_shard_on_restart(self):
+        peer = dict(chatId=CHAT)
+        BridgeLoop(self.reader, self.spool, None, None, [peer], Event()).initialize()
+        key = 'reader-initialized-at:' + CHAT
+        self.spool.db.execute('DELETE FROM meta WHERE key=?', (key,))
+        sqlite3.connect(self.root / 'blank.db').close()
+        self.source.files.append('blank.db')
+        loop = BridgeLoop(self.reader, self.spool, None, None, [peer], Event())
+        loop.initialize()
+        loop._read_chats()
+        self.assertEqual(loop.health('ready')['state'], 'ready')
+        self.assertEqual(loop.health('ready')['chatsFailing'], 0)
+        self.assertEqual(self.spool.cursor(self.reader.stream(CHAT, 'blank.db')), 0)
+        self.assertIsNotNone(self.spool.db.execute('SELECT value FROM meta WHERE key=?', (key,)).fetchone())
+
+    def test_restart_replays_first_new_shard_message(self):
+        def start():
+            loop = BridgeLoop(self.reader, self.spool, None, None, [dict(chatId=CHAT)], Event())
+            loop.initialize()
+            return loop
+
+        loop = start()
+        ts = int(self.spool.db.execute("SELECT value FROM meta WHERE key=?",
+                                       ('reader-initialized-at:' + CHAT,)).fetchone()[0])
+        file = self.root / 'new.db'
+        create_shard(file)
+        self.source.files.append(file.name)
+
+        def append(identity):
+            insert(file, identity)
+            with closing(sqlite3.connect(file)) as conn:
+                conn.execute('UPDATE "%s" SET create_time=? WHERE local_id=?' % TABLE,
+                             (ts + identity - 1, identity))
+                conn.commit()
+
+        append(1)
+        self.assertFalse(loop._read_chats())
+        self.assertIn('new-shard-baseline', self.reader.poll_many([CHAT])[1].values())
+        loop = start()
+        self.assertEqual(self.spool.cursor(self.reader.stream(CHAT, file.name)), 0)
+        append(2)
+        self.assertTrue(loop._read_chats())
+        self.assertEqual(len(self.spool.pending_events()), 2)
 
     def test_source_regression_and_new_shard_require_explicit_decision(self):
         insert(self.root / "shard-a.db", 5)

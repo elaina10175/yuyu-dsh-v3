@@ -137,7 +137,8 @@ export class CoreTurns {
       if (this.closed) return;
       try {
         this.pump();
-      } catch {
+      } catch (error) {
+        console.error('[yuyu] core turn pump failed:', error?.message ?? error);
         this.storageHealthy = false;
       }
     });
@@ -159,7 +160,8 @@ export class CoreTurns {
       const controller = new AbortController();
       const task = { turnId: row.turn_id, controller };
       this.active.set(lane, task);
-      task.done = this.execute(row, identity, controller.signal).catch(() => {
+      task.done = this.execute(row, identity, controller.signal).catch(error => {
+        console.error('[yuyu] core turn execute failed:', error?.message ?? error);
         this.storageHealthy = false;
       }).finally(() => {
         this.active.delete(lane);
@@ -194,7 +196,7 @@ export class CoreTurns {
       // A committed deterministic memory command may advance its own policy revision.
       const resultSnapshot = publicSnapshot({ ...dto, policyRevision: snapshot.policyRevision });
       const text = typeof reply?.text === 'string' ? stripMetaLines(sanitizeReplyText(reply.text)) : '';
-      if (!text || isSilentReply(text)) throw new Error('No presentable response');
+      if (!text || isSilentReply(text, { allowNarration: false })) throw new Error('No presentable response');
       const expression = reply?.presentation?.expression;
       const action = {
         cursor: 0,

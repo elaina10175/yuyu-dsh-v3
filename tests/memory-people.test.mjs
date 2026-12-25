@@ -20,7 +20,7 @@ import {createNativeContext} from '../src/adapters/coopanion/native-context.js';
 const ACCOUNT='fixture-account';
 const OWNER='owner-uid';
 const MEMBER='member-a';
-const GROUP='10000000002@chatroom';
+const GROUP='10000000004@chatroom';
 const OTHER_GROUP='999@chatroom';
 
 function root(){return mkdtempSync(path.join(tmpdir(),'yuyu-people-'));}
@@ -355,4 +355,156 @@ test('3.3.0 PersonCardView: 多目标群聊去重、candidate 仅限当前发言
  growth.admin('mute',{id:gStableC.id,reason:'测试静默'});
  assert.equal(boundary.canReply(eMain.eventId),false);
  assert.ok(ownerCard.id&&gStableB.id);
+});
+
+test('人物列表折叠小号，非挂念忽略 followup_until 判断过期，详情区分活动、历史和别名备注', async t => {
+  const { createMemoryAdmin } = await import('../src/core/memory-admin.js');
+  const clock = { now: 1800000000000 };
+  const store = makeStore(t, clock);
+  const growth = new GrowthJournal(store, { now: () => clock.now });
+  const scope = JSON.stringify([ACCOUNT, 'group', GROUP]);
+  const chat = { chatId: GROUP, chatType: 'group', groupMode: 'regular' };
+  const registry = { list: () => [chat], get: id => id === GROUP ? chat : null };
+  const { memoryAdmin } = createMemoryAdmin({ memoryStore: store, growth, registry, config: { accountId: ACCOUNT, memoryGroupEnabled: true } });
+  store.seePerson({ uid: MEMBER, chatKey: 'private:x' });
+  store.seePerson({ uid: 'alt', chatKey: 'group:y' });
+  store.addPersonNote('alt', '旧账号的手写备注');
+  const add = (subject, topic, stage) => growth.admin('add', { scope, subject, topic, stage, text: '常常一起唱歌', kind: 'fact' });
+  const expired = add('alt', 'song.a', 'stable');
+  const active = add(MEMBER, 'song.b', 'candidate');
+  add('alt', 'song.c', 'archived');
+  const times = store.db.prepare('UPDATE growth_entries SET followup_until=?,expires_at=? WHERE id=?');
+  times.run(clock.now + 1, clock.now, expired.id);
+  times.run(clock.now - 1, clock.now + 1, active.id);
+  store.personDossiers.mergeAlias('alt', MEMBER);
+  const list = memoryAdmin('people');
+  assert.equal(list.items.length, 1);
+  const [person] = list.items;
+  assert.deepEqual(person.aliasUids, ['alt']);
+  assert.equal(person.count, 2);
+  assert.deepEqual(new Set(person.chats), new Set(['private:x', 'group:y']));
+  assert.equal(person.growthCount, 1);
+  assert.equal(person.expiredGrowthCount, 1);
+  assert.equal(person.archivedGrowthCount, 1);
+  const detail = memoryAdmin('person', { uid: 'alt' });
+  assert.equal(detail.canonicalUid, MEMBER);
+  assert.equal(detail.legacyNotes.length, 1);
+  assert.equal(detail.entries.length, 3);
+  assert.deepEqual(detail.activeEntries.map(e => e.id), [active.id]);
+  assert.equal(detail.historyEntries.length, 2);
+  assert.equal(detail.historyEntries.find(e => e.id === expired.id).isExpired, true);
+});
+
+for (const chatType of ['group', 'private']) test(chatType + ' 调度只登记历史印象的撤回依赖，撤回后在途回复立即失效', async t => {
+  const clock = { now: 1800000000000 };
+  const store = makeStore(t, clock);
+  const policy = new MemoryPolicy({ store, identity: new IdentityService(store.journal) });
+  const ledger = new Ledger(':memory:');
+  t.after(() => ledger.close());
+  const generation = 'gen', accountId = ACCOUNT, chatId = chatType === 'group' ? GROUP : MEMBER;
+  const boundary = new WechatMemoryBoundary({ ledger, policy, accountId, generation });
+  const signal = new AbortController().signal, workspace = { id: 'ws' };
+  const memory = new MemoryCoordinator({ store, ledger, workspace, accountId, generation, signal, boundary });
+  const submitted = [];
+  const sessions = { createInWorkspace: async () => 'fixture-session', submit: async req => submitted.push(req), final: async () => ({ status: 'absent' }) };
+  const dispatcher = new TextDispatcher({ ledger, workspace, accountId, generation, sessions, regularGroupSessions: sessions,
+    memory, boundary, signal, now: () => clock.now, batchReplies: false, groupToolReplies: true, memoryGroup: true,
+    peers: [{ chatId, chatType, displayName: '小鹿', replying: true, ...(chatType === 'group' ? { groupMode: 'regular' } : {}) }] });
+  const history = 'wxdb:' + 'a'.repeat(64);
+  store.personDossiers.saveSynthesis(MEMBER, { summary: '喜欢看花', impression: '我记得他每年都要去看樱花', sourceEventIds: [history] });
+  const event = { version: 1, accountId, generation, chatId, chatType, senderId: MEMBER, kind: 'text', text: '周末怎么安排',
+    eventId: 'wxdb:' + 'b'.repeat(64), sentAt: clock.now, sourceCursor: JSON.stringify({ shard: 'fixture', localId: 1 }),
+    ...(chatType === 'group' ? { groupTrigger: 'mention', mentionedSelf: true } : {}) };
+  ledger.receive([event], clock.now);
+  await dispatcher.tick();
+  assert.match(submitted[0].text, /每年都要去看樱花/u);
+  assert.ok(ledger.db.prepare('SELECT 1 FROM core_wechat_revocation_sources WHERE event_id=? AND source_id=?').get(event.eventId, history));
+  assert.equal(ledger.db.prepare('SELECT 1 FROM core_wechat_sources WHERE event_id=? AND source_id=?').get(event.eventId, history), undefined);
+  ledger.enqueue({ eventId: event.eventId, sessionId: submitted[0].sessionId, turnId: 'fixture', texts: ['去看樱花吧'], expiresAt: clock.now + 60000 });
+  assert.equal(boundary.canReply(event.eventId), true);
+  policy.revokeWechatSource(history);
+  assert.equal(boundary.canReply(event.eventId), false);
+});
+
+test('主人专属栏须验 principal，合并的小号、其他私聊和群聊均不可读，裁剪不登记私下依赖', t => {
+  const store = makeStore(t, { now: 1800000000000 });
+  const identity = new IdentityService(store.journal), policy = new MemoryPolicy({ store, identity });
+  identity.bindOwner({ channel:'wechat', accountId:ACCOUNT, subjectId:OWNER, actorId:'op', reason:'owner' });
+  const d = store.personDossiers;
+  const data = { summary:'喜欢看花', impression:'我记得他每年都会去看樱花', familiarity:'owner',
+    privateImpression:'私下称呼我为小羽毛而且喜欢逗我玩', sourceEventIds:['main'], privateSourceEventIds:['private'] };
+  d.saveSynthesis(OWNER, data);
+  d.mergeAlias('alt', OWNER);
+  const dest = id => identity.wechat({ accountId:ACCOUNT, generation:'gen', chatType:'private', chatId:id, senderId:id, eventId:'wxdb:turn' });
+  const card = (destination, maxChars, revocationIds) => renderPersonCards({ store, policy, destination, maxChars, revocationIds, targets:[OWNER] });
+  assert.match(card(dest(OWNER)), /小羽毛/u);
+  assert.doesNotMatch(card(dest('alt')), /小羽毛/u);
+  assert.equal(card(dest('other')), '');
+  assert.doesNotMatch(card({ chatType:'private', chatId:OWNER }), /小羽毛/u);
+  assert.doesNotMatch(card({ chatType:'group', chatId:GROUP }), /小羽毛/u);
+  const deps = new Set();
+  assert.match(card(dest(OWNER), 24, deps), /喜欢看花/u);
+  assert.deepEqual([...deps], ['main']);
+  d.saveSynthesis(OWNER, { ...data, visibility:'private-only' });
+  assert.equal(card(dest('alt')), '');
+  assert.equal(card({ chatType:'group', chatId:GROUP }), '');
+  assert.match(card(dest(OWNER)), /小羽毛/u);
+  policy.revokeSource('private', 'coopanion');
+  assert.equal(card(dest(OWNER)), '');
+});
+
+test('关闭成长后桌宠仍读取主人手帐，check 独立重验正文并拒绝陈旧上下文', async t => {
+  const store = makeStore(t, { now: 1800000000000 });
+  const identity = new IdentityService(store.journal), policy = new MemoryPolicy({ store, identity });
+  identity.bindOwner({ channel:'wechat', accountId:ACCOUNT, subjectId:OWNER, actorId:'op', reason:'owner' });
+  identity.registerCoopanion({ accountId:'pet', subjectId:'human', epoch:'v2' });
+  identity.bindOwner({ channel:'coopanion', accountId:'pet', subjectId:'human', actorId:'op', reason:'owner' });
+  store.personDossiers.edit(OWNER, { summary:'喜欢看花', impression:'他喜欢春天赏花', privateImpression:'叫我小羽毛' });
+  const current = { accountId:'pet', epoch:'v2', conversationId:'desktop-private', principalId:'person:owner' };
+  const signal = new AbortController().signal;
+  const native = createNativeContext({ core:{ store, identity, policy }, accepting:() => true, currentIdentity:() => current,
+    memorySources:{ checkContext:async () => true }, snapshot:() => ({ characterId:'yuyu', scene:'desktop-private',
+      styleRevision:'s1', policyRevision:policy.revision, degraded:false, personaRevision:'p1', context:{ persona:{ text:'人设' } } }) });
+  const prepared = await native.prepare({ query:'' }, current, signal);
+  assert.match(prepared.memoryText, /小羽毛/u);
+  assert.deepEqual(await native.check(prepared, current, signal), { ok:true });
+  const before = policy.revision;
+  store.db.prepare("UPDATE person_dossiers SET impression='他喜欢夏天赏荷' WHERE uid=?").run(OWNER);
+  assert.equal(policy.revision, before);
+  await assert.rejects(native.check(prepared, current, signal), { code:'core.context-stale', status:409 });
+});
+
+test('别名群关系与聊天范围去重，挂念取较晚期限，待复核计入有效条目，冲突主人不被信任', async t => {
+  const { createMemoryAdmin } = await import('../src/core/memory-admin.js');
+  const clock = { now:1800000000000 }, store = makeStore(t, clock);
+  const identity = new IdentityService(store.journal), policy = new MemoryPolicy({ store, identity });
+  const growth = new GrowthJournal(store, { now:() => clock.now });
+  const config = { accountId:ACCOUNT, generation:'g', memoryGroupEnabled:true };
+  const chats = [{ chatId:GROUP, chatType:'group', groupMode:'regular' }, { chatId:OWNER, chatType:'private', isMaster:true }];
+  const registry = { list:() => chats, get:id => chats.find(c => c.chatId === id) };
+  const { memoryAdmin } = createMemoryAdmin({ memoryStore:store, growth, registry, config });
+  for (const subjectId of [OWNER, 'conflict']) identity.bindOwner({ channel:'wechat', accountId:ACCOUNT, subjectId, actorId:'op', reason:'test' });
+  assert.equal(identity.wechatOwnerConflict(ACCOUNT), true);
+  store.seePerson({ uid:OWNER, chatKey:'private:x' });
+  store.seePerson({ uid:'alt', chatKey:'group:y' });
+  store.personDossiers.mergeAlias('alt', OWNER);
+  const scope = JSON.stringify([ACCOUNT,'group',GROUP]);
+  store.personRelations.observe({ accountId:ACCOUNT, scope, chatId:GROUP, subjectA:'alt', subjectB:'friend',
+    relation:'大学同学', quote:'我们是大学同学', eventId:'wxdb:rel' });
+  for (const [i, offset] of [1,-1].entries()) {
+    const row = growth.admin('add', { scope, subject:OWNER, topic:'visit.' + i, kind:'thread', text:'明天去参加聚会' });
+    store.db.prepare("UPDATE growth_entries SET stage='needs-review',expires_at=?,followup_until=? WHERE id=?")
+      .run(clock.now + offset, clock.now - offset, row.id);
+  }
+  const item = memoryAdmin('people').items.find(row => row.uid === OWNER);
+  assert.equal(item.isOwner, false);
+  assert.equal(item.growthCount, 2);
+  const detail = memoryAdmin('person', { uid:OWNER });
+  assert.equal(detail.isOwner, false);
+  assert.equal(detail.activeEntries.length, 2);
+  assert.deepEqual(new Set(detail.person.chats), new Set(['group:y','private:x']));
+  assert.deepEqual(detail.relations.map(r => r.otherUid), ['friend']);
+  const text = renderPersonCards({ store, policy, relations:store.personRelations, scope, targets:[OWNER,'alt'],
+    destination:{ chatType:'group', accountId:ACCOUNT, chatId:GROUP, scope } });
+  assert.equal(text.match(/大学同学/gu)?.length, 1);
 });

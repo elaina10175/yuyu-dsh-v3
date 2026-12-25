@@ -1,3 +1,4 @@
+import {createHybrid,renderHybrid} from './hybrid-recall.js';
 import { formatItem, shareLexicalScore, wechatShareCandidates } from './retrieval.js';
 import { sanitizeMemoryText } from '../text/reply-text.js';
 import { parseMemoryCommand } from '../core/policy.js';
@@ -16,7 +17,7 @@ const SAME_BAND_WINDOW_MS=6*3_600_000;
 const localDay=at=>Math.floor((at+8*3_600_000)/day);
 const exchanges=new Set(['group-exchange','desktop-exchange','private-exchange']);
 
-export function createNarrativeRetrieval({native,store,policy,dialogue,render,now=Date.now}){
+export function createNarrativeRetrieval({native,store,policy,dialogue,render,embeddingHub,now=store.now??Date.now}){
   const readFact=store.db.prepare('SELECT * FROM facts WHERE id=?');
   const facts=store.db.prepare(`SELECT * FROM facts
     WHERE rowid>? AND rowid<=? AND status='active' AND type IN ('fact','episode')
@@ -34,7 +35,10 @@ export function createNarrativeRetrieval({native,store,policy,dialogue,render,no
   const stats={calls:0,empty:0,lastMs:null};
   let cursor=0;
 
+  const local=native.source==='yuyu-native';
+  const hybrid=local&&createHybrid({store,policy,native,now,embeddingHub,isArchiveQuestion,keywordQuery});
   function flush(){
+    if(local)return;
     const next=lastFact.get().cursor;
     if(cursor!==next){
       native.batch(()=>{
@@ -53,9 +57,9 @@ export function createNarrativeRetrieval({native,store,policy,dialogue,render,no
       return (destination?policy.authorizeMemoryRead(destination,row):policy.isActive(row))?row:null;
     }
     if(record.source!=='yuyu-dialogue')return null;
-    const {accountId,epoch,chatId,chatType,subject,eventId,originId,digest}=record.narrative;
+    const {accountId,epoch,chatId,chatType,subject,eventId,originId,quotedSourceId,digest,legacyDigest}=record.narrative;
     const platform=record.platform==='wechat'?'wechat':'coopanion';
-    if(policy.sourceIsRevoked(eventId)||policy.sourceIsRevoked(originId))return null;
+    if(policy.sourceIsRevoked(eventId)||policy.sourceIsRevoked(originId)||policy.sourceIsRevoked(quotedSourceId))return null;
     if(destination){
       const origin=originId?native.dialogue?.({channel:platform,accountId,epoch,eventId:originId}):null;
       const originText=typeof origin?.text==='string'?origin.text:null;
@@ -64,8 +68,9 @@ export function createNarrativeRetrieval({native,store,policy,dialogue,render,no
     const at=Date.parse(record.createdAt);
     const isShare = platform==='wechat'&&chatType==='private'&&record.isSelf&&!originId;
     return {id:record.id,character_id:'yuyu',platform,account_id:accountId,chat_id:chatId,chat_type:chatType,subject,
-      scope:JSON.stringify([accountId,chatType,chatId]),event_id:eventId,source_event_ids:JSON.stringify(originId?[eventId,originId]:[eventId]),
-      status:'active',type:isShare?'dialogue':'episode',source_kind:'dialogue',record_revision:1,content_hash:digest,created_at:at,occurred_at:at,
+      scope:JSON.stringify([accountId,chatType,chatId]),event_id:eventId,source_event_ids:JSON.stringify([eventId,originId,quotedSourceId].filter(Boolean)),
+      status:'active',type:isShare?'dialogue':'episode',source_kind:'dialogue',record_revision:1,content_hash:digest,
+      legacy_content_hash:legacyDigest??null,created_at:at,occurred_at:at,
       importance:record.importance,text:record.text,quote:'',sensitive:0,visibility:chatType==='group'?'group':'private'};
   }
 
@@ -91,18 +96,19 @@ export function createNarrativeRetrieval({native,store,policy,dialogue,render,no
     if (record.source !== 'yuyu-dialogue') {
       if (book === 'public' || !['fact','episode'].includes(row.type) ||
           !dependencies.some(id => id.startsWith('wxdb:') || id.startsWith('coopanion:'))) return null;
-      return { id: record.id, digest: row.content_hash, text: record.text, scope: row.chat_type, occurredAt: row.occurred_at };
+      return { id: record.id, digest: row.content_hash, text: record.text, scope: row.chat_type, occurredAt: row.occurred_at, eventIds: dependencies };
     }
     const { accountId, epoch, originId, chatId, chatType } = record.narrative;
     if (!record.isSelf) return null;
     if (!originId) {
       if (row.platform !== 'coopanion' || chatType !== 'desktop' || isGroupDialogueNoise(record.text)) return null;
-      return { id: record.id, digest: row.content_hash, text: record.text, scope: chatType, occurredAt: row.occurred_at, proactive: true };
+      return { id: record.id, digest: row.content_hash, legacyDigest: row.legacy_content_hash ?? null, text: record.text, scope: chatType, occurredAt: row.occurred_at, proactive: true, eventIds: dependencies };
     }
     const origin = native.dialogue({ channel:row.platform, accountId, epoch, eventId:originId });
     if (!origin || origin.isSelf || origin.narrative.chatId !== chatId || origin.narrative.chatType !== chatType ||
         !active(origin) || isGroupDialogueNoise(origin.text) || isGroupDialogueNoise(record.text)) return null;
-    return { id: record.id, digest:row.content_hash, text:record.text, input:origin.text, scope:chatType, occurredAt: row.occurred_at };
+    return { id: record.id, digest:row.content_hash, legacyDigest: row.legacy_content_hash ?? null, text:record.text, input:origin.text, scope:chatType, occurredAt: row.occurred_at,
+      eventIds: [...new Set([...dependencies, originId,origin.narrative.quotedSourceId].filter(Boolean))] };
   }
 
   const relatedFacts = store.db.prepare(`SELECT * FROM facts WHERE status='active' AND
@@ -110,14 +116,17 @@ export function createNarrativeRetrieval({native,store,policy,dialogue,render,no
       WHERE value IN (SELECT value FROM json_each(?1))))`);
 
   return {
-    flush,render,clear(){},
-    status(){return {...stats,source:'surfcore-narrative',config:{injectMaxChars:600}};},
+    flush,render:local?renderHybrid:render,clear(){},
+    ...(local?{debugRecall:hybrid.debugRecall}:{}),
+    status(){return {...stats,source:local?'yuyu-native':'surfcore-narrative',config:{injectMaxChars:600}};},
     reference(ref,destination){
       if(!policy.identity.principal(destination))return null;
+      if(local&&ref.id.startsWith('segment:'))return hybrid.reference(ref,destination);
       if(ref.id.startsWith('wxdb:'))return dialogue?.wechatShareReference(destination,ref)??null;
       const id=ref.id.startsWith('yuyu-dialogue:')?ref.id:'yuyu-fact:'+ref.id;
       const row=active(native.get(id),destination);
-      if(!row||row.record_revision!==ref.recordRevision||row.content_hash!==ref.contentHash)return null;
+      const hashOk=row&&(row.content_hash===ref.contentHash||(typeof row.legacy_content_hash==='string'&&row.legacy_content_hash===ref.contentHash));
+      if(!row||row.record_revision!==ref.recordRevision||!hashOk)return null;
       return sourceIds(row);
     },
     pin(id,value){
@@ -125,11 +134,38 @@ export function createNarrativeRetrieval({native,store,policy,dialogue,render,no
       const record=native.get(id);
       const row=active(record);
       if(!row)return false;
-      store.db.prepare(`INSERT INTO narrative_retention(id,scope,pinned) VALUES (?,?,?)
-        ON CONFLICT(id) DO UPDATE SET pinned=excluded.pinned`).run(id,row.scope,Number(value));
+      const save=()=>{
+        store.db.prepare(`INSERT INTO narrative_retention(id,scope,pinned) VALUES (?,?,?)
+          ON CONFLICT(id) DO UPDATE SET pinned=excluded.pinned`).run(id,row.scope,Number(value));
+        if(local){
+          store.db.prepare('UPDATE narrative_entries SET pinned=? WHERE id=?').run(Number(value),id);
+          const affected=store.db.prepare('SELECT DISTINCT segment_id FROM segment_sources WHERE entry_id=?').all(id);
+          const agg=store.db.prepare(`SELECT
+            MAX(CASE WHEN e.pinned=1 THEN 1 ELSE 0 END) AS has_pin,
+            MAX(CASE WHEN e.pinned=0 THEN 1 ELSE 0 END) AS has_unpin
+            FROM segment_sources s JOIN narrative_entries e ON e.id=s.entry_id
+            WHERE s.segment_id=? AND e.visible_state='active' AND e.text<>''`);
+          const updateSeg=store.db.prepare(`UPDATE memory_segments
+            SET pinned=?,tier=CASE WHEN ?=1 OR last_seen_at>=? THEN 'hot' ELSE 'archived' END
+            WHERE id=?`);
+          const cutoff=now()-21*day;
+          for(const {segment_id:segId} of affected){
+            const state=agg.get(segId);
+            const segPinned=state?.has_pin?1:(state?.has_unpin?0:null);
+            updateSeg.run(segPinned,segPinned??0,cutoff,segId);
+          }
+        }
+      };
+      if(local)store.tx(save);else save();
       return true;
     },
-    async recall({query='',destination,scope=destination?.scope,scopeOnly=false,archive,signal,mention,excludeEventIds=null}={}){
+    async recall(options={}){
+      if(local){
+        const result=await hybrid.recall(options);
+        stats.calls++;stats.lastMs=result.ms;if(!result.items.length)stats.empty++;
+        return result;
+      }
+      const {query='',destination,scope=destination?.scope,scopeOnly=false,archive,signal,mention,excludeEventIds=null}=options;
       if(!policy.identity.principal(destination)||scope!==destination.scope)throw new Error('召回需要可信目的会话');
       signal?.throwIfAborted?.();
       const started=now();
@@ -178,7 +214,7 @@ export function createNarrativeRetrieval({native,store,policy,dialogue,render,no
         if(!terms.length){
           records=[];
         }else{
-          const extras=available.all(scope,started-14*day).flatMap(state=>{
+          const extras=available.all(scope,started-(local?21:14)*day).flatMap(state=>{
             const record=native.get(state.id);
             if(!record||!accepts(record))return [];
             return [record];
@@ -195,7 +231,7 @@ export function createNarrativeRetrieval({native,store,policy,dialogue,render,no
               ratio,
               band:bandOf(hits,ratio),
               occurredAt:occurredAtOf(record),
-              pinned:retained.get(record.id)?.pinned===1?1:0,
+              pinned:(retained.get(record.id)?.pinned??Number(record.pinned))===1?1:0,
             });
           }
           records=[...merged.values()]
@@ -235,7 +271,8 @@ export function createNarrativeRetrieval({native,store,policy,dialogue,render,no
         .sort((a,b)=>b.score-a.score||b.row.occurred_at-a.row.occurred_at)
         .slice(0,shareRef?2:1)
         .map(item=>formatItem(item.row,item.score,scope));
-      const items=[...shares,...found.filter(item=>item.sourceKind!=='dialogue'||!covered.has(item.sourceEventId))].slice(0,4);
+      const shared=new Set(shares.map(item=>item.sourceEventId));
+      const items=[...shares,...found.filter(item=>!shared.has(item.sourceEventId)).filter(item=>item.sourceKind!=='dialogue'||!covered.has(item.sourceEventId))].slice(0,4);
       const current=items.filter(item=>item.type!=='episode'&&item.type!=='dialogue');
       const old=items.filter(item=>item.type==='episode'||item.type==='dialogue');
       const ms=now()-started;
@@ -243,16 +280,25 @@ export function createNarrativeRetrieval({native,store,policy,dialogue,render,no
       if(!items.length)stats.empty++;
       stats.lastMs=ms;
       return {items,current,old,text:render({current,old}),degraded:items.length?'ok':'no-match',
-        source:explicit?'surfcore-full':'surfcore-decayed',scope,ms,policyRevision:policy.revision};
+        source:local?'yuyu-native':explicit?'surfcore-full':'surfcore-decayed',scope,ms,policyRevision:policy.revision};
     },
-    review({platform,card,query,place,limit,scopeFilter}){
+    review({platform,card,query,place,limit,scopeFilter,tier}){
+      if(tier!==undefined&&!['all','hot','archived'].includes(tier))throw Error('无效记忆层级');
       flush();
       const accepts=record=>record.platform===platform&&(!place||record.narrative?.chatType===place)&&
         (!scopeFilter||scopeFilter(record.narrative))&&Boolean(active(record));
-      const records=card==='full'?native.search({query,accepts,limit}):native.daily({query,accepts,limit});
+      const filter=tier??(card==='full'?'all':'hot');
+      const state=local&&store.db.prepare(`SELECT m.tier,m.clarity,m.recalls,m.pinned FROM segment_sources s
+        JOIN memory_segments m ON s.segment_id=m.id WHERE s.entry_id=? AND m.visible_state='active' LIMIT 1`);
+      const records=local?native.search({query,accepts,limit:Infinity}).map(r=>{
+        const info=state.get(r.id)??{tier:r.source==='yuyu-fact'||r.pinned||Date.parse(r.createdAt)>=now()-21*day?'hot':'archived'};
+        return {...r,...info};
+      }).filter(r=>filter==='all'||r.tier===filter).slice(0,limit??50):
+        card==='full'?native.search({query,accepts,limit}):native.daily({query,accepts,limit});
       return {counts:native.stats(record=>Boolean(active(record))),items:records.map(record=>({
         id:record.id,text:sanitizeMemoryText(record.text),date:record.createdAt,chatType:record.narrative.chatType,
-        self:record.isSelf,kind:record.kind,clarity:record.clarity,pinned:retained.get(record.id)?.pinned===1,
+        self:record.isSelf,kind:record.kind,clarity:record.clarity,tier:record.tier??(card==='full'?'archived':'hot'),
+        recalls:record.recalls??0,pinned:(retained.get(record.id)?.pinned??Number(record.pinned))===1,
       }))};
     },
     visibleToAdmin(id,filter){
@@ -279,7 +325,7 @@ export function createNarrativeRetrieval({native,store,policy,dialogue,render,no
       const row=active(record);
       if(!row)return false;
       if(record.source==='yuyu-fact')store.adminRevoke(row.id,'forgotten');
-      else policy.revokeSource(record.narrative.eventId,'surfcore-local-admin');
+      else policy.revokeSource(record.narrative.eventId,local?'yuyu-local-admin':'surfcore-local-admin');
       return true;
     },
     forgetWechatShares(destination,text){

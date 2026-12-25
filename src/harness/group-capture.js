@@ -11,7 +11,7 @@ const stamp = event => createHash('sha256').update(JSON.stringify([
 
 export const groupBatchWait = (direct, unfinished = false) => direct ? (unfinished ? 3000 : 1000) : 2200;
 
-export function groupCaptureAdmission({ledger,now,maxAgeMs,decide,peerFor,batchReplies=false}){
+export function groupCaptureAdmission({ledger,now,maxAgeMs,decide,peerFor,observe,mustReply=()=>false,batchReplies=false,inboundCoalesceMs=0,inboundCoalesceMaxWaitMs=8000}){
   ledger.db.exec(`CREATE TABLE IF NOT EXISTS group_capture_grants (
     event_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, sent_at INTEGER NOT NULL,
     admitted_at INTEGER NOT NULL, digest TEXT NOT NULL, reason TEXT NOT NULL
@@ -40,7 +40,9 @@ export function groupCaptureAdmission({ledger,now,maxAgeMs,decide,peerFor,batchR
       const time=now();
       const anchor=firstPending.get(chatId,time-maxAgeMs);
       if(!anchor||anchor.reason==='pat')return null;
-      const until=anchor.admitted_at+groupBatchWait(anchor.reason==='mentioned',looksLikeUnfinished(anchor.text));
+      const wait=inboundCoalesceMs>0?Math.min(inboundCoalesceMs,inboundCoalesceMaxWaitMs):
+        groupBatchWait(anchor.reason==='mentioned',looksLikeUnfinished(anchor.text));
+      const until=anchor.admitted_at+wait;
       return time<until?{anchorId:anchor.event_id,sentAt:anchor.sent_at,until}:null;
     },
     admitObserved(eventsOrEvent,wakeReason='model-wake'){
@@ -77,7 +79,8 @@ export function groupCaptureAdmission({ledger,now,maxAgeMs,decide,peerFor,batchR
           if(previous.digest===stamp(event))accepted.push(event.eventId);
           continue;
         }
-        if(!['mention','pat'].includes(event.groupTrigger)&&waiting.get(event.chatId,time-maxAgeMs))continue;
+        observe?.(event,peer);
+        if(!['mention','pat'].includes(event.groupTrigger)&&!mustReply(event,peer)&&waiting.get(event.chatId,time-maxAgeMs))continue;
         const wake=decide(event,peer);
         if(!wake)continue;
         insert.run(event.eventId,event.chatId,event.sentAt,time,stamp(event),wake);

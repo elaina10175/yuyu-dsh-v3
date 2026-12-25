@@ -41,8 +41,10 @@ function clip(text,limit) {
 export class DialogueArchive {
   constructor({store,policy,narrative}) {
     this.store=store;
+    store.dialogue=this;
     this.policy=policy;
     this.narrative=narrative;
+    if(narrative)store.narrative=narrative;
     store.db.exec(`
       CREATE TABLE IF NOT EXISTS dialogue_messages(
         channel TEXT NOT NULL, account_id TEXT NOT NULL, epoch TEXT NOT NULL, conversation_id TEXT NOT NULL,
@@ -63,16 +65,18 @@ export class DialogueArchive {
       AND type='fact' AND status='active' LIMIT 1`);
   }
 
-  record({channel,accountId,epoch,conversationId,eventId,speakerId,role,occurredAt,text,originId=null,chatType},{archiveOnly=false}={}) {
+  record({channel,accountId,epoch,conversationId,eventId,speakerId,role,occurredAt,text,originId=null,quotedSourceId=null,chatType},{archiveOnly=false}={}) {
     if(typeof text!=='string'||!text.trim())return false;
     if(!Number.isSafeInteger(occurredAt)||occurredAt<0)throw new TypeError('无效记忆来源时间');
     if(this.policy.sourceIsRevoked(eventId)||(originId&&this.policy.sourceIsRevoked(originId)))return false;
     if(archiveOnly||this.narrative){
       if(parseMemoryCommand(text.trim()))return false;
     }
-    if(this.narrative&&!archiveOnly){
-      return this.narrative.addDialogue({channel,accountId,epoch,conversationId,eventId,speakerId,role,occurredAt,text,originId,
+    if(this.narrative&&(!archiveOnly||this.narrative.source==='yuyu-native')){
+      const added=this.narrative.addDialogue({channel,accountId,epoch,conversationId,eventId,speakerId,role,occurredAt,text,originId,quotedSourceId,
         chatType:chatType??(channel==='coopanion'?'desktop':conversationId.endsWith('@chatroom')?'group':'private')});
+      if(added!==false)this.store.narrativeRevision=(this.store.narrativeRevision??0)+1;
+      return added;
     }
     const values=[channel,accountId,epoch,conversationId,eventId,speakerId,role,occurredAt,text,originId];
     const digest=createHash('sha256').update(JSON.stringify(values)).digest('hex');
@@ -85,13 +89,38 @@ export class DialogueArchive {
 
   recordWechatInput(event) {
     if(event.origin==='proactive'||event.kind!=='text'||!event.eventId.startsWith('wxdb:'))return false;
-    if(event.chatType==='group'&&!groupImportance(event))return false;
+    if(event.chatType==='group'&&!groupImportance(event)&&
+      !(this.narrative?.source==='yuyu-native'&&(event.quotedSourceId||event.groupAnchorId)))return false;
     const entry={channel:'wechat',accountId:event.accountId,epoch:event.generation,conversationId:event.chatId,
       eventId:event.eventId,speakerId:event.senderId,role:'user',occurredAt:event.sentAt,text:event.text,chatType:event.chatType,
-      originId:event.groupAnchorId??null};
+      originId:event.groupAnchorId??null,quotedSourceId:event.quotedSourceId??null};
     const inserted=this.record(entry);
     if(event.groupTrigger!=='context')this.organizePreference(entry,this.policy.resolveWechat(event));
     return inserted;
+  }
+
+  nextNarrativeInput(conversation,after,through) {
+    return this.narrativeInputs(conversation,after,through,1)[0]??null;
+  }
+
+  narrativeInputs({channel,accountId,epoch,chatId,chatType},after,through,count=12) {
+    if(typeof this.narrative?.conversation!=='function')return [];
+    const limit=200;
+    const records=this.narrative.conversation({accountId,epoch,chatId,chatType},limit);
+    // A truncated window cannot establish which message was next.
+    if(records.length===limit&&records.every(row=>Date.parse(row.createdAt)>after))return [];
+    return records.filter(row=>{
+      const meta=row.narrative;
+      const at=Date.parse(row.createdAt);
+      return row.source==='yuyu-dialogue'&&row.platform===(channel==='coopanion'?'pet':channel)&&
+        row.isSelf===false&&meta?.accountId===accountId&&meta.epoch===epoch&&meta.chatId===chatId&&meta.chatType===chatType&&
+        typeof meta.subject==='string'&&meta.subject!==accountId&&typeof meta.eventId==='string'&&at>after&&at<=through;
+    }).sort((a,b)=>Date.parse(a.createdAt)-Date.parse(b.createdAt)).slice(0,count).map(row=>{
+      const entry=fromNarrative(row);
+      if(channel!=='wechat'||chatType!=='group')return entry;
+      return {...entry,sender_id:entry.speaker_id,quoted_source_id:row.narrative.quotedSourceId??null,
+        is_quote:row.narrative.isQuote,quoted_sender_id:row.narrative.quotedSenderId};
+    });
   }
 
   recordWechatShare(origin,evidence) {
@@ -107,6 +136,7 @@ export class DialogueArchive {
     if(destination?.channel!=='wechat'||destination.chatType!=='private'||
        this.policy.identity.principal(destination)!=='person:owner')return [];
     const cleanTerms=(Array.isArray(terms)?terms:[]).filter(Boolean);
+    if(this.narrative?.confirmedShares)return this.narrative.confirmedShares(destination,cleanTerms,{recentFallback,limit});
     if(cleanTerms.length){
       const sql=`SELECT event_id,body,content_hash,occurred_at FROM dialogue_messages
         WHERE channel='wechat' AND account_id=? AND epoch=? AND conversation_id=? AND role='assistant'
@@ -138,22 +168,36 @@ export class DialogueArchive {
   wechatShareReference(destination,ref) {
     if(destination?.channel!=='wechat'||destination.chatType!=='private'||ref.recordRevision!==1||
        this.policy.identity.principal(destination)!=='person:owner'||this.policy.sourceIsRevoked(ref.id))return null;
+    if(this.narrative?.confirmedShares){
+      const row=this.narrative.dialogue({...destination,eventId:ref.id});
+      const hashOk=row&&(row.narrative.digest===ref.contentHash||(typeof row.narrative.legacyDigest==='string'&&row.narrative.legacyDigest===ref.contentHash));
+      return row?.isSelf&&!row.narrative.originId&&row.narrative.chatId===destination.chatId&&
+        row.narrative.subject===destination.accountId&&hashOk?[ref.id]:null;
+    }
     const row=this.store.db.prepare(`SELECT content_hash FROM dialogue_messages WHERE channel='wechat' AND account_id=?
       AND epoch=? AND conversation_id=? AND event_id=? AND role='assistant' AND speaker_id=account_id
       AND body!='' AND origin_id IS NULL`).get(destination.accountId,destination.epoch,destination.chatId,ref.id);
     return row?.content_hash===ref.contentHash?[ref.id]:null;
   }
 
-  recordWechatReply(origin,evidence,{pairGroup=false,pairPrivate=false}={}) {
-    if(origin.origin==='proactive')return false;
-    if(origin.kind==='text'&&evidence.kind==='observed-self-message'&&evidence.messageId?.startsWith('wxdb:')&&
+  captureWechatExchange(origin,evidence,injectedTraitIds=[]) {
+    if(origin.origin!=='proactive'&&origin.kind==='text'&&evidence.kind==='observed-self-message'&&
+      evidence.messageId?.startsWith('wxdb:')&&!parseMemoryCommand(origin.text?.trim())&&
       !this.policy.sourceIsRevoked(origin.eventId)&&!this.policy.sourceIsRevoked(evidence.messageId)){
       this.onSelfExchange?.({scope:JSON.stringify(['wechat',origin.accountId,origin.generation,origin.chatType,origin.chatId]),
-        inputId:origin.eventId,replyId:evidence.messageId,input:origin.text,reply:evidence.text,at:evidence.observedAt});
+        inputId:origin.eventId,replyId:evidence.messageId,input:origin.text,reply:evidence.text,at:evidence.observedAt,
+        speakerId:origin.senderId,injectedTraitIds});
     }
+  }
+
+  recordWechatReply(origin,evidence,{pairGroup=false,pairPrivate=false,injectedTraitIds=[]}={}) {
+    if(origin.origin==='proactive')return false;
+    if(this.narrative?.source==='yuyu-native'&&(evidence?.kind!=='observed-self-message'||!evidence.messageId?.startsWith('wxdb:')))return false;
+    this.captureWechatExchange(origin,evidence,injectedTraitIds);
     if(this.narrative&&parseMemoryCommand(origin.text?.trim()))return false;
     const group=origin.chatType==='group';
-    const importance=group?groupImportance(origin):groupImportance({...origin,mentionedSelf:true});
+    const linked=this.narrative?.source==='yuyu-native'&&(origin.quotedSourceId||origin.groupAnchorId);
+    const importance=group?(groupImportance(origin)||(linked?32:0)):groupImportance({...origin,mentionedSelf:true});
     if(group&&(!importance||evidence.kind!=='observed-self-message'||!evidence.messageId?.startsWith('wxdb:')||
       this.policy.sourceIsRevoked(origin.eventId)||this.policy.sourceIsRevoked(evidence.messageId)))return false;
     const recordReply=()=>this.record({channel:'wechat',accountId:origin.accountId,epoch:origin.generation,conversationId:origin.chatId,
@@ -177,7 +221,8 @@ export class DialogueArchive {
       input.narrative.chatId!==origin.chatId||reply.narrative.chatId!==origin.chatId)return;
     // Use the already redacted archive text. A changed original cannot
     // supply an exact, safe quote for the derived record.
-    if(input.text!==origin.text.trim())return;
+    const sourceText=origin.text.replace(/\r\n?/g,'\n');
+    if(input.text!==sourceText.trim())return;
     const quote=groupMessageText(input.text).slice(0,180).trim();
     const original=clip(sanitizeMemoryText(quote),180), answer=clip(sanitizeMemoryText(reply.text),240);
     if(!original||!answer)return;
@@ -186,7 +231,7 @@ export class DialogueArchive {
     const group=origin.chatType==='group';
     try{
       this.store.bind({accountId:origin.accountId,chatType:origin.chatType,chatId:origin.chatId,senderId:origin.senderId,destination},
-        {kind:'admitted-message',eventId:origin.eventId,text:origin.text,sentAt:origin.sentAt})
+        {kind:'admitted-message',eventId:origin.eventId,text:sourceText,sentAt:origin.sentAt})
         .episode(`${group?'群友':'对方'}：${original}\n羽羽：${answer}`,quote,{
           eventIds:[origin.eventId,evidence.messageId],occurredAt:origin.sentAt,importance,sourceKind:group?'group-exchange':'private-exchange',
         });
@@ -195,7 +240,7 @@ export class DialogueArchive {
     }
   }
 
-  redactRevoked(){this.redact.run();}
+  redactRevoked(){this.redact.run();this.narrative?.redact?.();}
 
   organizePreference(entry,destination){
     const quote=entry.text.trim();
@@ -224,6 +269,11 @@ export class DialogueArchive {
 
   recordDesktop(destination,items){
     if(this.narrative){
+      // 撤回使用独立连接，在主库事务之外先提交阻断记录。
+      if(this.narrative.source==='yuyu-native'){
+        this.recordDesktopItems(destination,items.filter(item=>item.kind==='withdraw'));
+        items=items.filter(item=>item.kind!=='withdraw');
+      }
       const mentioned=this.narrative.batch(()=>this.recordDesktopItems(destination,items));
       for(const entry of mentioned.slice(-2))this.onMention?.(entry,destination);
       return;
@@ -261,7 +311,7 @@ export class DialogueArchive {
       if(!exact||!prior?.body||prior.event_id!==exact||parseMemoryCommand(prior.body)||this.policy.sourceIsRevoked(eventId)||this.policy.sourceIsRevoked(prior.event_id))continue;
       const delivered=this.narrative?lookup(eventId)?.body:item.text;
       this.onSelfExchange?.({scope:JSON.stringify(['coopanion',accountId,epoch,chatId]),inputId:prior.event_id,
-        replyId:eventId,input:prior.body,reply:delivered,at:occurredAt});
+        replyId:eventId,input:prior.body,reply:delivered,at:occurredAt,speakerId:subjectId});
       const original=sanitizeMemoryText(prior.body).slice(0,220).trim(), reply=sanitizeMemoryText(delivered).slice(0,260).trim();
       if(!original||!reply)continue;
       try{
@@ -303,20 +353,22 @@ export class DialogueArchive {
   }
 
   migrateNarrative(){
-    if(!this.narrative||this.store.meta('surfcore_narrative_dialogue_v1'))return;
+    const native=this.narrative?.source==='yuyu-native';
+    const key=native?'native_narrative_dialogue_v1':'surfcore_narrative_dialogue_v1';
+    if(!this.narrative||this.store.meta(key))return;
     const rows=this.store.db.prepare(`SELECT d.*,origin.body AS origin_body FROM dialogue_messages d
       LEFT JOIN dialogue_messages origin ON origin.channel=d.channel AND origin.account_id=d.account_id
         AND origin.epoch=d.epoch AND origin.event_id=d.origin_id
       WHERE d.body!='' ORDER BY d.occurred_at,d.rowid`);
     this.narrative.batch(()=>{
       for(const row of rows.iterate()){
-        if(row.channel==='wechat'&&row.role==='assistant'&&!row.origin_id)continue;
+        if(!native&&row.channel==='wechat'&&row.role==='assistant'&&!row.origin_id)continue;
         if(parseMemoryCommand(row.origin_body?.trim()))continue;
         this.record({channel:row.channel,accountId:row.account_id,epoch:row.epoch,conversationId:row.conversation_id,
           eventId:row.event_id,speakerId:row.speaker_id,role:row.role,occurredAt:row.occurred_at,text:row.body,originId:row.origin_id});
       }
     });
-    this.store.setMeta('surfcore_narrative_dialogue_v1','1');
+    this.store.setMeta(key,'1');
   }
 }
 

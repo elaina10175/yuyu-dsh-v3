@@ -2,7 +2,11 @@
 // （例如「没人@我，继续潜水」），宿主照发后还可能被群友复读、再次唤醒。
 // 抽成独立模块，供群回合发送前过滤和 episode 合成时过滤共用。
 // 接受 Markdown 包裹、截断的标记，以及把标记写成「最终答复」的输出。
-const SILENT_TOKEN=/[\[［][ \t]*(?:SKIP|SILENT)(?![\p{L}\p{N}_])[ \t]*[\]］]?/giu;
+const SILENT_TOKEN=/[\[［][ \t]*(?:SKIP|SILENT)(?![a-z0-9_])[ \t]*[\]］]?/giu;
+const SILENT_MARKER=new RegExp(SILENT_TOKEN.source,'iu');
+export function hasSilenceMarker(text){
+  return SILENT_MARKER.test(String(text??''));
+}
 const SILENT_SUFFIX=new RegExp(SILENT_TOKEN.source+'[\\s`*_。.!！?？,，、~～…]*$','iu');
 // 旁白形态：短句 + 有「没人@我 / 不关我事 / 他们在聊 / 不是叫我」这类判断 + 以沉默动作收尾。
 // 只用于群聊非 @ 回合，且限制长度，避免把正常回复一起吞掉。
@@ -18,10 +22,11 @@ export function isSilenceToken(text){
 export function hasSilenceSuffix(text){
   return SILENT_SUFFIX.test(String(text??''));
 }
-export function isSilentReply(text){
+export function isSilentReply(text,{allowNarration=true}={}){
   const value=String(text??'').replace(/\s+/g,' ').trim();
   if(!value)return false;
-  if(isSilenceToken(value)||hasSilenceSuffix(text))return true;
+  if(hasSilenceMarker(value))return true;
+  if(!allowNarration)return false;
   if(value.length>72)return false;
   if(!SILENCE_END.test(value)&&!SILENCE_WAIT.test(value))return false;
   return NARRATION_MARK.test(value);

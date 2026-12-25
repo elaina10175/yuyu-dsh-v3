@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto';
+import {cleanupSchema} from '../memory/cleanup.js';
 import {migrateCoreJournal} from '../../migrations/core-v1.js';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -9,10 +10,21 @@ const assertKeys = (...values) => {
 
 export class IdentityService {
   #destinations = new WeakSet();
+  #wechatConfigs = new Map();
+
+  #ownerConfig(accountId) {
+    if (!this.#wechatConfigs.has(accountId)) {
+      const saved = this.db.prepare('SELECT value FROM core_policy_state WHERE key=?').get('wechat.owners:' + accountId);
+      const config = saved && JSON.parse(saved.value);
+      this.#wechatConfigs.set(accountId, config && { owners: new Set(config.owners), denied: new Set(config.denied) });
+    }
+    return this.#wechatConfigs.get(accountId);
+  }
 
   constructor(db, {now = Date.now, onInvalidate = () => {}} = {}) {
     Object.assign(this, {db, now, onInvalidate});
     migrateCoreJournal(db);
+    db.exec(cleanupSchema);
   }
 
   get revision() {
@@ -52,9 +64,69 @@ export class IdentityService {
   }
 
   links() {
-    return this.db.prepare(`SELECT channel,account_id AS accountId,subject_id AS subjectId,
-      principal_id AS principalId,active,revision FROM core_identity_links ORDER BY channel,account_id,subject_id`)
-      .all().map(row => ({...row, active: Boolean(row.active)}));
+    return this.db.prepare(`SELECT l.channel,l.account_id AS accountId,l.subject_id AS subjectId,
+      l.principal_id AS principalId,l.active,l.revision,
+      CASE WHEN c.kind='identity.configured' OR
+        (c.kind='identity.linked' AND c.actor='core' AND c.reason='Configured owner private peer') THEN 'configured'
+        WHEN l.active=0 THEN 'unlinked' ELSE 'manual' END AS source
+      FROM core_identity_links l LEFT JOIN core_policy_changes c ON c.revision=l.revision
+      ORDER BY l.channel,l.account_id,l.subject_id`).all().map(row => ({...row, active: Boolean(row.active)}));
+  }
+
+  revokedWechatOwner(accountId, subjectId) {
+    const link = this.#link('wechat', accountId, subjectId);
+    return Boolean(link && (!link.active || this.wechatOwnerConflict(accountId)));
+  }
+
+  wechatOwnerConflict(accountId) {
+    const config = this.#ownerConfig(accountId);
+    this.activeOwners??=this.db.prepare(`SELECT subject_id AS subjectId FROM core_identity_links
+      WHERE channel='wechat' AND account_id=? AND active=1 LIMIT 2`);
+    const active = this.activeOwners.all(accountId);
+    return active.length > 1 || Boolean(config && (config.owners.size > 1 ||
+      active.some(l => config.denied.has(l.subjectId) || (config.owners.size && !config.owners.has(l.subjectId))) ||
+      (config.owners.size && !active.length)));
+  }
+
+  reconcileWechatOwners(accountId, peers) {
+    if (!accountId || !Array.isArray(peers)) return;
+    const owners = new Set(), denied = new Set();
+    for (const peer of peers) {
+      if (peer?.chatType !== 'private') continue;
+      assertKeys(accountId, peer.chatId);
+      if (peer.isMaster === true) owners.add(peer.chatId);
+      else if (peer.isMaster === false) denied.add(peer.chatId);
+    }
+    const previous = this.#ownerConfig(accountId);
+    const links = this.links().filter(l => l.channel === 'wechat' && l.accountId === accountId);
+    const changes = new Map();
+    for (const link of links) {
+      if (link.source === 'configured' && link.active && (!owners.has(link.subjectId) || denied.has(link.subjectId)))
+        changes.set(link.subjectId, 0);
+    }
+    for (const id of owners) {
+      const link = links.find(l => l.subjectId === id);
+      if (!denied.has(id) && (!link || (!link.active && link.source === 'configured'))) changes.set(id, 1);
+    }
+    const manualChanged = links.some(l => l.active && l.source === 'manual' &&
+      (Boolean(previous?.denied.has(l.subjectId)) !== denied.has(l.subjectId) ||
+       Boolean(previous?.owners.size && !previous.owners.has(l.subjectId)) !== Boolean(owners.size && !owners.has(l.subjectId))));
+    const save = () => {
+      this.db.prepare('INSERT OR REPLACE INTO core_policy_state(key,value,updated_at) VALUES (?,?,?)')
+        .run('wechat.owners:' + accountId, JSON.stringify({ owners: [...owners], denied: [...denied] }), this.now());
+      this.#wechatConfigs.delete(accountId);
+    };
+    if (!changes.size && !manualChanged) {
+      if (!previous || previous.owners.size !== owners.size || previous.denied.size !== denied.size ||
+          [...owners].some(id => !previous.owners.has(id)) || [...denied].some(id => !previous.denied.has(id))) save();
+      return;
+    }
+    this.change('identity.configured', { actorId: 'core', reason: 'Reconciled configured WeChat owners' }, revision => {
+      save();
+      const write = this.db.prepare(`INSERT INTO core_identity_links VALUES ('wechat',?,?,'person:owner',?,?)
+        ON CONFLICT(channel,account_id,subject_id) DO UPDATE SET active=excluded.active,revision=excluded.revision`);
+      for (const [id, active] of changes) write.run(accountId, id, active, revision);
+    });
   }
 
   wechat(event) {
@@ -98,12 +170,12 @@ export class IdentityService {
 
   resolveSubject(channel, accountId, subjectId) {
     const link = this.#link(channel, accountId, subjectId);
-    return link?.active ? link.principal_id : 'person:' + hash([channel, accountId, subjectId]);
+    return link?.active && !(channel === 'wechat' && this.wechatOwnerConflict(accountId)) ? link.principal_id : 'person:' + hash([channel, accountId, subjectId]);
   }
 
   #link(channel, accountId, subjectId) {
-    return this.db.prepare('SELECT * FROM core_identity_links WHERE channel=? AND account_id=? AND subject_id=?')
-      .get(channel, accountId, subjectId);
+    this.findLink??=this.db.prepare('SELECT * FROM core_identity_links WHERE channel=? AND account_id=? AND subject_id=?');
+    return this.findLink.get(channel, accountId, subjectId);
   }
 
   ensureWechatOwner({accountId, subjectId}) {
@@ -126,7 +198,9 @@ export class IdentityService {
     if (!['wechat','coopanion'].includes(channel) ||
         (active && channel === 'coopanion' && this.registration(accountId)?.subject_id !== subjectId))
       throw new Error('仅允许绑定可信微信身份或已登记的桌宠用户');
-    if (this.#link(channel, accountId, subjectId)?.active === Number(active)) return this.revision;
+    const existing = this.#link(channel, accountId, subjectId);
+    if (existing?.active === Number(active) && (active || this.db.prepare(
+      'SELECT kind FROM core_policy_changes WHERE revision=?').get(existing.revision)?.kind !== 'identity.configured')) return this.revision;
     return this.change(active ? 'identity.linked' : 'identity.unlinked', {actorId, reason}, revision => {
       this.db.prepare(`INSERT INTO core_identity_links VALUES (?,?,?,'person:owner',?,?)
         ON CONFLICT(channel,account_id,subject_id) DO UPDATE SET active=excluded.active,revision=excluded.revision`)

@@ -2,11 +2,12 @@ import { isSecretText, parseMemoryCommand } from '../core/policy.js';
 import { sanitizeMemoryText } from '../text/reply-text.js';
 import { isGroupDialogueNoise } from './dialogue.js';
 import { cleanAttributedMemoryText, formatItem, sanitizeExternalSpeaker } from './retrieval.js';
+import { INJECTED_TITLES } from '../text/injected-context.js';
 
 const HOUR_MS = 3_600_000;
 const SHANGHAI_OFFSET_MS = 8 * HOUR_MS;
-const BRIDGE_HEADER = '【刚才在别处聊过】（跨端近期动态，不是当前窗口刚说的话；分清每条是谁说的，自然衔接即可）';
-const TRUSTED_BRIDGE_HEADER = '【主人刚在私聊/桌宠提过】';
+const BRIDGE_HEADER = `【${INJECTED_TITLES.recentBridge}】（跨端近期动态，不是当前窗口刚说的话；分清每条是谁说的，自然衔接即可）`;
+const TRUSTED_BRIDGE_HEADER = `【${INJECTED_TITLES.trustedGroupBridge}】`;
 const STOP_TERMS = new Set(['这个', '那个', '我们', '你们', '可以', '什么', '一下', '之前', '记得', '时候', '还有', '羽羽']);
 const TRUSTED_OVERLAP_FILLER = /(?:大后天|大前天|一会儿|为什么|今天|明天|昨天|前天|后天|今晚|明晚|昨晚|今早|明早|昨早|刚才|刚刚|现在|最近|早上|上午|中午|下午|晚上|夜里|一会|等会|几点|一直|已经|还是|就是|觉得|感觉|应该|真的|其实|可能|不过|然后|因为|所以|如果|但是|虽然|怎么|哪里)/gu;
 const BRIDGE_GREETING_ONLY = /^(?:早|早安|早上好|午安|晚安|晚好|你好|您好|嗨|哈喽|hello|hi|hey|在吗|在不在|在嘛|忙吗|睡了吗|嗯|嗯嗯|哦|哦哦|好|好的|好滴|好呀|好哒|行|行吧|可以|收到|明白|了解|哈哈+|嘿嘿+|呵呵+|嘻嘻+|谢谢|多谢|拜拜|再见|88|ok|okay|lol|nice|good|bye|来了|到了|回来了)[啊呀嘛啦呢吧哦~!！。？?,.…\s]*$/iu;
@@ -114,6 +115,7 @@ function scanCrossChannelCandidates({
   native = null,
   destination,
   cutoff,
+  nowMs = store?.now?.() ?? Date.now(),
   targetCollect,
   ownerOnly = false,
   personNameOf = null,
@@ -155,6 +157,7 @@ function scanCrossChannelCandidates({
     })) continue;
     if (parseMemoryCommand(row.text)) continue;
     if (!policy.authorizeMemoryRead(destination, row)) continue;
+    if (typeof store.factEffectiveness === 'function' && !store.factEffectiveness(row.id, nowMs, destination).effective) continue;
     let sourceRow = row;
     if (native) {
       const record = typeof native.get === 'function' ? native.get('yuyu-fact:' + row.id) : null;
@@ -190,7 +193,8 @@ function scanCrossChannelCandidates({
         isSelf: record.isSelf === true,
       })) return false;
       if (n.chatType === 'group' && isGroupDialogueNoise(record.text)) return false;
-      if (policy.sourceIsRevoked(n.eventId) || (n.originId && policy.sourceIsRevoked(n.originId))) return false;
+      if (policy.sourceIsRevoked(n.eventId) || (n.originId && policy.sourceIsRevoked(n.originId)) ||
+          (n.quotedSourceId && policy.sourceIsRevoked(n.quotedSourceId))) return false;
       if (covered.has(n.eventId) || (n.originId && covered.has(n.originId))) return false;
       const origin = n.originId && typeof native.dialogue === 'function'
         ? native.dialogue({ channel: platform, accountId: n.accountId, epoch: n.epoch, eventId: n.originId })
@@ -224,7 +228,7 @@ function scanCrossChannelCandidates({
         memoryId: record.id,
         recordRevision: 1,
         sourceEventId: n.eventId,
-        sourceEventIds: n.originId ? [n.eventId, n.originId] : [n.eventId],
+        sourceEventIds: [n.eventId,n.originId,n.quotedSourceId].filter(Boolean),
         type: 'episode',
         kind: 'dialogue',
         sourceKind: 'dialogue',
@@ -343,7 +347,8 @@ export function collectRecentCrossChannel({ store, policy, native = null, destin
     return { items: [], text: '' };
   }
 
-  const cutoff = now() - cfg.ownerRecentHours * HOUR_MS;
+  const nowMs = now();
+  const cutoff = nowMs - cfg.ownerRecentHours * HOUR_MS;
   const limit = cfg.ownerRecentItems;
   const combined = scanCrossChannelCandidates({
     store,
@@ -351,6 +356,7 @@ export function collectRecentCrossChannel({ store, policy, native = null, destin
     native,
     destination,
     cutoff,
+    nowMs,
     targetCollect: Math.max(limit * 4, 24),
     personNameOf,
   }).slice(0, limit);
@@ -415,6 +421,7 @@ export function collectTrustedGroupOwnerBridge({
     native,
     destination,
     cutoff: nowMs - cfg.ownerRecentHours * HOUR_MS,
+    nowMs,
     targetCollect: 24,
     ownerOnly: true,
   });

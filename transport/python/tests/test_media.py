@@ -100,8 +100,9 @@ class ImageFetcherTests(unittest.TestCase):
 
         engine._derive_cfg_key = derive
         fetcher = ImageFetcher(source, self.store, engine=engine, key_cache=self.dir / "missing.json")
-        extract = unittest.mock.Mock(side_effect=[("", 1, "other"), ("", 3, "wxid_test")])
-        with patch("yuyu_transport.media.load_db_module", return_value=SimpleNamespace(extract_master_key_from_cfg=extract)):
+        fake_db_mod = SimpleNamespace(extract_master_key_from_cfg=None)
+        with patch("yuyu_transport.media.load_db_module", return_value=fake_db_mod), \
+             patch.object(fake_db_mod, "extract_master_key_from_cfg", side_effect=[("", 1, "other"), ("", 3, "wxid_test")], create=True) as extract:
             result = fetcher.fetch("chat-a", 7, "image", "message/message_0.db")
             self.assertTrue(Path(result["path"]).is_file())
             self.assertEqual(fetcher.image_key(), "0123456789abcdef")

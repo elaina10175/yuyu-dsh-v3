@@ -7,7 +7,8 @@
   "dbRoot": "/path/to/local/db_root",
   "accountDirectory": "replace-with-account-dir",
   "keysFile": "/path/to/local/keys.json",
-  "memoryBackend": "legacy",
+  "memoryBackend": "native",
+  "memoryEnabled": true,
   "memoryGrowthEnabled": true,
   "memoryAutoEpisode": true,
   "memoryGroupEnabled": true,
@@ -19,7 +20,8 @@
   },
   "proactive": {
     "enabled": false,
-    "threadFollowupEnabled": false
+    "threadFollowupEnabled": false,
+    "topicSelectorEnabled": false
   },
   "peers": [
     {

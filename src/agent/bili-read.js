@@ -3,9 +3,10 @@ export const BILI_READ_NOTICE = '【羽羽最近的 B 站公开见闻（按需�
 export function registerBiliRead(ctx, { groupConversation = false } = {}) {
   const name = 'yuyu_bili_read';
   function settings(agent) {
+    if (ctx.yuyu.isBiliExtensionActive?.() === false) return { config: null, allowed: false };
     const config = ctx.yuyu.biliBridgeConfig?.();
     const group = groupConversation || ctx.yuyu.sessionKind?.(agent?.id ?? agent?.session?.id) === 'group';
-    return { config, allowed: config?.enabled && (group ? config.allowGroupRead : config.allowPrivateRead) };
+    return { config, allowed: Boolean(config?.enabled && (group ? config.allowGroupRead : config.allowPrivateRead)) };
   }
   ctx.tools.register({
     name, description: '查阅羽羽最近的 B 站公开见闻，或按关键词检索。',

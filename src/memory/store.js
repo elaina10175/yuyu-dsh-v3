@@ -3,15 +3,23 @@ import {existsSync} from 'node:fs';
 import {createHash,randomUUID} from 'node:crypto';
 import path from 'node:path';
 import {initGrowthSchema} from './growth.js';
+import {initGroupLexiconSchema} from './group-lexicon.js';
+import {initPersonDossierSchema,PersonDossierStore} from './person-dossier.js';
+import {PersonRelationsStore} from './person-relations.js';
+import {migrateIndex,VectorIndexCache,IndexTargetReader,unit} from './index-storage.js';
+import {cleanupSchema,runCleanupJobs} from './cleanup.js';
+const adminLive=`NOT EXISTS(SELECT 1 FROM revocations.revocations r WHERE r.fact_id=f.id
+ OR (r.scope=f.scope AND r.fingerprint=f.fingerprint))`;
 const normalized=file=>process.platform==='win32'?path.resolve(file).toLowerCase():path.resolve(file);
 const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const text=value=>{if(typeof value!=='string'||!value.trim()||value.length>8000)throw new TypeError('需要有界非空文字');return value.trim();};
 const scopeOf=s=>{if(!s||!['private','group','desktop'].includes(s.chatType))throw new TypeError('需要可信会话范围');return [text(s.accountId),s.chatType,text(s.chatId)];};
-const fingerprint=(scope,subject,value)=>hash([scope,subject,value.normalize('NFKC').replace(/\s+/g,' ').trim()]);
+const normalizeFact=value=>value.normalize('NFKC').replace(/\s+/gu,' ').trim();
+const fingerprint=(scope,subject,value)=>hash([scope,subject,normalizeFact(value)]);
 const parseIds=value=>{try{const parsed=JSON.parse(value||'[]');return Array.isArray(parsed)?parsed.map(String):[];}catch{return[];}};
 const vectorBlob=vector=>Buffer.from(Float32Array.from(vector).buffer);
 // 「别告诉别人」类内容：只在来源会话里注入，不随人物档案跨群走。
-const SECRET=/(?:别|不要|不能|不许)(?:告诉|说给|讲给|传出去)|保密|secret|偷偷说|仅本会话/iu;
+const SECRET=/(?:别|不要|不能|不许)(?:告诉|说给|讲给|传出去)|保密|(?<![a-z0-9])keep\s+it\s+secret(?![a-z0-9])|偷偷说|仅本会话/iu;
 
 export class MemoryWriteRejected extends Error {}
 
@@ -33,8 +41,13 @@ export class MemoryStore {
   this.now=now;this.characterId=text(characterId);this.platform=text(platform);
   // 成长记事与事实撤销联动由 GrowthJournal 注册；存储层只发出通知。
   this.onFactRevoked=null;
+  if(existsSync(file)){
+   const probe=new DatabaseSync(file,{readOnly:true});
+   try{this.checkBinding(probe);}finally{probe.close();}
+  }
   this.files=[normalized(file),normalized(journalFile)];this.journal=new DatabaseSync(journalFile);
   try{
+   this.journal.exec(cleanupSchema);
    this.journal.exec(`PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;
     CREATE TABLE IF NOT EXISTS meta(version INTEGER PRIMARY KEY,journal_id TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS revocations(fact_id TEXT PRIMARY KEY,scope TEXT NOT NULL,fingerprint TEXT NOT NULL,reason TEXT NOT NULL,at INTEGER NOT NULL);
@@ -43,7 +56,11 @@ export class MemoryStore {
    const versions=this.journal.prepare('SELECT * FROM meta').all();
    if(versions.length!==1||versions[0].version!==1)throw new Error('撤销日志版本无效');
    this.db=new DatabaseSync(file);
-   this.db.exec(`PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;PRAGMA foreign_keys=ON;
+   this.db.exec(`PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;PRAGMA foreign_keys=ON;`);
+   this.db.prepare('ATTACH DATABASE ? AS revocations').run(journalFile);
+   this.db.exec('BEGIN IMMEDIATE');
+   this.checkBinding(this.db);
+   this.db.exec(`
     CREATE TABLE IF NOT EXISTS meta(version INTEGER PRIMARY KEY,journal_id TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS facts(id TEXT PRIMARY KEY,scope TEXT NOT NULL,subject TEXT NOT NULL,text TEXT NOT NULL,fingerprint TEXT NOT NULL,
      event_id TEXT NOT NULL,source_hash TEXT NOT NULL,quote TEXT NOT NULL,said_at INTEGER NOT NULL,created_at INTEGER NOT NULL,expires_at INTEGER,
@@ -53,11 +70,11 @@ export class MemoryStore {
     CREATE TABLE IF NOT EXISTS archive(batch_id TEXT NOT NULL REFERENCES imports(batch_id),ordinal INTEGER NOT NULL,source_id TEXT NOT NULL,
      category TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(batch_id,ordinal));
     CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS index_tasks(memory_id TEXT PRIMARY KEY,record_revision INTEGER NOT NULL,content_hash TEXT NOT NULL,
-     status TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,next_attempt_at INTEGER,last_error TEXT,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS memory_embeddings(memory_id TEXT NOT NULL,space TEXT NOT NULL,content_hash TEXT NOT NULL,record_revision INTEGER NOT NULL,
-     dimension INTEGER NOT NULL,vector BLOB NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY(memory_id,space,content_hash));
-    CREATE INDEX IF NOT EXISTS embedding_by_space ON memory_embeddings(space,content_hash);
+    CREATE TABLE IF NOT EXISTS fact_relations(
+      from_id TEXT NOT NULL REFERENCES facts(id) ON DELETE CASCADE,to_id TEXT NOT NULL REFERENCES facts(id) ON DELETE CASCADE,
+      relation TEXT NOT NULL CHECK(relation IN ('supersedes','temporary_override','conflict')),effective_at INTEGER NOT NULL,
+      until_at INTEGER,evidence_id TEXT,created_at INTEGER NOT NULL,PRIMARY KEY(from_id,to_id,relation));
+    CREATE INDEX IF NOT EXISTS fact_relations_to ON fact_relations(to_id,relation,until_at);
     CREATE TABLE IF NOT EXISTS recall_events(id INTEGER PRIMARY KEY AUTOINCREMENT,at INTEGER NOT NULL,session_id TEXT,query_hash TEXT,scope TEXT,
      adopted TEXT NOT NULL,candidates INTEGER NOT NULL,ms INTEGER NOT NULL,degraded TEXT,generation TEXT);
     CREATE INDEX IF NOT EXISTS recall_recent ON recall_events(at);
@@ -77,14 +94,34 @@ export class MemoryStore {
    const meta=this.db.prepare('SELECT * FROM meta').all();
    if(!meta.length)this.db.prepare('INSERT INTO meta VALUES (1,?)').run(versions[0].journal_id);
    else if(meta.length!==1||meta[0].version!==1||meta[0].journal_id!==versions[0].journal_id)throw new Error('记忆库与撤销日志不匹配');
-   this.db.prepare('ATTACH DATABASE ? AS revocations').run(journalFile);
+   
+   this.db.function('normalize_fact',{deterministic:true},normalizeFact);
    this.migrate();
+   migrateIndex(this.db);
+   this.vectorCache=new VectorIndexCache(this.db);
+   this.targets=new IndexTargetReader(this);
+   this.db.exec('COMMIT');
    initGrowthSchema(this.db);
+   initGroupLexiconSchema(this.db);
+   initPersonDossierSchema(this.db);
+   this.personDossiers=new PersonDossierStore(this.db,{now:this.now,
+    identity:()=>this.policy?.identity,sourceRevoked:id=>this.policy?.sourceIsRevoked?.(id),
+    onChanged:()=>this.afterCommit(()=>this.policy?.invalidate?.('dossier.changed'))});
+   this.personRelations=new PersonRelationsStore(this.db,{now:this.now,sourceRevoked:id=>this.policy?.sourceIsRevoked?.(id)});
    if(this.db.prepare('PRAGMA quick_check').get().quick_check!=='ok'||this.journal.prepare('PRAGMA quick_check').get().quick_check!=='ok')throw new Error('记忆存储校验失败');
-  }catch(error){this.db?.close();this.journal.close();throw error;}
+  }catch(error){if(this.db?.isTransaction)this.db.exec('ROLLBACK');this.db?.close();this.journal.close();throw error;}
  }
  // v1 只有 14 个基础列。这里按列存在性补齐，再回填可信范围/版本/索引字段，绝不删旧数据。
+ checkBinding(db){
+  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get())return;
+  const get=key=>db.prepare('SELECT value FROM settings WHERE key=?').get(key)?.value;
+  const character=get('character_id'),platform=get('platform');
+  if(character!==undefined&&character!==this.characterId)throw new Error('记忆库属于其他角色，拒绝挂载');
+  if(platform!==undefined&&platform!==this.platform)throw new Error('记忆库属于其他平台，拒绝挂载');
+ }
  migrate(){
+  return this.tx(()=>{
+  this.checkBinding(this.db);
   const columns=new Set(this.db.prepare('PRAGMA table_info(facts)').all().map(row=>row.name));
   const additions={
    type:"TEXT NOT NULL DEFAULT 'fact'",character_id:"TEXT NOT NULL DEFAULT 'yuyu'",platform:"TEXT NOT NULL DEFAULT 'wechat'",
@@ -106,14 +143,11 @@ export class MemoryStore {
    UPDATE settings SET value=value WHERE 0;`);
   const get=key=>this.db.prepare('SELECT value FROM settings WHERE key=?').get(key)?.value;
   const set=(key,value)=>this.db.prepare('INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key,String(value));
-  const bound=get('character_id');
-  if(bound&&bound!==this.characterId)throw new Error('记忆库属于其他角色，拒绝挂载');
-  if(!bound)set('character_id',this.characterId);
-  const storedPlatform=get('platform');
-  if(storedPlatform&&storedPlatform!==this.platform)throw new Error('记忆库属于其他平台，拒绝挂载');
-  if(!storedPlatform)set('platform',this.platform);
+  if(!get('character_id'))set('character_id',this.characterId);
+  if(!get('platform'))set('platform',this.platform);
   set('schema_version',2);
   if(!get('index_generation'))set('index_generation',randomUUID());
+  });
  }
  tx(fn){
   const nested=this.db.isTransaction;
@@ -156,13 +190,7 @@ export class MemoryStore {
   const readable=row=>!store.policy||!principal.destination||
    store.policy.authorizeMemoryRead(principal.destination,row);
   const get=id=>{const row=live(text(id));return row&&readable(row)?store.public(row):null;};
-  const enqueue=(id,revision,contentHash)=>{
-   const at=store.now();
-   store.db.prepare(`INSERT INTO index_tasks(memory_id,record_revision,content_hash,status,attempts,next_attempt_at,last_error,created_at,updated_at)
-    VALUES (?,?,?,'pending',0,NULL,NULL,?,?) ON CONFLICT(memory_id) DO UPDATE SET record_revision=excluded.record_revision,
-    content_hash=excluded.content_hash,status='pending',attempts=0,next_attempt_at=NULL,last_error=NULL,updated_at=excluded.updated_at`)
-    .run(id,revision,contentHash,at,at);
-  };
+  const enqueue=(id,revision,contentHash)=>store.enqueueIndex('fact',id,revision,contentHash);
   const insert=(value,quote,status,replaces=null,opts={})=>{
    value=text(value);quote=text(quote);
    if(!source||source.kind!=='admitted-message'||!source.eventId||typeof source.text!=='string'||!source.text.includes(quote)||!Number.isSafeInteger(source.sentAt)||source.sentAt<0)throw new MemoryWriteRejected('缺少已准入原消息及精确引文');
@@ -198,7 +226,7 @@ export class MemoryStore {
    // 先持久撤销；即使主库更新失败，所有读取仍通过外部日志拒绝这条事实。
    store.recordRevocation(row,reason);
    store.db.prepare('UPDATE facts SET status=?,revoked_at=?,updated_at=? WHERE id=? AND scope=?').run(reason==='corrected'?'superseded':'revoked',store.now(),store.now(),row.id,scope);
-   store.db.prepare('DELETE FROM index_tasks WHERE memory_id=?').run(row.id);
+   store.db.prepare("DELETE FROM index_tasks WHERE target_kind='fact' AND target_id=?").run(row.id);
    try{store.onFactRevoked?.(row.id,reason);}catch{}
    store.policy?.memoryRevoked(reason);
   };
@@ -209,7 +237,7 @@ export class MemoryStore {
     // 每轮固定注入只放当前事实；旧事（episode）走语义召回，避免一条长经历挤掉所有事实。
     const rows=store.db.prepare(`SELECT f.* FROM facts f WHERE scope=? AND status='active' AND type='fact' AND (expires_at IS NULL OR expires_at>?)
      AND NOT EXISTS(SELECT 1 FROM revocations.revocations r WHERE r.fact_id=f.id OR(r.scope=f.scope AND r.fingerprint=f.fingerprint)) ORDER BY created_at DESC,id LIMIT ?`).all(scope,store.now(),limit);
-    let remaining=maxCharacters;return rows.filter(readable).flatMap(row=>{const item=store.public(row),size=JSON.stringify(item).length;if(size>remaining)return[];remaining-=size;return[item];});
+    let remaining=maxCharacters;return rows.filter(row=>readable(row)&&store.factEffectiveness(row.id).effective).flatMap(row=>{const item=store.public(row),size=JSON.stringify(item).length;if(size>remaining)return[];remaining-=size;return[item];});
    },
    // 保留旧的子串接口给现有工具/测试；混合召回在 retrieval.js 里走 recall()，两者共用同一可信范围。
    search(query,{limit=8,maxCharacters=1600}={}){
@@ -217,10 +245,10 @@ export class MemoryStore {
     const rows=store.db.prepare(`SELECT f.* FROM facts f WHERE scope=? AND status='active' AND instr(text,?)>0
      AND (expires_at IS NULL OR expires_at>?) AND NOT EXISTS(SELECT 1 FROM revocations.revocations r WHERE r.fact_id=f.id OR(r.scope=f.scope AND r.fingerprint=f.fingerprint))
      ORDER BY created_at DESC,id LIMIT ?`).all(scope,query,store.now(),limit);
-    let remaining=maxCharacters;return rows.filter(readable).flatMap(row=>{const item=store.public(row),size=JSON.stringify(item).length;if(size>remaining)return[];remaining-=size;return[item];});
+    let remaining=maxCharacters;return rows.filter(row=>readable(row)&&store.factEffectiveness(row.id).effective).flatMap(row=>{const item=store.public(row),size=JSON.stringify(item).length;if(size>remaining)return[];remaining-=size;return[item];});
    },
    // 管理员在控制台写入的内容记为 operator，不伪装成用户原话。
-  operator(value,quote,{replaces=null}={}){return insert(value,quote,'active',replaces,{importance:80,sourceKind:'operator'});},
+  operator(value,quote,{replaces=null}={}){return store.tx(()=>insert(value,quote,'active',replaces,{importance:80,sourceKind:'operator'}));},
   candidate(value,quote){return store.tx(()=>insert(value,quote,'candidate',null,{sourceKind:'inference'}));},
   confirmedPreference(quote,ids){
     return store.tx(()=>insert(quote,quote,'active',null,{importance:70,sourceKind:'confirmed-preference',sourceEventIds:ids}));
@@ -244,18 +272,18 @@ export class MemoryStore {
      return insert(value,quote,'active',null,{type:'episode',sourceKind,sourceEventIds:eventIds,occurredAt,importance});
     });
    },
-   correctExplicit(id){
+   correctExplicit(id,duplicates=[]){
     const match=source?.text.match(/^更正[：:]\s*(.*?)\s*=>\s*(\S[\s\S]*)$/u);
     const row=store.db.prepare('SELECT * FROM facts WHERE id=? AND scope=? AND subject=?').get(text(id),scope,subject);
-    if(!match||!row||row.text!==match[1].trim())throw new Error('明确更正命令与原事实不匹配');
-    const value=text(match[2]);if(fingerprint(scope,subject,value)===row.fingerprint)throw new Error('更正内容不能与旧内容相同');
-    const fact=store.tx(()=>insert(value,value,'active',row.id,{importance:75,sourceKind:'correction'}));
-    store.policy?.inheritAudience(row,fact);
-    revoke(row,'corrected');return fact;
+    if(!match||!row||normalizeFact(row.text)!==normalizeFact(match[1]))throw new Error('明确更正命令与原事实不匹配');
+    const value=text(match[2]);
+    const rows=[row,...duplicates.map(item=>live(item.id))];
+    if(rows.some(item=>!item||item.subject!==subject||item.fingerprint!==row.fingerprint))throw new Error('更正来源不匹配');
+    return store.commitCorrection(rows,()=>insert(value,value,'active',row.id,{importance:75,sourceKind:'correction'}));
    },
    replaceExplicit(row,destination){
     const match=source?.text.match(/^更正[：:]\s*(\S.*?)\s*=>\s*(\S[\s\S]*)$/u);
-    if(!match||!row||match[1].trim()!==row.text||!store.policy?.canModify(destination,row))
+    if(!match||!row||normalizeFact(match[1])!==normalizeFact(row.text)||!store.policy?.canModify(destination,row))
      throw new Error('明确更正命令与原事实不匹配');
     const value=text(match[2]);
     return store.tx(()=>insert(value,value,'active',row.id,{importance:75,sourceKind:'correction'}));
@@ -270,7 +298,7 @@ export class MemoryStore {
     const row=live(text(id));if(!row||row.subject!==subject)throw new Error('记忆不存在或当前发送人无权更正');
     value=text(value);if(fingerprint(scope,subject,value)===row.fingerprint)throw new Error('更正内容不能与旧内容相同');
     // 更正仅为候选；旧事实先停止召回，避免模型推断升级为核验事实。
-    const candidate=store.tx(()=>insert(value,quote,'candidate',row.id,{sourceKind:'inference'}));revoke(row,'corrected');return candidate;
+    return store.commitCorrection([row],()=>insert(value,quote,'candidate',row.id,{sourceKind:'inference'}));
    },
   });
  }
@@ -303,10 +331,12 @@ export class MemoryStore {
   return this.person(uid)??null;
  }
  person(uid){const row=this.db.prepare('SELECT * FROM people WHERE uid=?').get(String(uid));return row?this.personPublic(row):null;}
- personPublic(row){return{uid:row.uid,name:row.name??null,nickname:row.nickname??null,displayName:row.nickname||row.name||null,
+ personPublic(row){const remark=this.personDossiers?.remarkOf(row.uid)??null;
+  return{uid:row.uid,name:row.name??null,nickname:row.nickname??null,displayName:remark||row.nickname||row.name||null,
+  remark,canonicalUid:this.personDossiers?.canonicalUid(row.uid)??row.uid,
   firstSeenAt:row.first_seen_at,lastSeenAt:row.last_seen_at,count:row.count,chats:parseIds(row.chats)};}
- // 展示名：优先昵称，再名字；都没有就由调用方兜底。
- personLabel(uid){const row=this.db.prepare('SELECT nickname,name FROM people WHERE uid=?').get(String(uid));return row?(row.nickname||row.name||null):null;}
+ // 备注属于主档，微信昵称仍按账号保留。
+ personLabel(uid){const row=this.db.prepare('SELECT nickname,name FROM people WHERE uid=?').get(String(uid));return this.personDossiers?.remarkOf(uid)||row?.nickname||row?.name||null;}
  /** 仅回填或按需覆盖已建档人物名，不新建行、不增加互动计数。 */
  syncPersonNames(entries=[],{overwrite=false}={}){
   const pairs=[];
@@ -362,72 +392,130 @@ export class MemoryStore {
    ?`f.type='fact' AND (f.sensitive=0 OR f.scope=?)`
    :`f.type='fact' AND f.sensitive=0`;
   const args=sessionScope?[sessionScope,at]:[at];
-  const rows=this.db.prepare(`SELECT f.*,e.vector AS vector,e.dimension AS dimension,e.space AS space FROM facts f
-    LEFT JOIN memory_embeddings e ON e.memory_id=f.id AND e.space=f.embedding_space AND e.content_hash=f.content_hash AND e.record_revision=f.record_revision
+  const rows=this.db.prepare(`SELECT f.*,e.vector AS vector,e.dimension AS dimension,e.model_space AS space FROM facts f
+    LEFT JOIN memory_embeddings e ON e.target_kind='fact' AND e.target_id=f.id AND e.model_space=f.embedding_space AND e.content_hash=f.content_hash AND e.target_revision=f.record_revision
     WHERE f.status='active' AND ${clause}
     AND (f.expires_at IS NULL OR f.expires_at>?)
     AND NOT EXISTS(SELECT 1 FROM revocations.revocations r WHERE r.fact_id=f.id OR(r.scope=f.scope AND r.fingerprint=f.fingerprint))
     ORDER BY f.importance DESC,f.updated_at DESC LIMIT ?`).all(...args,limit);
-  return about?rows.filter(row=>row.about===about):rows;
+  return rows.filter(row=>(!about||row.about===about)&&this.factEffectiveness(row.id,at).effective);
  }
- policyCandidates({scope=null,about=null,text=null}={}){
-  return this.db.prepare(`SELECT f.*,e.vector,e.dimension,e.space FROM facts f
-   LEFT JOIN memory_embeddings e ON e.memory_id=f.id AND e.space=f.embedding_space AND e.content_hash=f.content_hash AND e.record_revision=f.record_revision
+ *policyCandidates({scope=null,about=null,text=null}={}){
+  const rows=this.db.prepare(`SELECT f.*,e.vector,e.dimension,e.model_space AS space FROM facts f
+   LEFT JOIN memory_embeddings e ON e.target_kind='fact' AND e.target_id=f.id AND e.model_space=f.embedding_space AND e.content_hash=f.content_hash AND e.target_revision=f.record_revision
    WHERE f.status='active' AND f.type IN ('fact','episode') AND (? IS NULL OR f.scope=?) AND (? IS NULL OR f.about=?)
     AND (? IS NULL OR instr(f.text,?)>0) AND (f.expires_at IS NULL OR f.expires_at>?)
     AND NOT EXISTS(SELECT 1 FROM revocations.revocations r WHERE r.fact_id=f.id OR(r.scope=f.scope AND r.fingerprint=f.fingerprint))
    ORDER BY f.importance DESC,f.updated_at DESC,f.id`).iterate(scope,scope,about,about,text,text,this.now());
+  for(const row of rows)if(this.factEffectiveness(row.id).effective)yield row;
  }
  // —— 索引任务（单写者 indexer 使用；模型侧不可见） ——
- pendingIndexTasks({limit=20}={}){
+ runCleanupJobs(options){return runCleanupJobs(this,options);}
+ factIsLive(row,now=this.now()){
+  if(!row||row.status!=='active'||row.revoked_at!=null||row.valid_from>now||
+    [row.expires_at,row.valid_to].some(v=>v!=null&&v<=now))return false;
+  if(this.policy)return this.policy.isActive(row,now);
+  return !this.journal.prepare('SELECT 1 FROM revocations WHERE fact_id=? OR (scope=? AND fingerprint=?)').get(row.id,row.scope,row.fingerprint);
+ }
+ recordFactRelation({fromId,toId,relation,effectiveAt=this.now(),untilAt=null,evidenceId=null}){
+  if(fromId===toId||!Number.isSafeInteger(effectiveAt)||(untilAt!=null&&(!Number.isSafeInteger(untilAt)||untilAt<=effectiveAt)))
+   throw new TypeError('无效事实关系');
+  this.db.prepare(`INSERT INTO fact_relations VALUES(?,?,?,?,?,?,?) ON CONFLICT(from_id,to_id,relation)
+   DO UPDATE SET effective_at=excluded.effective_at,until_at=excluded.until_at,evidence_id=excluded.evidence_id`)
+   .run(fromId,toId,relation,effectiveAt,untilAt,evidenceId,this.now());
+  this.afterCommit(()=>this.policy?.invalidate('memory.relation-changed'));
+ }
+ factEffectiveness(factId,now=this.now(),destination=null){
+  this.effectRow??=this.db.prepare('SELECT * FROM facts WHERE id=?');
+  const row=this.effectRow.get(factId);
+  const active=this.factIsLive(row,now);
+  let superseded=false,overridden=false,conflicted=false;
+  this.relations??=this.db.prepare(`SELECT r.relation AS rel_kind,r.until_at AS rel_until_at,r.evidence_id AS rel_evidence_id,f.*
+   FROM fact_relations r JOIN facts f
+   ON f.id=CASE WHEN r.to_id=?1 THEN r.from_id ELSE r.to_id END
+   WHERE (r.to_id=?1 OR (r.from_id=?1 AND r.relation='conflict')) AND r.effective_at<=?2`);
+  if(active)for(const rel of this.relations.all({'1':factId,'2':now})){
+   if(!this.factIsLive(rel,now)||this.policy?.sourceIsRevoked(rel.rel_evidence_id))continue;
+   if(destination&&this.policy&&!this.policy.authorizeMemoryRead(destination,rel))continue;
+   if(rel.rel_kind==='supersedes')superseded=true;
+   else if(rel.rel_until_at==null||rel.rel_until_at>now){
+    if(rel.rel_kind==='conflict')conflicted=true;
+    else overridden=true;
+   }
+  }
+  return {active,effective:active&&!superseded&&!overridden&&!conflicted,superseded,overridden,conflicted};
+ }
+ enqueueIndex(kind,id,revision,hash,space=this.indexSpace||this.meta('embedding_space')||'default'){
   const at=this.now();
-  return this.db.prepare(`SELECT t.* FROM index_tasks t JOIN facts f ON f.id=t.memory_id
-   WHERE t.status='pending' AND (t.next_attempt_at IS NULL OR t.next_attempt_at<=?) AND f.status='active'
-    AND f.content_hash=t.content_hash AND f.record_revision=t.record_revision
-   ORDER BY t.created_at,t.memory_id LIMIT ?`).all(at,limit);
+  this.db.prepare(`INSERT INTO index_tasks(target_kind,target_id,model_space,target_revision,content_hash,status,created_at,updated_at)
+    VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(target_kind,target_id,model_space) DO UPDATE SET
+    target_revision=excluded.target_revision,content_hash=excluded.content_hash,status=excluded.status,attempts=0,
+    lease_token=NULL,lease_until=NULL,next_retry_at=NULL,last_error=NULL,updated_at=excluded.updated_at`)
+    .run(kind,id,space,revision,hash,this.indexPaused?'paused':'pending',at,at);
+ }
+ pendingIndexTasks({limit=20,modelSpace=null}={}){
+  return this.db.prepare(`SELECT *,target_id AS memory_id,target_revision AS record_revision,next_retry_at AS next_attempt_at
+   FROM index_tasks WHERE status='pending' AND (next_retry_at IS NULL OR next_retry_at<=?) AND (? IS NULL OR model_space=?)
+   ORDER BY created_at,target_id LIMIT ?`).all(this.now(),modelSpace,modelSpace,limit).filter(t=>{
+    const row=this.targets.read(t.target_kind,t.target_id);
+    return row?.content_hash===t.content_hash&&row.record_revision===t.target_revision;
+   });
  }
  cleanupStaleIndexTasks(){
-  this.db.prepare(`DELETE FROM index_tasks WHERE memory_id IN (SELECT t.memory_id FROM index_tasks t LEFT JOIN facts f ON f.id=t.memory_id
-   WHERE f.id IS NULL OR f.status!='active' OR f.content_hash!=t.content_hash OR f.record_revision!=t.record_revision)`).run();
+  this.db.exec(`DELETE FROM index_tasks AS t WHERE
+    (target_kind='fact' AND NOT EXISTS(SELECT 1 FROM facts f WHERE f.id=t.target_id AND f.status='active'
+     AND f.content_hash=t.content_hash AND f.record_revision=t.target_revision))`);
+  if(this.segments)this.db.exec(`DELETE FROM index_tasks AS t WHERE target_kind='segment' AND NOT EXISTS(
+   SELECT 1 FROM memory_segments m WHERE m.id=t.target_id AND m.visible_state='active'
+    AND m.content_hash=t.content_hash AND m.version=t.target_revision)`);
  }
- markIndexed({memoryId,recordRevision,contentHash,space,dimension,vector}){
-  const at=this.now();
+ markIndexed({memoryId,recordRevision,contentHash,space,dimension,vector,targetKind='fact',leaseToken=null,taskSpace=space,now=this.now()}){
+  const normalized=unit(vector,dimension);
+  if(!normalized||typeof space!=='string'||!space.trim()||leaseToken&&taskSpace!==space&&taskSpace!=='default')return false;
   return this.tx(()=>{
-   const row=this.db.prepare('SELECT * FROM facts WHERE id=?').get(memoryId);
-   if(!row||row.status!=='active'||row.content_hash!==contentHash||row.record_revision!==recordRevision){this.db.prepare('DELETE FROM index_tasks WHERE memory_id=?').run(memoryId);return false;}
-   this.db.prepare(`INSERT INTO memory_embeddings(memory_id,space,content_hash,record_revision,dimension,vector,created_at) VALUES (?,?,?,?,?,?,?)
-    ON CONFLICT(memory_id,space,content_hash) DO UPDATE SET record_revision=excluded.record_revision,dimension=excluded.dimension,vector=excluded.vector,created_at=excluded.created_at`)
-    .run(memoryId,space,contentHash,recordRevision,dimension,vectorBlob(vector),at);
-   this.db.prepare('UPDATE facts SET index_version=?,embedding_space=?,updated_at=? WHERE id=? AND content_hash=? AND record_revision=?').run(recordRevision,space,at,memoryId,contentHash,recordRevision);
-   this.db.prepare('DELETE FROM memory_embeddings WHERE memory_id=? AND (space!=? OR content_hash!=?)').run(memoryId,space,contentHash);
-   this.db.prepare('DELETE FROM index_tasks WHERE memory_id=?').run(memoryId);
+   const key=[targetKind,memoryId,taskSpace,recordRevision,contentHash];
+   const match='target_kind=? AND target_id=? AND model_space=? AND target_revision=? AND content_hash=?';
+   const task=this.db.prepare('SELECT * FROM index_tasks WHERE '+match).get(...key);
+   if(leaseToken && (task?.lease_token!==leaseToken||task.status!=='running'||task.lease_until<=now))return false;
+   if(!leaseToken && task?.lease_token)return false;
+   const row=this.targets.read(targetKind,memoryId);
+   if(!row||row.content_hash!==contentHash||row.record_revision!==recordRevision)return false;
+   const prior=this.db.prepare('SELECT dimension FROM memory_embeddings WHERE model_space=? LIMIT 1').get(space);
+   if(prior&&prior.dimension!==dimension)return false;
+   this.db.prepare(`INSERT OR REPLACE INTO memory_embeddings VALUES (?,?,?,?,?,?,?,?)`)
+    .run(targetKind,memoryId,space,contentHash,recordRevision,dimension,vectorBlob(vector),now);
+   if(targetKind==='fact')this.db.prepare('UPDATE facts SET index_version=?,embedding_space=?,updated_at=? WHERE id=?').run(recordRevision,space,now,memoryId);
+   this.db.prepare('DELETE FROM index_tasks WHERE '+match).run(...key);
+   if(!leaseToken&&!task)this.db.prepare("DELETE FROM index_tasks WHERE target_kind=? AND target_id=? AND model_space='default' AND target_revision=? AND content_hash=? AND lease_token IS NULL").run(targetKind,memoryId,recordRevision,contentHash);
+   this.afterCommit(()=>this.vectorCache.set(space,targetKind,memoryId,recordRevision,contentHash,normalized));
    return true;
   });
  }
- failIndexTask({memoryId,recordRevision,contentHash,error}){
-  const at=this.now();
+ failIndexTask({memoryId,recordRevision,contentHash,error,targetKind='fact',space=this.indexSpace||'default',leaseToken=null,now=this.now()}){
   this.db.prepare(`UPDATE index_tasks SET attempts=attempts+1,status=CASE WHEN attempts+1>=5 THEN 'failed' ELSE 'pending' END,
-   next_attempt_at=?,last_error=?,updated_at=? WHERE memory_id=? AND record_revision=? AND content_hash=?`)
-   .run(at+Math.min(60000,1000*2**Math.min(6,this.db.prepare('SELECT attempts FROM index_tasks WHERE memory_id=?').get(memoryId)?.attempts??0)),String(error).slice(0,300),at,memoryId,recordRevision,contentHash);
+   next_retry_at=?+min(60000,1000*(1<<min(6,attempts))),last_error=?,updated_at=?,lease_token=NULL,lease_until=NULL
+   WHERE target_kind=? AND target_id=? AND model_space=? AND target_revision=? AND content_hash=? AND lease_token IS ?`)
+   .run(now,/^embedding\.(?:http-\d{3}|timeout|bad-response|dimension-mismatch|service-down)$/.test(error)?error:'embedding.failed',
+    now,targetKind,memoryId,space,recordRevision,contentHash,leaseToken);
  }
  discardStaleTasks(){this.cleanupStaleIndexTasks();}
  // —— 管理员/诊断检索与统计 ——
  activeForRecall(scope,{limit=500}={}){
-  return this.db.prepare(`SELECT f.*,e.vector AS vector,e.dimension AS dimension,e.space AS space FROM facts f
-   LEFT JOIN memory_embeddings e ON e.memory_id=f.id AND e.space=f.embedding_space AND e.content_hash=f.content_hash AND e.record_revision=f.record_revision
+  return this.db.prepare(`SELECT f.*,e.vector AS vector,e.dimension AS dimension,e.model_space AS space FROM facts f
+   LEFT JOIN memory_embeddings e ON e.target_kind='fact' AND e.target_id=f.id AND e.model_space=f.embedding_space AND e.content_hash=f.content_hash AND e.target_revision=f.record_revision
    WHERE f.scope=? AND f.status='active' AND f.type IN ('fact','episode') AND (f.expires_at IS NULL OR f.expires_at>?)
     AND NOT EXISTS(SELECT 1 FROM revocations.revocations r WHERE r.fact_id=f.id OR(r.scope=f.scope AND r.fingerprint=f.fingerprint))
-   ORDER BY f.importance DESC,f.updated_at DESC LIMIT ?`).all(scope,this.now(),limit);
+   ORDER BY f.importance DESC,f.updated_at DESC LIMIT ?`).all(scope,this.now(),limit).filter(row=>this.factEffectiveness(row.id).effective);
  }
  lexicalForRecall(scope,query,{limit=200}={}){
   return this.db.prepare(`SELECT f.* FROM facts f WHERE f.scope=? AND f.status='active' AND f.type IN ('fact','episode') AND instr(f.text,?)>0
    AND (f.expires_at IS NULL OR f.expires_at>?) AND NOT EXISTS(SELECT 1 FROM revocations.revocations r WHERE r.fact_id=f.id OR(r.scope=f.scope AND r.fingerprint=f.fingerprint))
-   ORDER BY f.importance DESC,f.updated_at DESC LIMIT ?`).all(scope,String(query),this.now(),limit);
+   ORDER BY f.importance DESC,f.updated_at DESC LIMIT ?`).all(scope,String(query),this.now(),limit).filter(row=>this.factEffectiveness(row.id).effective);
  }
  adminSearch(query,{limit=50,scopes=null,platforms=null}={}){
   const q=String(query??'').trim();
   const max=Math.max(1,Math.min(200,Number(limit)||50));
-  const where=["f.status IN ('active','candidate')"];
+  const where=["f.status IN ('active','candidate')",adminLive];
   const args=[];
   if(q){where.push('instr(f.text,?)>0');args.push(q);}
   if(scopes!=null||platforms!=null){
@@ -446,32 +534,63 @@ export class MemoryStore {
    }
   }
   const rows=this.db.prepare(`SELECT f.*,e.vector AS vector,e.dimension AS dimension FROM facts f
-    LEFT JOIN memory_embeddings e ON e.memory_id=f.id AND e.space=f.embedding_space AND e.content_hash=f.content_hash AND e.record_revision=f.record_revision
+    LEFT JOIN memory_embeddings e ON e.target_kind='fact' AND e.target_id=f.id AND e.model_space=f.embedding_space AND e.content_hash=f.content_hash AND e.target_revision=f.record_revision
     WHERE ${where.join(' AND ')} ORDER BY f.updated_at DESC LIMIT ?`).all(...args,max);
   return rows.map(row=>this.public(row));
  }
  // —— 管理员操作（只经本机面板鉴权；不伪装成用户命令） ——
+ adminItem(row){
+  const item=this.public(row);
+  if(!['revoked','superseded'].includes(item.status)){
+   const revoked=this.db.prepare('SELECT reason FROM revocations.revocations WHERE fact_id=? OR (scope=? AND fingerprint=?)').get(row.id,row.scope,row.fingerprint);
+   if(revoked)item.status=revoked.reason==='corrected'?'superseded':'revoked';
+  }
+  if(item.status==='revoked'||item.status==='superseded')item.text=item.quote=item.status==='revoked'?'[已遗忘]':'[已更正替代]';
+  return item;
+ }
  adminGet(id){
   const row=this.db.prepare('SELECT * FROM facts WHERE id=?').get(String(id));
-  return row?this.public(row):null;
+  return row?this.adminItem(row):null;
  }
- adminList(scope,{limit=100}={}){
-  const rows=this.db.prepare(`SELECT * FROM facts WHERE scope=? ORDER BY updated_at DESC,id LIMIT ?`).all(String(scope),Math.max(1,Math.min(500,Number(limit)||100)));
-  return rows.map(row=>this.public(row));
+ adminList(scope,{limit=100,includeRevoked=false}={}){
+  const rows=this.db.prepare(`SELECT * FROM facts f WHERE scope=? ${includeRevoked===true?'':"AND status IN ('active','candidate') AND "+adminLive} ORDER BY updated_at DESC,id LIMIT ?`).all(String(scope),Math.max(1,Math.min(500,Number(limit)||100)));
+  return rows.map(row=>includeRevoked===true?this.adminItem(row):this.public(row));
  }
  adminRevoke(id,reason='forgotten'){
   const row=this.db.prepare('SELECT * FROM facts WHERE id=?').get(String(id));
   if(!row)throw new Error('记忆不存在');
   this.recordRevocation(row,reason);
-  this.db.prepare('UPDATE facts SET status=?,revoked_at=?,updated_at=? WHERE id=?').run(reason==='corrected'?'superseded':'revoked',this.now(),this.now(),row.id);
-  this.db.prepare('DELETE FROM index_tasks WHERE memory_id=?').run(row.id);
+  const at=this.now();
+  this.db.prepare('UPDATE facts SET status=?,revoked_at=?,updated_at=? WHERE id=?').run(reason==='corrected'?'superseded':'revoked',at,at,row.id);
+  this.db.prepare("DELETE FROM index_tasks WHERE target_kind='fact' AND target_id=?").run(row.id);
   try{this.onFactRevoked?.(row.id,reason);}catch{}
   this.policy?.memoryRevoked(reason);
-  return{revoked:true,id:row.id,scope:row.scope};
+  // 遗忘回执仅附来源元数据，不重新返回已遗忘的正文和引文。
+  return{revoked:true,id:row.id,scope:row.scope,status:'revoked',updatedAt:at,
+    platform:row.platform,chatType:row.chat_type,chatId:row.chat_id,visibility:row.visibility,
+    sourceKind:row.source_kind,replaces:row.replaces};
  }
  recordRevocation(row,reason){
   if(this.policy)this.policy.recordRevocation(row,reason,this.now());
   else this.journal.prepare('INSERT OR IGNORE INTO revocations VALUES (?,?,?,?,?)').run(row.id,row.scope,row.fingerprint,reason,this.now());
+ }
+ commitCorrection(rows,write){
+  return this.tx(()=>{
+   const next=write();
+   this.policy?.inheritAudience(rows,next);
+   for(const row of rows){
+    if(row.id===next.id)throw new Error('更正不能替代自身');
+    const revokedFingerprint=row.fingerprint===next.contentHash?'':row.fingerprint;
+    const at=this.now();
+    this.db.prepare('INSERT INTO revocations.revocations VALUES (?,?,?,?,?)').run(row.id,row.scope,revokedFingerprint,'corrected',at);
+    this.policy?.recordCorrectionSources(row,at);
+    this.db.prepare("UPDATE facts SET status='superseded',revoked_at=?,updated_at=? WHERE id=?").run(at,at,row.id);
+    this.db.prepare("DELETE FROM index_tasks WHERE target_kind='fact' AND target_id=?").run(row.id);
+    this.afterCommit(()=>{try{this.onFactRevoked?.(row.id,'corrected');}catch{}});
+   }
+   this.afterCommit(()=>this.policy?.memoryRevoked('corrected'));
+   return next;
+  });
  }
  adminCorrect(id,value,quote){
   const row=this.db.prepare('SELECT * FROM facts WHERE id=?').get(String(id));
@@ -483,18 +602,16 @@ export class MemoryStore {
    principal.destination=destination;
   }
   const evidence={kind:'admitted-message',eventId:'operator:'+randomUUID(),text:quote,sentAt:this.now()};
-  const next=this.tx(()=>this.bind(principal,evidence).operator(value,quote,{replaces:id}));
-  this.policy?.inheritAudience(row,next);
-  this.adminRevoke(id,'corrected');
-  return next;
+  const siblings=this.db.prepare(`SELECT * FROM facts f WHERE scope=? AND subject=? AND id<>?
+   AND normalize_fact(text)=normalize_fact(?) AND status IN ('active','candidate')
+   AND ${adminLive}`).all(row.scope,row.subject,row.id,row.text);
+  return this.commitCorrection([row,...siblings],()=>this.bind(principal,evidence).operator(value,quote,{replaces:id}));
  }
- correctFromEvidence(row,evidence,destination){
+ correctFromEvidence(row,evidence,destination,duplicates=[]){
   const sourceScope={accountId:row.account_id,chatType:row.chat_type,chatId:row.chat_id,senderId:row.subject};
   if(row.chat_type==='desktop')sourceScope.destination=this.policy.registeredDesktop(row.account_id,row.subject);
-  const next=this.bind(sourceScope,evidence).replaceExplicit(row,destination);
-  this.policy.inheritAudience(row,next);
-  this.adminRevoke(row.id,'corrected');
-  return next;
+  if(duplicates.some(item=>normalizeFact(item.text)!==normalizeFact(row.text)||!this.policy.canModify(destination,item)))throw new Error('更正来源不匹配');
+  return this.commitCorrection([row,...duplicates],()=>this.bind(sourceScope,evidence).replaceExplicit(row,destination));
  }
  recordRecall({sessionId,queryHash,scope,adopted,candidates,ms,degraded,generation}){
   const at=this.now();
@@ -540,7 +657,7 @@ export class MemoryStore {
  diagnostics(){
   const counts=this.db.prepare('SELECT status,type,count(*) count FROM facts GROUP BY status,type').all();
   const tasks=this.db.prepare('SELECT status,count(*) count FROM index_tasks GROUP BY status').all();
-  const embeddings=this.db.prepare('SELECT space,count(*) count FROM memory_embeddings GROUP BY space').all();
+  const embeddings=this.db.prepare('SELECT model_space AS space,count(*) count FROM memory_embeddings GROUP BY model_space').all();
   const last=this.db.prepare('SELECT at,adopted,candidates,ms,degraded,generation FROM recall_events ORDER BY id DESC LIMIT 1').get();
   const growth=this.db.prepare('SELECT stage,count(*) count FROM growth_entries GROUP BY stage').all();
   const legacyRows=this.db.prepare(`SELECT a.batch_id,a.category,count(*) count FROM archive a

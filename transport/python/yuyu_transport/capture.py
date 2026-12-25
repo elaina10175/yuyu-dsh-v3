@@ -1,9 +1,10 @@
-"""消费已验证完整的数据库页。字段遵循可插拔只读适配器输出结构。
+"""消费已验证完整的数据库页。字段遵循可插拔微信只读适配器约定。
 
 不在此启动现役 Listener：它会在回调失败耗尽后推进自己的水位。
 上游还必须证明分片查询完整、分页边界完整，才能设置 complete=True。
 """
 import hashlib
+import re
 from pathlib import Path
 
 from .chatset import ChatSet
@@ -26,6 +27,16 @@ class TextCapture:
         self.test_group = test_group
         # media 是 ImageFetcher；为 None 时只把类型标出来，不落盘、不阻塞。
         self.media = media
+
+    @staticmethod
+    def is_recall(*bodies):
+        # Only call for system rows. User text can quote the very same XML.
+        for body in bodies:
+            if isinstance(body, bytes):
+                body = body.decode("utf-8", errors="replace")
+            if isinstance(body, str) and re.search(r'(?i)<revokemsg\b|type\s*=\s*["\']revokemsg["\']|撤回了一条消息', body):
+                return True
+        return False
 
     def commit_page(self, chat_id, rows, *, expected_cursor, through_seq, complete, position_field="sort_seq", stream=None,
                     filtered=False):
@@ -145,6 +156,10 @@ class TextCapture:
                                      senderId=None if (group and disposition != "text") else sender,
                                      text="" if group and disposition != "text" else (text or ""),
                                      disposition=disposition, sortSeq=str(seq), **quote, **mentioned_obs, **pat_obs, **media_obs))
+            if (source_type in ("系统", "系统消息", "撤回消息", "revokemsg") or raw.get("local_type") in (10000, 10002)) and self.is_recall(text):
+                # A replay can revisit an existing identity inside an otherwise complete page.
+                observations[-1]["disposition"] = "recall-notice"
+                continue
             if group_trigger == "observe":
                 continue
             if disposition == "pat":

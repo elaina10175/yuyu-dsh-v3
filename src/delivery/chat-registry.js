@@ -12,6 +12,8 @@
  * 在需要时懒建。
  */
 
+import { normalizeModelSelection } from '../harness/sessions.js';
+
 const PRIVATE = 'private';
 const GROUP = 'group';
 
@@ -22,12 +24,12 @@ const cleanName = (value, fallback) => {
 };
 
 export class ChatRegistry {
-  constructor({ledger, accountId, generation, seeds = [], now = Date.now}) {
+  constructor({ledger, accountId, generation, seeds, now = Date.now}) {
     if (!ledger) throw new TypeError('聊天登记簿需要账本');
     Object.assign(this, {ledger, accountId, generation, now});
     this.cache = null;
     this.seeds = Array.isArray(seeds) ? seeds : [];
-    this.seed();
+    if (Array.isArray(seeds)) this.seed();
   }
 
   /**
@@ -37,6 +39,17 @@ export class ChatRegistry {
    */
   seed() {
     const at = this.now();
+    const owners = new Set(this.seeds.filter(p => p?.chatId && p.chatType === PRIVATE && p.isMaster === true).map(p => p.chatId));
+    const conflict = owners.size > 1 || this.seeds.some(p => p?.chatType === PRIVATE && p.isMaster === false && owners.has(p.chatId));
+    const ownerId = !conflict && owners.size === 1 ? [...owners][0] : null;
+    this.ledger.tx(() => {
+      this.ledger.reconcileOwner(this.accountId, this.generation, ownerId, conflict, at);
+      this.seedChats(at, ownerId);
+    });
+    this.cache = null;
+  }
+
+  seedChats(at, ownerId) {
     for (const peer of this.seeds) {
       if (!peer?.chatId) continue;
       const chatType = peer.chatType === GROUP ? GROUP : PRIVATE;
@@ -46,7 +59,7 @@ export class ChatRegistry {
         chatId: peer.chatId,
         displayName: cleanName(peer.displayName, peer.alias ?? peer.chatId),
         alias: peer.alias ?? null,
-        isMaster: peer.isMaster === true,
+        isMaster: chatType === PRIVATE && peer.chatId === ownerId,
         focusPolicy: peer.focusPolicy,
         groupMode: chatType === GROUP ? (peer.groupMode ?? 'regular') : null,
         members: peer.members ?? null,
@@ -58,7 +71,6 @@ export class ChatRegistry {
         source: 'configured',
       }, at);
     }
-    this.cache = null;
   }
 
   /** 登记的聊天清单（面板/调度共用）。 */
@@ -77,6 +89,7 @@ export class ChatRegistry {
       triggerSenderId: row.trigger_sender_id ?? null,
       replying: row.replying === 1,
       source: row.source,
+      defaultModel: parseDefaultModel(row.default_model),
     }));
     return this.cache;
   }
@@ -146,6 +159,12 @@ export class ChatRegistry {
     return result.changes > 0;
   }
 
+  setDefaultModel(chatType, chatId, selection) {
+    const result = this.ledger.setChatDefaultModel(this.accountId, this.generation, chatType, chatId, selection, this.now());
+    this.cache = null;
+    return result.changes > 0;
+  }
+
   /** 全部登记聊天的 scope（transport 的 claim 限定 + dispatcher 放行判断都用它）。 */
   scope() {
     return this.list().map(chat => `${chat.chatType}:${chat.chatId}`);
@@ -166,6 +185,15 @@ function parseMembers(value) {
     return parsed && typeof parsed === 'object' ? parsed : {};
   } catch {
     return {};
+  }
+}
+
+function parseDefaultModel(raw) {
+  if (typeof raw !== 'string' || !raw) return null;
+  try {
+    return normalizeModelSelection(JSON.parse(raw));
+  } catch {
+    return null;
   }
 }
 

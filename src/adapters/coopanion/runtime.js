@@ -83,9 +83,11 @@ export async function openDesktop(ctx, workspace, core, {
       authenticate: candidate => timingSafeEqual(secret, digest(candidate)) ? currentIdentity() : null,
       health: () => {
         const state = core.persona.status();
+        const personaReady = Boolean(state.native?.initialized || state.remote?.initialized);
         return {
-          protocolVersion: 1, state: paused||suspended ? 'paused' : !state.remote?.initialized || state.last.error ? 'degraded' : 'ready',
-          personaRevision: state.remote?.revision ?? state.last.revision ?? state.localRevision,
+          protocolVersion: 1, state: paused||suspended ? 'paused' : !personaReady || state.native?.error || state.last.error ? 'degraded' : 'ready',
+          personaRevision: state.native && !state.native.initialized ? null :
+            core.persona.revisionFor('desktop-private',{mode:'full'}),
           memorySchema: Number(core.store.meta('schema_version')??0),
           adapters: { wechat: wechatState(), coopanion: paused||suspended ? 'paused' : 'connected' },
         };

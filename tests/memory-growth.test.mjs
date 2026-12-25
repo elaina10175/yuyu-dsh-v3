@@ -8,6 +8,8 @@ import {GrowthJournal,initGrowthSchema,parseThreadExpiry} from '../src/memory/gr
 import {MemoryCoordinator} from '../src/memory/coordinator.js';
 import {Ledger} from '../src/delivery/ledger.js';
 import {TextDispatcher} from '../src/harness/text-dispatcher.js';
+import {threadPhase,threadPhaseLabel} from '../src/memory/thread-timing.js';
+import {renderPersonCards} from '../src/memory/person-card.js';
 
 const make=()=>{
  const dir=mkdtempSync(path.join(tmpdir(),'yuyu-growth-'));
@@ -21,6 +23,47 @@ const make=()=>{
  });
  return{dir,store,growth,turn,advance(ms){now+=ms;},now(){return now;}};
 };
+
+test('挂念按原话显示计划时段，人物卡与上下文一致，回访仍等到次日',t=>{
+ const {dir,store,growth,turn,advance,now}=make();
+ t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
+ const write=quote=>growth.observe(turn(quote),{kind:'thread',topic:'thread.lesson',text:'准备参加试讲',quote,subject:'person'});
+ const {id}=write('明天上午9点到10点要参加试讲');
+ const read=()=>store.db.prepare('SELECT * FROM growth_entries WHERE id=?').get(id);
+ const original=read();
+ assert.match(threadPhaseLabel({...original,quote:'明天上午 9 点到 10 点'},now(),true),/09:00–10:00/u);
+ const context=turn('聊聊试讲');
+ const check=pattern=>{
+  const deps=[];
+  assert.match(growth.contextForTurn(context,{growthDeps:deps}),pattern);
+  assert.match(renderPersonCards({store,growth,scope:context.scope,targets:['u1'],includeCandidatesFor:['u1']}),pattern);
+  assert.equal(deps[0].followupSchedule,undefined);
+  assert.equal(threadPhase(read(),now()),'preparing');
+ };
+ check(/准备中，11\/10 09:00–10:00，可聊准备，先不问结果/u);
+ advance(original.event_at-now());
+ check(/计划时段内（11\/10 09:00–10:00），先不问结果/u);
+ advance(3600000);
+ check(/11\/10 09:00–10:00 计划时段已过，结果未知.*顺口问一次/u);
+ assert.deepEqual(read(),original);
+ assert.equal(write('试讲改到今天上午9点到11点').id,id);
+ check(/已到计划开始时间，结束未知（11\/10 09:00）/u);
+ assert.equal(read().followup_until,original.followup_until);
+ assert.equal(read().schedule_revision,original.schedule_revision);
+});
+
+test('挂念不从摘要、错误日期、冲突时段或跨日时间猜测结束',()=>{
+ const event_at=Date.parse('2026-11-09T19:00:00+08:00');
+ const row={kind:'thread',event_at,time_precision:'exact',followup_until:event_at+2*86400000,text:'今晚 19:00-20:30'};
+ const label=(quote,extra={})=>threadPhaseLabel({...row,quote,...extra},event_at+5400000,true);
+ assert.match(label(row.text),/11\/09 19:00–20:30 计划时段已过，结果未知/u);
+ assert.doesNotMatch(label(row.text,{last_followup_at:event_at}),/顺口问/u);
+ assert.match(threadPhaseLabel(row,event_at,false,[{quote:'今晚七点到八点半'}]),/计划时段内.*19:00–20:30/u);
+ for(const quote of [null,'今晚七点','今晚 19:00-明早 08:00','今晚19:00-08:30','今晚19:00-18:30','今晚19:00-19:00',
+  '今晚18:00-20:00','今晚19:00-20:00 或 21:00-22:00','11月10日19:00-20:30','今晚19:00-24:30']){
+  assert.equal(label(quote),'已到计划开始时间，结束未知（11/09 19:00）',quote);
+ }
+});
 
 test('有明确日期的挂念跨日，重述保留已问时间，明确改期才重开机会',t=>{
  const {dir,store,growth,turn,advance,now}=make();
@@ -187,8 +230,8 @@ test('同一轮重复记录同一条观察只算一次，并提示不要再调�
  const {dir,store,growth,turn}=make();
  try{
   const t=turn('这谁绷的住',{eventId:'wxdb:dup1'});
-  const first=growth.observe(t,{kind:'emotion',topic:'self.groupstyle',text:'被调侃时想怼回去',quote:'这谁绷的住',subject:'self'});
-  const second=growth.observe(t,{kind:'emotion',topic:'self.groupstyle',text:'被调侃时想怼回去',quote:'这谁绷的住',subject:'self'});
+  const first=growth.observe(t,{kind:'emotion',topic:'self.groupstyle',text:'被调侃时有点别扭',quote:'这谁绷的住',subject:'self'});
+  const second=growth.observe(t,{kind:'emotion',topic:'self.groupstyle',text:'被调侃时有点别扭',quote:'这谁绷的住',subject:'self'});
   assert.equal(first.duplicate,undefined);
   assert.equal(first.occurrences,1);
   assert.equal(second.duplicate,true);
@@ -428,15 +471,40 @@ test('自己的情绪按话题唯一合并，重复观察不再堆出多条',()=
  const {dir,store,growth,turn}=make();
  try{
   const first=growth.observe(turn('继续潜水',{eventId:'wxdb:e1'}),
-   {kind:'emotion',topic:'mood.quiet',text:'此刻情绪：安静潜水',quote:'继续潜水',subject:'self'});
+   {kind:'emotion',topic:'mood.quiet',text:'此刻有点累，想安静待着',quote:'继续潜水',subject:'self'});
   const second=growth.observe(turn('有点想说话',{eventId:'wxdb:e2'}),
-   {kind:'emotion',topic:'mood.quiet',text:'此刻情绪：有点想说话',quote:'有点想说话',subject:'self'});
+   {kind:'emotion',topic:'mood.quiet',text:'松弛下来了，有点想说话',quote:'有点想说话',subject:'self'});
   assert.equal(second.id,first.id);
   assert.equal(second.occurrences,2);
   const count=store.db.prepare("SELECT count(*) n FROM growth_entries WHERE subject='__self__' AND kind='emotion' AND topic='mood.quiet'").get().n;
   assert.equal(count,1);
   // 情绪是即时状态，合并时用最新一次观察，而不是第一次的说法。
   assert.match(growth.contextForTurn(turn('在吗',{eventId:'wxdb:e3'})),/有点想说话/);
+ }finally{store.close();rmSync(dir,{recursive:true,force:true});}
+});
+
+test('自己的情绪拒绝流水账，只通知一次合法观察',()=>{
+ const {dir,store,growth,turn}=make();
+ try{
+  const changes=[];
+  growth.onSelfEmotion=change=>changes.push(change);
+  const message=turn('在聊一个新游戏',{eventId:'wxdb:self-emotion'});
+  const input={kind:'emotion',topic:'mood.current',subject:'self',quote:'在聊一个新游戏'};
+  for(const text of ['群里在讨论某个游戏','主人说群风水有问题','主人说他很开心','群里在积累攻略','完全不累','根本没生气','一点也不烦','这下真麻烦','条件满足','这椅子舒服','我不伤心','我并非担心']){
+   assert.throws(()=>growth.observe(message,{...input,text}),/只记羽羽自己的感受/u);
+  }
+  assert.equal(store.db.prepare('SELECT count(*) n FROM growth_entries').get().n,0);
+  growth.observe(message,{...input,text:'今天聊得挺开心'});
+  growth.observe(message,{...input,text:'今天聊得挺开心'});
+  assert.equal(changes.length,1);
+  assert.equal(changes[0].text,'今天聊得挺开心');
+  assert.equal(changes[0].eventId,'wxdb:self-emotion');
+  for(const [i,feeling] of ['吃醋','吃小醋','难过','伤心','担心','心疼','害羞','气鼓鼓','哭笑不得'].entries()){
+   const text='我刚才有点'+feeling;
+   growth.observe(turn('在聊一个新游戏',{eventId:'wxdb:feeling-'+i}),{...input,topic:'mood.feeling-'+i,text});
+  }
+  assert.equal(store.db.prepare("SELECT count(*) n FROM growth_entries WHERE subject='__self__' AND kind='emotion'").get().n,10);
+  assert.doesNotMatch(growth.contextForTurn(message,{selfOnly:true,includeSelfEmotion:false}),/挺开心/u);
  }finally{store.close();rmSync(dir,{recursive:true,force:true});}
 });
 
@@ -512,6 +580,7 @@ test('3.2.18 调度器写入 turn_speakers：群引文按原发言人落档且 g
   };
   const peer={chatType:'group',chatId:groupId,displayName:'饭友群',focusPolicy:'background-only',groupMode:'regular',replying:true,
    members:{memberA:'阿甲',memberB:'阿乙'}};
+  const owner={chatType:'private',chatId:'owner',isMaster:true,displayName:'示例主人'};
   const dispatcher=new TextDispatcher({
    ledger,regularGroupSessions:sessions,workspace:{id:'ws'},accountId:'acct',generation:'gen',
    peers:[peer],memoryGroup:true,groupContextTurns:6,memoryGroupMentionedContextTurns:6,
@@ -524,11 +593,13 @@ test('3.2.18 调度器写入 turn_speakers：群引文按原发言人落档且 g
   assert.ok(speakers.some(s=>s.senderId==='memberB'&&s.text.includes('香菜')));
 
   const memory=new MemoryCoordinator({store,ledger,sessions,workspace:{id:'ws'},accountId:'acct',generation:'gen',
-   signal:new AbortController().signal,growth});
+   signal:new AbortController().signal,growth,registry:{get:()=>peer,list:()=>[peer,owner]}});
   const handle=memory.growthForSession('s-group');
   const res=handle.observe({kind:'fact',topic:'pref.food',text:'最讨厌香菜',quote:'我最讨厌香菜',subject:'person'});
   assert.equal(res.subject,'memberB');
   assert.equal(res.stage,'candidate');
+  const wrong=handle.observe({kind:'fact',topic:'pref.food',text:'对方（示例主人）最讨厌香菜',quote:'我最讨厌香菜',subject:'person'});
+  assert.deepEqual(wrong,{ok:false,saved:false,error:'misattributed-subject',note:'群聊中 subject=person 只能记录当前说话人本人，不能把关于其他群友或主人的事挂到当前发言人名下。'});
 
   // 解锁 groupOpen 后：memberB 自己的下一轮就能读出非边界候选记事，而 memberA 读不到。
   const eB2=makeEv(3,'memberB','@羽羽 我又饿了',{mentionedSelf:true,groupTrigger:'mention'});
@@ -540,6 +611,50 @@ test('3.2.18 调度器写入 turn_speakers：群引文按原发言人落档且 g
   assert.match(ctxB,/香菜/u);
   assert.equal(memory.growthContext('s-group',{boundariesOnly:true}),'');
  }finally{store.close();ledger.close();rmSync(dir,{recursive:true,force:true});}
+});
+
+test('群聊合批以精确原文纠偏到原发言人，拒绝多重命中和已知第三人误挂',t=>{
+ const {dir,store,growth,turn}=make();
+ t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
+ const message=turn('今天聊点什么',{chatType:'group',chatId:'test@chatroom',senderId:'ada',eventId:'wxdb:ada'});
+ message.groupMembers=new Map([
+  ['ada',new Set(['阿达'])],['bea',new Set(['阿贝'])],['owner',new Set(['主人','示例主人'])],
+  ['cy',new Set(['小乔'])],['dan',new Set(['小乔'])],
+ ]);
+ const second={eventId:'wxdb:bea',senderId:'bea',senderName:'阿贝',text:'天天打羽毛球，挺过瘾的',section:'batch',sentAt:message.event.sentAt-1000};
+ message.lineSpeakers=[{...message.event,section:'current'},second];
+ const input={kind:'habit',topic:'sport.badminton',text:'阿贝常打羽毛球',quote:'天天打羽毛球',subject:'person'};
+ for(const text of ['阿达最近常打羽毛球','对方（示例主人）常打羽毛球','示例主人最近常打羽毛球','小乔最近常打羽毛球']){
+  const result=growth.observe(message,{...input,text});
+  assert.equal(result.error,'misattributed-subject');
+  assert.equal(result.saved,false);
+ }
+ assert.equal(store.db.prepare('SELECT count(*) n FROM growth_entries').get().n,0);
+ const saved=growth.observe(message,input);
+ assert.equal(saved.subject,'bea');
+ const evidence=store.db.prepare('SELECT event_id,speaker_id,at FROM growth_evidence WHERE growth_id=?').get(saved.id);
+ assert.deepEqual({...evidence},{event_id:second.eventId,speaker_id:second.senderId,at:second.sentAt});
+ message.lineSpeakers[0].text+=second.text;
+ assert.throws(()=>growth.observe(message,input),/多位群友/u);
+ const hearsay=turn('他最近开始打球了',{chatType:'group',chatId:'test@chatroom',senderId:'ada',eventId:'wxdb:hearsay'});
+ hearsay.groupMembers=message.groupMembers;
+ assert.equal(growth.observe(hearsay,{...input,text:'阿贝最近开始打球',quote:hearsay.event.text}).error,'misattributed-subject');
+});
+
+test('wait 吸收的明确边界按合批发言人的原话写入',t=>{
+ const {dir,store,growth,turn}=make();
+ t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
+ const current=turn('想问羽羽一句',{chatType:'group',chatId:'test@chatroom',senderId:'ada',eventId:'wxdb:current'});
+ current.inputText=current.event.text;
+ const quote='请别叫我小名，我不喜欢';
+ const waited={eventId:'wxdb:waited',senderId:'bea',senderName:'阿贝',sentAt:current.event.sentAt+1000,text:quote,section:'batch'};
+ current.lineSpeakers=[{...current.event,section:'current'},waited];
+ const boundary=growth.boundary(current,{topic:'boundary.nickname',text:'阿贝不喜欢被叫小名',quote});
+ assert.equal(boundary.stage,'stable');
+ assert.equal(boundary.subject,'bea');
+ const evidence=store.db.prepare('SELECT event_id,speaker_id,at FROM growth_evidence WHERE growth_id=?').get(boundary.id);
+ assert.deepEqual({...evidence},{event_id:waited.eventId,speaker_id:waited.senderId,at:waited.sentAt});
+ assert.throws(()=>growth.boundary(current,{topic:'boundary.nickname',text:'阿贝不喜欢被叫外号',quote:'别叫我外号'}),/引文必须来自本轮输入/u);
 });
 
 test('挂念的明确日期在北京时间当日日末到期',()=>{
@@ -647,4 +762,37 @@ test('3.3.0: parseThreadExpiry 中文日期解析、挂念续期封顶 14 天与
   assert.equal(legacyIds.has(thLive.id),false);
   assert.equal(legacyIds.has(impMute.id),false);
  }finally{store.close();rmSync(dir,{recursive:true,force:true});}
+});
+
+test('非显式事实只凭未撤回的独立证据晋升，首条撤回后改用有效引文', async t => {
+  const { store, growth, dir, now, advance } = make();
+  t.after(() => { store.close(); rmSync(dir, { recursive:true, force:true }); });
+  const { MemoryPolicy } = await import('../src/core/policy.js');
+  const { IdentityService } = await import('../src/core/identity.js');
+  const policy = new MemoryPolicy({ store, identity:new IdentityService(store.journal) });
+  const observe = eventId => growth.observeFromBackground({ accountId:'acct', generation:'gen', chatId:'g@chatroom',
+    chatType:'group', senderId:'u1', eventId, text:'周末去合唱团练习', isExplicitFirstPerson:false, sentAt:now() },
+    { kind:'fact', topic:'weekend.choir', text:'周末会去合唱团练习', quote:'周末去合唱团练习' });
+  const first = observe('wxdb:e1');
+  policy.revokeWechatSource('wxdb:e1');
+  advance(86400000);
+  assert.equal(observe('wxdb:e2').stage, 'candidate');
+  const second = growth.admin('get', { id:first.id });
+  assert.equal(second.independentDays, 1);
+  assert.equal(second.occurrences, 1);
+  advance(86400000);
+  assert.equal(observe('wxdb:e3').stage, 'stable');
+  const last = growth.admin('get', { id:first.id });
+  assert.equal(last.independentDays, 2);
+  assert.equal(last.occurrences, 2);
+  assert.equal(store.db.prepare('SELECT event_id FROM growth_entries WHERE id=?').get(first.id).event_id, 'wxdb:e2');
+});
+
+test('挂念改为事实清空回访时间', t => {
+  const { store, growth, dir, now } = make();
+  t.after(() => { store.close(); rmSync(dir, { recursive:true, force:true }); });
+  const entry = growth.admin('add', { scope:JSON.stringify(['acct','private','u1']), subject:'u1',
+    topic:'travel.plan', kind:'thread', text:'明天要去公园散步' });
+  store.db.prepare('UPDATE growth_entries SET followup_until=? WHERE id=?').run(now()+10000, entry.id);
+  assert.equal(growth.admin('update', { id:entry.id, kind:'fact' }).followupUntil, null);
 });

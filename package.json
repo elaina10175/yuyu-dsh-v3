@@ -1,10 +1,10 @@
 {
   "name": "@yvyv/dsh-plugin-yuyu",
-  "version": "3.5.3",
+  "version": "4.0.1",
   "private": true,
   "license": "MIT",
   "type": "module",
-  "description": "羽羽（Yuyu）本地拟人对话、范围化跨端记忆、对话节奏控制与可靠投递引擎参考实现（DSH 原生插件架构）。",
+  "description": "羽羽（Yuyu）v4.0.1 独立统一生态 AI 伴侣核心引擎：原生范围化记忆与多模型向量混合召回、人物手帐、拟人对话节奏、扩展宿主 v2、官方 B 站扩展与零焦点可靠投递架构（DSH 原生插件）。",
   "engines": {
     "node": ">=24.0.0",
     "dsh": "0.2.2-rc.5"
@@ -44,6 +44,7 @@
     "persona/style.json",
     "persona/manifest.json",
     "persona/scenes/",
+    "extensions/",
     "contracts/",
     "migrations/",
     "docs/core-migration/",
@@ -54,6 +55,7 @@
     "THIRD_PARTY_NOTICES.md"
   ],
   "scripts": {
-    "test": "node --test tests/*.test.mjs"
+    "test": "node --test tests/*.test.mjs",
+    "build:client": "node scripts/build-client.mjs"
   }
 }

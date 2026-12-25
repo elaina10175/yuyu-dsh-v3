@@ -5,7 +5,6 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { resolveTestPython } from './fixtures/python-path.mjs';
 import { apply as applyAgent } from '../src/agent/index.js';
 import { createBiliControl } from '../src/bili/bili-control.js';
 import { Ledger } from '../src/delivery/ledger.js';
@@ -464,7 +463,7 @@ test('greetings and alerts respect delivery failure limits and use indexed looku
 });
 
 const bridgeConfig = { version: 1, mode: 'test-private', ...account,
-  pythonPath: resolveTestPython(), dbRoot: 'fixture-db', accountDirectory: 'fixture-directory',
+  pythonPath: (process.env.YUYU_TEST_PYTHON || 'python'), dbRoot: 'fixture-db', accountDirectory: 'fixture-directory',
   keysFile: 'fixture-keys.json', peers: [{ ...owner, displayName: '合成主人', alias: 'fixture-master', focusPolicy: 'background-only' }] };
 
 test('host snapshots and management expose SurfCore controls and validate management operations', async t => {
@@ -682,4 +681,38 @@ test('P1-1/P1-9/P2-1/P2-2: alertKey 幂等重投、问候窗口期限收紧、�
   fxNight.clock.at = beforeMidnight + 6 * minute;
   const a2 = await fxNight.outreach.notifyOwnerAlert({ kind: 'memory-card-alert', level: 2, percent: 91 });
   assert.deepEqual(a2, { ok: false, skipped: true, reason: 'failure-cooldown' });
+});
+
+test('主人临时免打扰覆盖预览、手动和自动问候，过期不补发窗口内早安', async t => {
+  const { ChatRegistry } = await import('../src/delivery/chat-registry.js');
+  const fx = outreachFixture(t);
+  new ChatRegistry({ ledger: fx.ledger, ...account, seeds: [owner] });
+  fx.ledger.receive([{ ...account, ...label(owner), version: 1, eventId: 'wxdb:quiet', sourceCursor: '1',
+    senderId: owner.chatId, kind: 'text', sentAt: morning - 110 * minute, text: '两小时别找我' }], morning);
+  const changes = fx.ledger.db.prepare('SELECT total_changes() n').get().n;
+  assert.equal(fx.outreach.previewGreetings().candidates[0].reason, 'temporary-quiet');
+  assert.equal(fx.ledger.db.prepare('SELECT total_changes() n').get().n, changes);
+  assert.equal((await fx.outreach.triggerMorningGreeting()).skipped, true);
+  await fx.outreach.tick();
+  fx.clock.at += 11 * minute;
+  await fx.outreach.tick();
+  assert.equal(fx.model.calls.length, 0);
+  fx.clock.at = evening;
+  assert.equal((await fx.outreach.triggerEveningGreeting()).accepted, true);
+});
+
+test('主人推荐动词完整匹配，视频指代只绑定唯一 BVID', async () => {
+  const {ownerContactIntent}=await import('../src/harness/owner-contact-policy.js');
+  for(const [text,type,kind,key] of [
+    ['别再给我推荐视频了','channel-ban','video',''],['别给我推荐钢琴演奏了','topic-ban','topic','钢琴演奏'],
+    ['可以继续给我推荐视频了','channel-allow','video','']]){
+    const rule=ownerContactIntent(text,morning).rule;
+    assert.deepEqual([rule.boundaryType,rule.targetKind,rule.targetKey],[type,kind,key]);
+  }
+  const bvid='BV0000000012';
+  for(const text of ['别再发这个视频了','别再推这条了','别再推荐这部了','别再推荐这部已经看过了','别再发这个视频了，已经看过了']){
+    assert.equal(ownerContactIntent(text,morning).needsVideoReference,true,text);
+    const {rule}=ownerContactIntent(text,morning,{bvid});
+    assert.deepEqual([rule.boundaryType,rule.targetKey],['video-ban',bvid]);
+  }
 });

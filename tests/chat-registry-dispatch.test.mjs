@@ -125,3 +125,27 @@ test('没有登记簿时保持老行为：不认识的聊天既不建会话也�
   assert.equal(created.length,0,'老模式不为白名单外的聊天建会话');
   assert.equal(ledger.db.prepare('SELECT count(*) n FROM conversation_bindings').get().n,0);
 });
+
+test('删掉或明确降级旧主人后重新发现，不恢复身份且取消未执行任务', t => {
+  const ledger = new Ledger(':memory:');
+  t.after(() => ledger.close());
+  const peer = (chatId, isMaster = true) => ({chatType:'private', chatId, isMaster});
+  for (const explicit of [true, false]) {
+    const binding = {accountId:'account', generation:String(explicit)};
+    const seed = seeds => new ChatRegistry({...binding, ledger, seeds, now});
+    seed([peer('A')]);
+    const eventId = 'proactive:greeting:' + explicit;
+    ledger.receiveProactive(event(eventId, {...binding, eventId, chatId:'A', origin:'proactive', senderId:'account',
+      proactiveKind:'morning-greeting', sourceCursor:eventId}));
+    ledger.enqueue({eventId, sessionId:'s', turnId:eventId, texts:['早安'], expiresAt:now()+5000});
+    const leased = ledger.claim('account',now(),1000,binding.generation);
+    const peers = explicit ? [peer('A',false),peer('B')] : [peer('B')];
+    const registry = seed(peers);
+    registry.upsertDiscovered([peer('A')]);
+    assert.deepEqual(seed(peers).list().filter(p=>p.isMaster).map(p=>p.chatId), ['B']);
+    assert.equal(ledger.status(leased.command_id).status,'cancelled');
+    assert.throws(()=>ledger.executing(leased.command_id,leased.lease_id,now()),/租约失效/);
+    assert.equal(ledger.claim('account',now(),1000,binding.generation),null);
+    assert.equal(ledger.origin(leased.command_id).chatId,'A');
+  }
+});

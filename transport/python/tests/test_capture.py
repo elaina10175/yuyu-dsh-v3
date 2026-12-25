@@ -27,6 +27,21 @@ class CaptureTests(unittest.TestCase):
         options = dict(expected_cursor=0, through_seq=2, complete=True); options.update(changes)
         return self.capture.commit_page("group-a@chatroom", rows, **options)
 
+    def test_replayed_system_recall_requires_prior_text_media_or_pat_and_exact_shard(self):
+        rows = [row(), dict(row(2, 2), type="图片", mentioned_self=True),
+                dict(row(3, 3), type="拍一拍", is_pat=True, patted_self=True)]
+        self.commit(rows, through_seq=3)
+        prior = {item["eventId"] for item in self.spool.pending_events()}
+        self.assertEqual(len(prior), 3)
+        notices = [dict(item, type="系统消息", content="某人撤回了一条消息", sender_username=None)
+                   for item in rows]
+        self.commit([dict(notices[-1], shard="another.db")], expected_cursor=3, through_seq=3)
+        self.assertEqual(self.spool.pending_revocations(), [])
+        for _ in range(2):
+            self.commit(notices, expected_cursor=3, through_seq=3)
+        self.assertEqual({item["sourceEventId"] for item in self.spool.pending_revocations()}, prior)
+        self.assertEqual(len(self.spool.pending_revocations()), 3)
+
     def test_source_identity_includes_shard_and_keeps_identical_body(self):
         rows = [row(), dict(row(), shard="other-shard.db"), row(2, 2)]
         self.assertEqual(self.commit(rows)["inbound"], 3)

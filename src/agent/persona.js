@@ -18,7 +18,7 @@ function styleLine(style) {
   return parts.join('');
 }
 
-export function registerPersona(ctx, character, {compressionOwner,workspacePath,describeSession,personaText,personaStyle,groupConversation=false,extraTools=[]}={}) {
+export function registerPersona(ctx, character, {compressionOwner,workspacePath,describeSession,personaText,personaStyle,groupConversation=false,extraTools=[],dynamicTools,onDynamicChange}={}) {
   const bundle = character && typeof character === 'object' ? character : {character: text(character)};
   const persona = text(bundle.character);
   if (typeof personaText === 'function') {
@@ -60,6 +60,6 @@ export function registerPersona(ctx, character, {compressionOwner,workspacePath,
     name: 'yuyu:mode', order: 300, required: true, interpolate: false,
     text: ({agent}={})=>describeSession?.(agent?.id)??'当前为羽羽迁移试聊。只有文字对话；微信投递与长期记忆尚未启用。不要声称已发送微信或已永久记住。',
   });
-  // 限制继承工具，同时防止作用域内后来注册的工具越过执行检查。
-  configureCompression(ctx,compressionOwner,extraTools);
+  // 限制继承工具，同时防止作用域内后来注册的工具越过执行检查；支持扩展动态工具热同步。
+  configureCompression(ctx,compressionOwner,extraTools,{dynamicTools,onDynamicChange});
 }

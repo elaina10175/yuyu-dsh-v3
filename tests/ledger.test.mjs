@@ -244,3 +244,283 @@ test('重领之后旧租约的失败回执不能覆盖新任务',t=>{
   assert.equal(l.status(fresh.command_id).status,'leased');
 });
 
+
+test('五步诊断按授权、代际和时间筛选，原因与回执只输出安全文案',t=>{
+ const l=fixture(t),chatId='123456@chatroom',chat={chatType:'group',chatId,displayName:'wxid_private'};
+ const read=options=>l.recentTraces('account-a','epoch-a',[chat],options);
+ const id='wxdb:123456abcdef1234',secret='暗文 token=abc C:/private/keys';
+ const base={...event(id,chatId),senderId:'wxid_sender',text:secret,sentAt:10};
+ l.receive([base,{...base,eventId:'other',generation:'other'},{...base,eventId:'wrong-account',accountId:'other'},
+   event('unauthorized'),{...base,eventId:'context',groupTrigger:'context',sentAt:1}]);
+ l.db.prepare('INSERT INTO event_work(event_id,session_id,request_id,created_at,expires_at,input_text) VALUES (?,?,?,?,?,?)')
+   .run(id,'secret-session','req',1,999,secret);
+ l.receiveProactive({...base,eventId:'proactive:probe',origin:'proactive',proactiveKind:'system-alert',
+   sourceCursor:'proactive:probe',senderId:base.accountId,sentAt:50});
+ assert.equal(read().length,2);
+ assert.equal(read()[1].category,'ignored');
+ const check=(category,options={})=>{
+   const [trace]=read({...options,limit:1});
+   assert.equal(trace.category,category);
+   assert.equal(trace.id,'123456abcdef');
+   assert.equal(trace.chatName,'已授权群');
+   assert.equal(trace.canResend,false);
+   assert.deepEqual(trace.steps.map(x=>x.step),['receive','scope','model','send','receipt']);
+   assert.doesNotMatch(JSON.stringify(trace),/暗文|token|private|keys|wxid|chatroom|secret-session|123456abcdef1234/);
+   return trace.steps;
+ };
+ check('model-waiting');
+ assert.equal(read({runtimeState:'dispatcher-error'})[0].category,'paused');
+ assert.equal(l.recentTraces('account-a','epoch-a',[{...chat,replying:false}])[0].steps[1].code,'not-replying');
+ assert.equal(check('paused',{ownerConflict:true})[1].code,'owner-changed');
+ check('partial-unavailable',{workerHealth:{chatsFailing:1}});
+ check('paused',{runtimeState:'worker-start-failed'});
+ l.db.prepare('UPDATE inbox SET group_deferred=1 WHERE event_id=?').run(id);
+ assert.equal(check('waiting')[0].code,'group-deferred');
+ for(const [reason,category] of [['local-filter:'+secret,'ignored'],['no-reply','ignored'],['owner-changed','paused'],
+   ['memory-source-changed','revoked'],['outbound-leak-guard','failed']]){
+   l.skip(id,reason);check(category);
+ }
+ l.db.prepare('UPDATE event_work SET reason=NULL WHERE event_id=?').run(id);
+ const [a,b]=l.enqueue(reply(id,[secret,secret+'2']));
+ const set=(key,status,code)=>l.db.prepare('UPDATE outbox SET status=?,result=? WHERE command_id=?')
+   .run(status,JSON.stringify({evidence:{code,text:secret}}),key);
+ set(a,'failed','blocked:target-mismatch');check('blocked-duplicate');
+ set(a,'failed','blocked:source-changed');check('revoked');
+ set(a,'pending','blocked:draft-busy');assert.equal(check('waiting')[3].code,'blocked:draft-busy');
+ set(a,'leased');assert.equal(check('waiting')[3].code,'leased');
+ set(a,'executing');assert.equal(check('waiting')[3].code,'executing');
+ set(a,'unknown',secret);assert.equal(check('unknown')[4].canResend,false);
+ set(a,'confirmed');assert.equal(check('waiting')[4].code,'partial');
+ set(b,'confirmed');check('confirmed',{runtimeState:'stopped'});
+ assert.deepEqual(read({limit:0}),[]);
+});
+
+test('诊断跨会话按时间取最近十五条，读取不修改账本',t=>{
+ const l=fixture(t);
+ const chats=['a','b'].map(chatId=>({chatType:'group',chatId,displayName:'测试群'+chatId}));
+ l.receive(Array.from({length:21},(_,i)=>({...event('wxdb:'+String(i).padStart(12,'0'),chats[i%2].chatId),sentAt:21-i})));
+ l.db.exec('PRAGMA query_only=ON');
+ const traces=l.recentTraces('account-a','epoch-a',chats);
+ assert.deepEqual(traces.map(x=>x.at),Array.from({length:15},(_,i)=>21-i));
+ assert.equal(traces[0].chatName,'测试群a');
+ assert.equal(traces[1].chatName,'测试群b');
+});
+
+for(const [code,summary] of [['target-mismatch','重名'],['draft-busy','草稿'],['zero-gbk-unsupported','GBK']]){
+  test('回执顶层原因码直接生成受限摘要 '+code,t=>{
+    const l=fixture(t);
+    l.receive([event('wxdb:abcd')]);
+    l.enqueue(reply('wxdb:abcd'));
+    const row=l.claim('account-a',100,1000,'epoch-a');
+    const receipt={commandId:row.command_id,leaseId:row.lease_id,status:'failed',code:'blocked:'+code,evidence:null};
+    l.executing(receipt.commandId,receipt.leaseId,101);
+    l.result(receipt,102);
+    assert.equal(l.result(receipt,103).duplicate,true);
+    const [trace]=l.recentTraces('account-a','epoch-a',[{chatId:'chat-a',chatType:'group'}]);
+    if(code==='target-mismatch')assert.equal(trace.category,'blocked-duplicate');
+    assert.equal(trace.steps[3].code,receipt.code);
+    assert.ok(trace.steps[3].summary.includes(summary));
+  });
+}
+
+test('不支持回执保留固定原因码，敏感或未知原因不落账',t=>{
+  const l=fixture(t);
+  for(const code of ['blocked:zero-gbk-unsupported','token:secret','blocked:wxid-secret','Bearer fake','a'.repeat(65)]){
+    const id='case-'+code.length+'-'+code[0];
+    l.receive([event(id)]);
+    l.enqueue(reply(id));
+    const row=l.claim('account-a',100,1000,'epoch-a');
+    l.executing(row.command_id,row.lease_id,101);
+    const receipt={commandId:row.command_id,leaseId:row.lease_id,status:'unsupported',code};
+    l.result(receipt,102);
+    assert.equal(l.result(receipt,103).duplicate,true);
+    assert.equal(JSON.parse(l.status(row.command_id).result).code,code==='blocked:zero-gbk-unsupported'?code:undefined);
+  }
+});
+
+test('peerActivity 只读统计各会话最近活跃与北京今日已确认条数，隔离跨日与失败回执', t => {
+  const l = fixture(t);
+  const dayStart = Date.parse('2026-12-18T00:00:00+08:00');
+  const yestTs = dayStart - 3600_000;
+  const today1 = dayStart + 600_000;
+  const today2 = dayStart + 1200_000;
+  const now = dayStart + 1800_000;
+
+  // 昨天和今天的入站与出站
+  l.receive([
+    { ...event('e-yest', 'chat-a'), sentAt: yestTs },
+    { ...event('e-t1', 'chat-a'), sentAt: today1 },
+    { ...event('e-t2', 'chat-b'), sentAt: today2 },
+  ]);
+  l.enqueue({ ...reply('e-yest', ['昨天的消息']), chatId: 'chat-a', expiresAt: now + 999999 });
+  l.enqueue({ ...reply('e-t1', ['今天确认1', '今天失败2']), chatId: 'chat-a', expiresAt: now + 999999 });
+
+  const c1 = l.claim('account-a', yestTs + 1000, 10000);
+  l.executing(c1.command_id, c1.lease_id, yestTs + 1500);
+  l.result({ commandId: c1.command_id, leaseId: c1.lease_id, status: 'confirmed', evidence: {
+    kind: 'observed-self-message', messageId: 'm-yest', accountId: 'account-a', generation: 'epoch-a',
+    chatId: 'chat-a', chatType: 'group', text: c1.text, observedAt: yestTs + 2000 } }, yestTs + 2000);
+
+  const c2 = l.claim('account-a', today1 + 1000, 10000);
+  l.executing(c2.command_id, c2.lease_id, today1 + 1500);
+  l.result({ commandId: c2.command_id, leaseId: c2.lease_id, status: 'confirmed', evidence: {
+    kind: 'observed-self-message', messageId: 'm-t1', accountId: 'account-a', generation: 'epoch-a',
+    chatId: 'chat-a', chatType: 'group', text: c2.text, observedAt: today1 + 2000 } }, today1 + 2000);
+
+  const c3 = l.claim('account-a', today1 + 3000, 10000);
+  l.executing(c3.command_id, c3.lease_id, today1 + 3500);
+  l.result({ commandId: c3.command_id, leaseId: c3.lease_id, status: 'failed', evidence: null }, today1 + 4000);
+
+  l.db.exec('PRAGMA query_only=ON');
+  const stats = l.peerActivity('account-a', 'epoch-a', now);
+  assert.equal(stats.get('chat-a').todayConfirmed, 1, '仅统计北京今日 confirmed，不含昨日和 failed');
+  assert.equal(stats.get('chat-a').lastActiveAt, today1 + 3500);
+  assert.equal(stats.get('chat-b').todayConfirmed, 0);
+  assert.equal(stats.get('chat-b').lastActiveAt, today2);
+});
+
+test('3.8.3 版本 6 库无损增量建表，重启和 21 条新入站不延长时限，撤回与换绑隔离', async t => {
+  const { ChatRegistry } = await import('../src/delivery/chat-registry.js');
+  const root = mkdtempSync(path.join(tmpdir(), 'owner-boundary-'));
+  const file = path.join(root, 'host.sqlite');
+  let l = new Ledger(file);
+  t.after(() => { l.close(); rmSync(root, { recursive: true, force: true }); });
+  const at = Date.parse('2026-12-22T18:00:00+08:00'), hour = 3600000;
+  const binding = { accountId: 'account-a', generation: 'epoch-a' };
+  const bind = chatId => new ChatRegistry({ ledger: l, ...binding, seeds: [{ chatId, chatType: 'private', isMaster: true }] });
+  bind('owner');
+  l.receive([event('legacy')], at);
+  l.db.exec('DROP TABLE owner_contact_boundaries');
+  l.close();
+  l = new Ledger(file);
+  assert.equal(l.db.prepare('SELECT version FROM schema_version').get().version, 6);
+  assert.equal(l.db.prepare('SELECT state FROM inbox WHERE event_id=?').get('legacy').state, 'received');
+  const msg = (n, text, extra = {}) => ({ ...event('wxdb:' + n, 'owner'), chatType: 'private', senderId: 'owner',
+    text, sentAt: at, sourceCursor: JSON.stringify({ shard: 's', localId: n }), ...extra });
+  const probe = { ...binding, chatType: 'private', chatId: 'owner', proactiveKind: 'owner-outreach' };
+  const block = (time, extra = {}) => l.ownerContactBlock({ ...probe, ...extra }, time, { sync: true });
+  l.receive([msg(1, '两小时别找我'), msg(2, '别再给我发恐怖游戏了'), msg(3, '别给我推视频了')], at);
+  l.receive([msg(1, '两小时别找我'), ...Array.from({ length: 21 }, (_, i) => msg(i+4, '天气如何？', { sentAt: at + 1000 + i }))], at + 2000);
+  l.close();
+  l = new Ledger(file);
+  const rows = l.db.prepare('SELECT * FROM owner_contact_boundaries ORDER BY id').all();
+  assert.equal(rows.length, 3);
+  assert.doesNotMatch(JSON.stringify(rows), /两小时|别再|给我|天气/);
+  assert.equal(rows[0].expires_at, at + 2 * hour);
+  assert.equal(block(at + 2 * hour - 1), 'temporary-quiet');
+  assert.equal(block(at + 2 * hour), null);
+  l.receive([msg(25, '可以来找我了', { sourceCursor: 'uncertain' })], at + 10000);
+  assert.equal(block(at + 20000), 'temporary-quiet');
+  l.receive([msg(26, '可以来找我了')], at + 20000);
+  assert.equal(block(at + 30000), null);
+  assert.equal(block(at + 30000, { text: '恐怖游戏' }), 'topic-ban');
+  assert.equal(block(at + 30000, { proactiveKind: 'bili-share' }), 'channel-ban');
+  l.receive([msg(27, '现在给我找一个'), msg(28, '可以继续给我推视频了')], at + 40000);
+  assert.equal(block(at + 40000, { proactiveKind: 'bili-share' }), null);
+  assert.equal(block(at + 40000, { text: '恐怖游戏' }), 'topic-ban');
+  l.receive([msg(29, '可以继续给我发恐怖游戏了')], at + 40000);
+  assert.equal(block(at + 40000, { text: '恐怖游戏' }), null);
+  const revoked = new Set(['wxdb:26', 'wxdb:29']);
+  l.contactSourceRevoked = id => revoked.has(id);
+  assert.equal(block(at + 60000), 'temporary-quiet');
+  revoked.add('wxdb:1');
+  assert.equal(block(at + 60000), null);
+  assert.equal(block(at + 60000, { text: '恐怖游戏' }), 'topic-ban');
+  assert.equal(l.db.prepare("SELECT count(*) n FROM owner_contact_boundaries WHERE state='revoked'").get().n, 3);
+  assert.equal(block(at + 60000, { generation: 'next', text: '恐怖游戏' }), null);
+  bind('new-owner');
+  assert.equal(block(at + 60000, { chatId: 'new-owner', text: '恐怖游戏' }), null);
+  assert.equal(block(at + 60000), 'owner-target-changed');
+});
+
+test('免打扰终点按北京时间计算，仅可信主人私聊原文可落表', async t => {
+  const { ownerContactIntent } = await import('../src/harness/owner-contact-policy.js');
+  const { ChatRegistry } = await import('../src/delivery/chat-registry.js');
+  const l = fixture(t), at = Date.parse('2026-12-22T18:00:00+08:00');
+  for (const [line, hours] of [['今晚八点前别找我', 2], ['今天别主动发了', 6], ['到明早九点再找我', 15], ['24小时别找我', 24]]) {
+    assert.equal(ownerContactIntent(line, at).rule?.expiresAt, at + hours * 3600000, line);
+  }
+  for (const line of ['我有点忙', '25小时别找我', '不是不喜欢', '我不喜欢这类', '他说两小时别找我']) {
+    assert.ok(!ownerContactIntent(line, at).rule, line);
+  }
+  const base = { ...event('wxdb:private', 'owner'), senderId: 'owner', chatType: 'private', text: '两小时别找我', sentAt: at };
+  const binding = { ledger: l, accountId: base.accountId, generation: base.generation };
+  const owner = { chatId: 'owner', chatType: 'private', isMaster: true };
+  new ChatRegistry({ ...binding, seeds: [owner] });
+  l.contactSourceRevoked = id => id === 'wxdb:revoked';
+  const bad = [{ chatType: 'group' }, { senderId: 'foreign' }, { origin: 'replay' }, { isReplay: true }, { forwarded: true },
+    { isQuote: true, chatType: 'group' }, { eventId: 'wxdb:revoked' }, { accountId: 'other' }, { generation: 'other' }, { eventId: 'synthetic' }];
+  l.receive(bad.map((over, i) => ({ ...base, eventId: 'wxdb:bad' + i, ...over })), at);
+  new ChatRegistry({ ...binding, seeds: [owner, { ...owner, chatId: 'second' }] });
+  l.receive([base], at);
+  assert.equal(l.db.prepare('SELECT count(*) n FROM owner_contact_boundaries').get().n, 0);
+});
+
+test('关闭回应在同一事务作废生成中、已租和排队草稿，重新开启保留已执行回执',t=>{
+  for(const phase of ['leased','executing','unknown']){
+    const l=fixture(t);
+    const scope=['account-a','epoch-a','group','chat-a'];
+    l.upsertChat(...scope.slice(0,2),{chatType:'group',chatId:'chat-a',displayName:'群',replying:true},1);
+    l.receive([event('one'),event('two'),event('working'),event('other','chat-b')]);
+    const [first,second]=l.enqueue(reply('one',['第一','第二']));
+    const [pending]=l.enqueue(reply('two'));
+    const [other]=l.enqueue(reply('other'));
+    l.db.exec("UPDATE inbox SET state='processing' WHERE event_id='working'; INSERT INTO event_work(event_id,session_id,request_id,created_at,expires_at) VALUES ('working','s','req',1,1000)");
+    const cmd=l.claim('account-a',1);
+    if(phase!=='leased')l.executing(first,cmd.lease_id,2);
+    if(phase==='unknown')l.result({commandId:first,leaseId:cmd.lease_id,status:'unknown'},3);
+    l.db.exec("CREATE TRIGGER reject_cancel BEFORE UPDATE OF reason ON event_work BEGIN SELECT RAISE(ABORT,'rollback'); END");
+    assert.throws(()=>l.setReplying(...scope,false,4),/rollback/);
+    assert.equal(l.getChat(...scope).replying,1);
+    assert.equal(l.status(second).status,'pending');
+    l.db.exec('DROP TRIGGER reject_cancel');
+    l.setReplying(...scope,false,5);
+    l.setReplying(...scope,true,6);
+    assert.equal(l.status(first).status,phase==='leased'?'cancelled':phase);
+    assert.equal(l.status(second).status,'cancelled');
+    assert.equal(l.status(pending).status,'cancelled');
+    assert.equal(l.status(other).status,'pending');
+    assert.equal(l.db.prepare("SELECT reason FROM event_work WHERE event_id='working'").get().reason,'replying-disabled');
+    assert.throws(()=>l.enqueue(reply('working')),/取消/);
+    if(phase!=='leased')confirmed(l,cmd);
+    assert.equal(l.claim('account-a',600,30000,'epoch-a',['group:chat-a']),null);
+  }
+});
+
+test('多个独立连接同时初始化空库和 v1 旧库，只执行一次版本升级',async t=>{
+  const {Worker}=await import('node:worker_threads');
+  const dir=mkdtempSync(path.join(tmpdir(),'yuyu-ledger-lock-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  for(const legacy of [false,true]){
+    const file=path.join(dir,String(legacy)+'.sqlite');
+    if(legacy){
+      const l=new Ledger(file);
+      l.receive([event('legacy')]);
+      l.db.exec('ALTER TABLE outbox DROP COLUMN executed_at; ALTER TABLE event_work DROP COLUMN wake_reason; UPDATE schema_version SET version=1');
+      l.close();
+    }
+    const gate=new SharedArrayBuffer(4);
+    const workers=Array.from({length:4},()=>new Worker(`
+      const {parentPort,workerData:{gate,file,url}}=require('node:worker_threads');
+      import(url).then(({Ledger})=>{
+        const barrier=new Int32Array(gate);
+        parentPort.postMessage('ready');
+        Atomics.wait(barrier,0,0,10000);
+        const l=new Ledger(file);
+        const migrated=l.migratedFrom;
+        l.close();
+        parentPort.postMessage(migrated??0);
+      });`,{eval:true,workerData:{gate,file,url:new URL('../src/delivery/ledger.js',import.meta.url).href}}));
+    const wait=w=>new Promise((resolve,reject)=>{w.once('message',resolve);w.once('error',reject);});
+    await Promise.all(workers.map(wait));
+    const results=Promise.all(workers.map(wait));
+    Atomics.store(new Int32Array(gate),0,1);
+    Atomics.notify(new Int32Array(gate),0);
+    assert.equal((await results).filter(v=>v===4).length,Number(legacy));
+    const l=new Ledger(file);
+    assert.equal(l.db.prepare('SELECT version FROM schema_version').get().version,6);
+    assert.equal(l.db.prepare('SELECT count(*) n FROM inbox').get().n,Number(legacy));
+    assert.ok(l.db.prepare('PRAGMA table_info(event_work)').all().some(col=>col.name==='wake_reason'));
+    l.close();
+  }
+});

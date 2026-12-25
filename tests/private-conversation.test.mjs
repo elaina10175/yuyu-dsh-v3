@@ -658,3 +658,15 @@ test('Fix 7: 私聊提交含「你俩」等字眼的正常回复完整进入发�
   const out = f.ledger.db.prepare('SELECT bubble,text FROM outbox WHERE event_id=? ORDER BY bubble').all(m1.eventId);
   assert.deepEqual(out.map(r => r.text), ['你俩明天下午两点在车站集合吧。']);
 });
+
+test('私聊合批改口后按剩余问题决定能否收尾', async t => {
+  for (const [first, last, blocked] of [['推荐个游戏', '不用推荐了，晚安', false],
+    ['帮我看看北京天气', '改上海，明天的', true], ['帮我找一下', '算了我找到了，帮我看看值不值', true]]) {
+    const f = makePrivateFixture(t, { batchReplies: true });
+    f.receive(f.makeMsg(1, first), f.makeMsg(2, last));
+    await f.tick(1_004_000);
+    const [turn] = f.turns.values();
+    const result = f.dispatcher.privateAction(turn.sessionId, 'close', { summary: '休息' }, { id: 'close', name: 'yuyu_private_close' });
+    assert.equal(Boolean(result.refused), blocked, last);
+  }
+});

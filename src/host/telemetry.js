@@ -1,10 +1,12 @@
 // 脱敏运行遥测与诊断统计（绝不记录聊天正文、微信号或群 ID）。
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync } from 'node:fs';
 import path from 'node:path';
+import { LEAK_REASONS } from '../text/leak-guard.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MAX_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_MEMORY_EVENTS = 2000;
+const OBSERVER_TIMINGS = ['judgeMs', 'judgeQueueWaitMs', 'summarizeMs', 'extractMs'];
 
 const ALLOWED_KEYS = new Set([
   'at',
@@ -23,6 +25,11 @@ const ALLOWED_KEYS = new Set([
 
 function sanitizeEntry(raw) {
   const entry = { at: Number(raw?.at) || Date.now() };
+  if (raw?.type === 'leak_blocked') {
+    const reason = LEAK_REASONS.includes(raw.reason) ? raw.reason : 'unknown';
+    const count = Number.isSafeInteger(raw.count) && raw.count > 0 ? raw.count : 1;
+    return { ...entry, type: 'leak_blocked', reason, count };
+  }
   for (const key of ALLOWED_KEYS) {
     if (key === 'at' || raw?.[key] === undefined || raw[key] === null) continue;
     const val = raw[key];
@@ -59,6 +66,7 @@ export class TelemetryTracker {
     this.maxFileBytes = maxFileBytes;
     this.now = now;
     this.events = [];
+    this.observerTimings = [];
     this.#loadRecent();
   }
 
@@ -101,18 +109,32 @@ export class TelemetryTracker {
     return entry;
   }
 
+  // Hot path: keep only numeric samples in memory, separate from delivery events and disk I/O.
+  recordGroupObserverTiming(raw) {
+    const entry = { at: this.now() };
+    for (const key of OBSERVER_TIMINGS) {
+      if (Number.isFinite(raw[key]) && raw[key] >= 0) entry[key] = Math.round(raw[key]);
+    }
+    this.observerTimings.push(entry);
+    if (this.observerTimings.length > MAX_MEMORY_EVENTS) this.observerTimings.shift();
+  }
+
   summary(nowMs = this.now()) {
     const cutoff = nowMs - DAY_MS;
     const recent = this.events.filter(e => e.at >= cutoff);
+    const observer = this.observerTimings.filter(e => e.at >= cutoff);
     const wakes = { total: 0, private: 0, group: 0, direct: 0, soft: 0 };
     const outcomes = { enqueued: 0, confirmed: 0, sent: 0, bubbles: 0, skipped: 0, closed: 0, dived: 0, failed: 0, fallbackPlainText: 0 };
     const localFilter = { evaluated: 0, wouldDrop: 0, dropped: 0, dryRun: 0 };
     const deliveryLatencies = [];
     const turnLatencies = [];
     const recentFailures = [];
+    let leakBlocked = 0;
 
     for (const e of recent) {
-      if (e.type === 'wake') {
+      if (e.type === 'leak_blocked') {
+        leakBlocked += e.count;
+      } else if (e.type === 'wake') {
         wakes.total += 1;
         if (e.chatType === 'private') wakes.private += 1;
         else if (e.chatType === 'group') wakes.group += 1;
@@ -178,8 +200,11 @@ export class TelemetryTracker {
       wakes,
       outcomes,
       localFilter,
+      leakBlocked,
       latencyMs: summarizeLatencies(deliveryLatencies),
       turnLatencyMs: summarizeLatencies(turnLatencies),
+      groupObserver: Object.fromEntries(OBSERVER_TIMINGS.map(key =>
+        [key, summarizeLatencies(observer.map(e => e[key]).filter(Number.isFinite))])),
       recentFailures: recentFailures.slice(-10).reverse(),
     };
   }

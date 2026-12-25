@@ -1,0 +1,115 @@
+{
+  "id": "bilibili",
+  "name": "B 站自主生态",
+  "version": "4.0.0",
+  "hostApiVersion": 2,
+  "kind": "builtin",
+  "entry": "./index.js",
+  "defaultEnabled": false,
+  "author": "羽羽官方",
+  "description": "脱离 SurfCore 的羽羽 B 站官方内置扩展：双身份扫码登录、自主巡航与评论监听、鱼群保护、站内防重发账本、公开边界隔离与微信联动桥。",
+  "capabilities": [
+    "storage",
+    "routes",
+    "tools",
+    "panels",
+    "proactive",
+    "platforms",
+    "events",
+    "tokenUsage"
+  ],
+  "scopes": [
+    "owner-private",
+    "private",
+    "group"
+  ],
+  "platforms": [
+    "bilibili"
+  ],
+  "configSchema": [
+    {
+      "key": "patrolEnabled",
+      "label": "启用自主巡航",
+      "type": "boolean",
+      "default": true,
+      "description": "按作息时间窗自动逛 B 站、记录见闻与分数（关闭则仅响应手动触发）"
+    },
+    {
+      "key": "interactEnabled",
+      "label": "允许站内公开发言与互动",
+      "type": "boolean",
+      "default": true,
+      "description": "关闭后进入沉默逛模式：只读视频、记分与写公开随记，不发评论/动态/点赞"
+    },
+    {
+      "key": "commentListenEnabled",
+      "label": "监听评论与 @ 提及",
+      "type": "boolean",
+      "default": true,
+      "description": "定时检查 B 站收件箱的新回复与 @ 提及"
+    },
+    {
+      "key": "commentIntervalSec",
+      "label": "评论监听间隔（秒）",
+      "type": "number",
+      "default": 300,
+      "min": 60,
+      "max": 3600,
+      "description": "轮询 B 站评论与 @ 收件箱的最小间隔"
+    },
+    {
+      "key": "peakOffload",
+      "label": "峰时顺延",
+      "type": "boolean",
+      "default": false,
+      "description": "开启后在高峰时段顺延自主巡航与互动，手动强制触发可越过"
+    },
+    {
+      "key": "peakStartHour",
+      "label": "峰时开始小时（北京时间）",
+      "type": "number",
+      "default": 8,
+      "min": 0,
+      "max": 23
+    },
+    {
+      "key": "peakEndHour",
+      "label": "峰时结束小时（北京时间）",
+      "type": "number",
+      "default": 24,
+      "min": 1,
+      "max": 24
+    },
+    {
+      "key": "dailyCommentLimit",
+      "label": "普通评论每日上限",
+      "type": "number",
+      "default": 30,
+      "min": 0,
+      "max": 200
+    },
+    {
+      "key": "dailyReplyLimit",
+      "label": "回复评论每日上限",
+      "type": "number",
+      "default": 50,
+      "min": 0,
+      "max": 500
+    },
+    {
+      "key": "dailyTaLimit",
+      "label": "主动搭话每日上限",
+      "type": "number",
+      "default": 15,
+      "min": 0,
+      "max": 200
+    },
+    {
+      "key": "fishGuardEnabled",
+      "label": "启用评论区鱼群保护",
+      "type": "boolean",
+      "default": true,
+      "description": "检测热评区同类账号泛滥时自动聚拢回复并控制点赞节流"
+    }
+  ]
+}

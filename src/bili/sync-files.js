@@ -1,7 +1,8 @@
 import { isUtf8 } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { writeFileDurableAtomic } from '../host/atomic-file.js';
 
 export function serialQueue() {
   let tail = Promise.resolve();
@@ -27,16 +28,7 @@ export async function readOptional(file) {
 }
 
 export async function atomicWrite(file, value, signal) {
-  signal?.throwIfAborted();
-  await mkdir(path.dirname(file), { recursive: true });
-  const pending = `${file}.${randomUUID()}.pending`;
-  try {
-    await writeFile(pending, value, { flag: 'wx', mode: 0o600 });
-    signal?.throwIfAborted();
-    await rename(pending, file);
-  } finally {
-    await unlink(pending).catch(() => {});
-  }
+  return writeFileDurableAtomic(file, value, { mode: 0o600, signal });
 }
 
 // Both delimiters own their full lines. Existing whitespace outside those lines is preserved.
@@ -62,7 +54,7 @@ export function upsertMarkedSection(markdown, begin, end, section) {
       (start > 0 && !/[\r\n]/u.test(body[start - 1])) || !/[\r\n]/u.test(body[finish - 1]) ||
       (!closingBreak && afterEnd !== body.length) ||
       body.indexOf(begin, start + begin.length) !== -1 || body.indexOf(end, afterEnd) !== -1) {
-    throw new Error('SurfCore Markdown 的同步定界块不完整或重复');
+    throw new Error('B 站同步 Markdown 的定界块不完整或重复');
   }
   return bom + body.slice(0, start) + (section ? format(openingBreak) + closingBreak : '') +
     body.slice(afterEnd + closingBreak.length);

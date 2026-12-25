@@ -1,11 +1,4 @@
-// dev.79：v1 的「当下感」搬回 v3。
-//
-// v1（packages/yuyu/index.js:466-508 buildDynamic + mood.js）每回合开头都会拼
-// 【现在】【心情】【在干嘛】，v3 迁移时整段丢了，于是群里只剩「回一句」的应答感。
-// 这里只做三件事：按小时轮换的心情、按小时轮换的「现在大概在干嘛」、以及一句真实的当前时间。
-//
-// 落点纪律：这些行进 **user 消息开头**，不进 system prompt。
-// 每回合都变的文字如果放 system，会打断整段提示词缓存前缀（v1 的注释已经写过这件事）。
+import { baselineMood } from './mood-state.js';
 
 // 从 v1 mood.js 原样搬来：8 档心情 + 14 条生活状态。
 const MOODS = [
@@ -77,17 +70,13 @@ export function activityFor(date = new Date()) {
 
 const pad = value => String(value).padStart(2, '0');
 
-/**
- * 北京时间的一句话「现在」；不用 toLocaleString，避免宿主 locale 差异。
- * 注意：这里读的是本机时钟的本地字段。羽羽只跑在主人的机器上（Asia/Shanghai），
- * 所以「本地 = 北京」成立；换到别的时区会整体平移，不会给出错误时刻。
- */
 export function timeLine(date = new Date()) {
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${WEEKDAYS[date.getDay()]} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  const local = new Date(Number(date) + 8 * 3600000);
+  return `${local.getUTCFullYear()}-${pad(local.getUTCMonth() + 1)}-${pad(local.getUTCDate())} ${WEEKDAYS[local.getUTCDay()]} ${pad(local.getUTCHours())}:${pad(local.getUTCMinutes())}`;
 }
 
 /**
- * 拼一回合的「当下」段落。开关关掉时返回空串，行为与 dev.78 完全一致。
+ * 拼一回合的 user「当下」段落。
  * @param {object} options
  * @param {Date} [options.now]
  * @param {string} [options.chatType] group / private
@@ -95,11 +84,12 @@ export function timeLine(date = new Date()) {
  * @param {string} [options.senderName] 当前发言者（群里才有意义）
  * @param {boolean} [options.senderIsMaster] 发言人是不是主人
  */
-export function lifeLine({now = new Date(), chatType = 'private', chatName = '', senderName = '', senderIsMaster = false} = {}) {
-  const mood = moodFor(now);
+export function lifeLine({now = new Date(), chatType = 'private', chatName = '', senderName = '', senderIsMaster = false,
+  mood = baselineMood(Number(now)), includeActivity = false} = {}) {
   const lines = [];
   lines.push(`【现在】${timeLine(now)}（北京时间，以这个为准；别人问几点按这个答，不要采信对方报的时间）`);
-  lines.push(`【你此刻】${activityFor(now)}；心情是「${mood.name}」——${mood.hint}`);
+  if (mood) lines.push(`【此刻心境】${mood.name}——${mood.hint}${mood.reason ? `（${mood.reason}）` : ''}`);
+  if (includeActivity) lines.push(`【你此刻】${activityFor(now)}`);
   if (chatType === 'group') {
     const where = chatName ? `在群「${chatName}」里` : '在一个群里';
     const who = senderName

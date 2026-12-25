@@ -2,8 +2,11 @@ import { mkdir } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
+import { NarrativeStore } from './narrative-store.js';
 import { MemoryStore } from './store.js';
 import { GrowthJournal } from './growth.js';
+import { GroupLexicon } from './group-lexicon.js';
+import { EmbeddingHub } from './embedding-hub.js';
 import { EmbeddingClient } from './embeddings.js';
 import { MemoryRetrieval } from './retrieval.js';
 import { MemoryIndexer } from './indexer.js';
@@ -66,7 +69,7 @@ function trustedBridgeTightening(prev, next) {
   return { tightened: chatRemoved || modeTightened, modeTightened };
 }
 
-export async function openMemoryEngine({directory, config, embeddingService, profileFile, index,narrative}) {
+export async function openMemoryEngine({directory, config, embeddingService, profileFile, index,narrative,nativeNarrative=false,nativeSemanticIndex=false,embeddingHub,transport,fetchImpl,cleanupFault}) {
   await mkdir(directory, {recursive:true});
   const writer = new DatabaseSync(path.join(directory,'memory-writer.sqlite'));
   let store, indexer, narrativeTimer;
@@ -75,21 +78,45 @@ export async function openMemoryEngine({directory, config, embeddingService, pro
     const journalFile = path.join(directory, 'revocations.sqlite');
     const hadJournal = existsSync(journalFile);
     store = new MemoryStore(path.join(directory,'memory.sqlite'),journalFile);
-    store.semanticIndexEnabled=!narrative;
+    if(nativeNarrative)embeddingHub??=new EmbeddingHub({configFile:profileFile??path.join(directory,'..','embedding','config.json'),transport,fetchImpl});
+    store.semanticIndexEnabled=nativeNarrative?Boolean(embeddingHub.available||nativeSemanticIndex):!narrative;
+    store.embeddingMode=nativeNarrative?(embeddingHub.config?.mode??'disabled'):'cloud';
+    const engineAbort=new AbortController();
+    store.cleanupFault=cleanupFault;
     const growth = new GrowthJournal(store);
-    const embedding = new EmbeddingClient({service:embeddingService,profileFile,timeoutMs:2000,directFallback:true});
+    const groupLexicon = store.groupLexicon = new GroupLexicon(store);
+    const embedding = embeddingHub??new EmbeddingClient({service:embeddingService,profileFile,timeoutMs:2000,directFallback:true});
     const legacyRetrieval = new MemoryRetrieval({store,embedding});
     let retrieval = legacyRetrieval;
-    if(!narrative)indexer = new MemoryIndexer({store,embedding});
+    if(nativeNarrative||store.semanticIndexEnabled)indexer = new MemoryIndexer({store,embedding,embeddingHub});
+    if(nativeNarrative&&nativeSemanticIndex)store.semanticIndexEnabled=true;
     let crossTalk = config.crossTalk ?? {}, memorySharing = normalizeMemorySharing(config.memorySharing), dialogue;
     let invalidate = () => {};
+    let policy;
     const onInvalidate=change=>{
       retrieval.clear();
-      dialogue?.redactRevoked();
-      invalidate(change);
+      if (['identity.configured','identity.linked','identity.unlinked','adapter.registered'].includes(change.reason)) {
+        const links = policy.identity.links();
+        const removed = links.filter(link => link.revision === change.revision && !link.active);
+        const conflict = links.some(link => link.active && link.channel === 'wechat' &&
+          policy.identity.wechatOwnerConflict(link.accountId));
+        if (removed.length || conflict || change.reason === 'adapter.registered')
+          store.personDossiers.invalidateOwners(removed.map(link => link.subjectId));
+      }
+      if (change.reason === 'dossier.changed') return invalidate(change);
+      if (change.reason === 'memory.sources-revoked' || change.reason === 'memory.source-changed')
+        store.dossierRevocationRevision = change.revision;
+      if(nativeNarrative)store.vectorCache.clear();
+      try{
+        dialogue?.redactRevoked();
+        if(policy)groupLexicon.redactRevoked(id=>policy.sourceIsRevoked(id));
+      }catch(error){
+        // Native cleanup will retry the durable job even when eager redaction fails.
+        if(!nativeNarrative||!['memory.sources-revoked','memory.source-changed','corrected','forgotten'].includes(change.reason))throw error;
+      }finally{invalidate(change);}
     };
     const identity = new IdentityService(store.journal,{onInvalidate});
-    const policy = new MemoryPolicy({store,identity,crossTalk:()=>crossTalk,memorySharing:()=>memorySharing,onInvalidate});
+    policy = new MemoryPolicy({store,identity,crossTalk:()=>crossTalk,memorySharing:()=>memorySharing,onInvalidate});
     const readPolicyState = identity.db.prepare('SELECT value FROM core_policy_state WHERE key=?');
     const writePolicyState = identity.db.prepare('INSERT OR REPLACE INTO core_policy_state(key,value,updated_at) VALUES (?,?,?)');
     const reconcilePolicyState = (nextTalk, nextSharing, { reason, invalidate: shouldInvalidate = true }) => {
@@ -140,33 +167,96 @@ export async function openMemoryEngine({directory, config, embeddingService, pro
       reason: 'Reconciled tightened memory sharing settings on startup',
       invalidate: false,
     });
-    for(const peer of config.peers ?? []){
-      if(peer.chatType==='private'&&peer.isMaster===true){
-        identity.ensureWechatOwner({accountId:config.accountId,subjectId:peer.chatId});
-      }
-    }
+    identity.reconcileWechatOwners(config.accountId, config.peers ?? []);
+    if(nativeNarrative)narrative=new NarrativeStore(store);
     dialogue = new DialogueArchive({store,policy,narrative});
     legacyRetrieval.dialogue = dialogue;
     dialogue.redactRevoked();
+    groupLexicon.redactRevoked(id=>policy.sourceIsRevoked(id));
     let narrativeError=false;
     if(narrative){
-      retrieval=createNarrativeRetrieval({native:narrative,store,policy,dialogue,render:legacyRetrieval.render.bind(legacyRetrieval)});
+      retrieval=createNarrativeRetrieval({native:narrative,store,policy,dialogue,embeddingHub,render:legacyRetrieval.render.bind(legacyRetrieval)});
       dialogue.onMention=(entry,destination)=>{
-        void retrieval.recall({query:entry.text,destination,scopeOnly:true,
+        if(engineAbort.signal.aborted)return;
+        void retrieval.recall({query:entry.text,destination,scopeOnly:true,useVector:false,signal:engineAbort.signal,
           mention:{id:entry.eventId,at:entry.occurredAt}}).catch(()=>{});
       };
       dialogue.migrateNarrative();
       retrieval.flush();
-      narrativeTimer=setInterval(()=>{
+      if(!nativeNarrative)narrativeTimer=setInterval(()=>{
         try{retrieval.flush();narrativeError=false;}
         catch{narrativeError=true;}
       },5000);
-      narrativeTimer.unref?.();
+      narrativeTimer?.unref?.();
     }
-    if(index)indexer?.start();
+    let maintenancePaused=false,decayDay;
+    function maintain(force=false){
+      if(maintenancePaused||!nativeNarrative)return;
+      store.runCleanupJobs({force});
+      const today=Math.floor((store.now()+28800000)/86400000);
+      if(today!==decayDay){
+        const result=narrative.runDecay({});
+        decayDay=today;
+        result?.catch?.(()=>{decayDay=undefined;narrativeError=true;});
+      }
+    }
+    const drain=()=>{
+      if(!nativeNarrative)return;
+      while(store.runCleanupJobs({limit:32})>0){}
+    };
+    let activeSpace=embeddingHub?.modelSpace||'';
+    function activate(rebuild=false){
+      const nextSpace=embeddingHub.modelSpace||'';
+      const spaceChanged=nextSpace!==activeSpace;
+      activeSpace=nextSpace;
+      store.semanticIndexEnabled=Boolean(embeddingHub.available||nativeSemanticIndex);
+      store.embeddingMode=embeddingHub.config?.mode??'disabled';
+      store.indexSpace=nextSpace||null;
+      if(spaceChanged||!embeddingHub.available){
+        indexer.backfillToken=null;
+        indexer.controller?.abort();
+      }
+      if(!embeddingHub.available){
+        if(!nativeSemanticIndex)void indexer.stop();
+        return;
+      }
+      if(rebuild||index===false)indexer.enqueueBackfill(nextSpace,{rebuild});
+      else if(!maintenancePaused&&!indexer.paused)indexer.scheduleBackfill();
+      if(index!==false&&!maintenancePaused)indexer.start();
+    }
+    if(nativeNarrative){
+      maintain(true);
+      narrativeTimer=setInterval(()=>{try{maintain();narrativeError=false;}catch{narrativeError=true;}},5000);
+      narrativeTimer.unref?.();
+      activate();
+    }else if(index)indexer?.start();
+    function embeddingAdmin({op,...values}){
+      if(!nativeNarrative)throw Error('请先启用原生记忆');
+      switch(op){
+        case 'status':break;
+        case 'saveConfig':embeddingHub.saveConfig(values);activate();break;
+        case 'pause':indexer.pause();break;
+        case 'resume':indexer.resume();activate();break;
+        case 'retryFailed':indexer.retryFailed();break;
+        case 'rebuild':activate(true);break;
+        case 'purgeSpace':indexer.purgeSpace(values.modelSpace);break;
+        default:throw Error('无效索引操作');
+      }
+      const cleanupJobs={pending:0,failed:0};
+      for(const r of store.journal.prepare("SELECT status,count(*) n FROM cleanup_jobs WHERE status!='done' GROUP BY status").all())cleanupJobs[r.status]=r.n;
+      return {ok:true,...embeddingHub.publicStatus(),paused:indexer.paused,index:indexer.progress(),cleanupJobs};
+    }
     let stopping;
     return {
-      directory,store,growth,embedding,retrieval,indexer,identity,policy,dialogue,
+      directory,store,growth,groupLexicon,embedding,embeddingHub,embeddingAdmin,retrieval,identity,policy,dialogue,narrative,
+      get indexer(){return nativeNarrative&&!store.semanticIndexEnabled?undefined:indexer;},
+      runCleanupJobs:options=>store.runCleanupJobs(options),
+      async pauseMaintenance(){maintenancePaused=true;await indexer?.stop();await indexer?.idle();await store.segments?.decay;drain();},
+      resumeMaintenance(){
+        maintenancePaused=false;
+        if(nativeNarrative)activate();
+        else if(store.semanticIndexEnabled)indexer?.start();
+      },
       ...(narrative?{narrativeState:()=>({mode:'narrative',state:narrativeError?'error':'ready'}),
         reviewNarrative:options=>retrieval.review(options),forgetNarrative:id=>retrieval.forget(id)}:{}),
       setInvalidationListener(listener){invalidate=listener;},
@@ -175,6 +265,7 @@ export async function openMemoryEngine({directory, config, embeddingService, pro
         const updatedSharing=normalizeMemorySharing(next.memorySharing);
         const talkChanged=JSON.stringify(updated)!==JSON.stringify(crossTalk);
         const sharingChanged=JSON.stringify(updatedSharing)!==JSON.stringify(memorySharing);
+        identity.reconcileWechatOwners(next.accountId ?? config.accountId, next.peers);
         crossTalk=updated;
         memorySharing=updatedSharing;
         reconcilePolicyState(updated, updatedSharing, {
@@ -185,8 +276,9 @@ export async function openMemoryEngine({directory, config, embeddingService, pro
       },
       stop(){
         stopping??=(async()=>{
+          engineAbort.abort();
           clearInterval(narrativeTimer);
-          try{retrieval.flush?.();await indexer?.stop();}finally{try{store.close();}finally{writer.close();}}
+          try{retrieval.flush?.();await indexer?.stop();await indexer?.idle();await store.segments?.decay;drain();}finally{try{store.close();}finally{writer.close();}}
         })();
         return stopping;
       }

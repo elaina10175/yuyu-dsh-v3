@@ -7,13 +7,15 @@ import { normalizeLocalFilter } from '../harness/wake-filter.js';
 import { normalizeClosureConfig } from '../harness/conversation-closure.js';
 import { normalizeGroupObserver } from '../harness/group-observer.js';
 import { DEFAULT_MEMORY_SHARING, normalizeMemorySharing } from '../core/policy.js';
+import { DEFAULT_LOW_POWER, normalizeLowPowerConfig } from './low-power.js';
+import { DEFAULT_LOCAL_LLM, normalizeLocalLlmConfig } from './local-llm.js';
 
 export const DEFAULT_PRIVATE_CHAT = Object.freeze({
   toolReplies: true,
 });
 
 export const DEFAULT_WEB_SEARCH = Object.freeze({
-  enabled: true, allowPrivate: true, allowGroup: true,
+  enabled: true, allowPrivate: true, allowGroup: true, allowLinkRead: true, geminiNativeSearch: true,
   maxCallsPerTurn: 1, maxResultChars: 1600, timeoutMs: 12000,
 });
 export const DEFAULT_BILI_BRIDGE = Object.freeze({
@@ -26,6 +28,7 @@ export const DEFAULT_BILI_BRIDGE = Object.freeze({
 });
 export const DEFAULT_PROACTIVE = Object.freeze({
   threadFollowupEnabled: false,
+  topicSelectorEnabled: false,
   enabled: true, paused: false, ownerOutreachEnabled: true, quietStart: '23:30', quietEnd: '08:30',
   dailyOwnerCap: 2, minIdleMinutes: 90, maxUnansweredStreak: 2, groupDailyShareCap: 1,
   morningGreetingEnabled: true, morningGreetingTime: '08:30', eveningGreetingEnabled: true, eveningGreetingTime: '23:00',
@@ -82,7 +85,7 @@ const GROUP_CHAT_KEYS = [
   'maxRepliesPerMinute', 'maxRepliesPerTenMinutes', 'maxRepliesPerHour',
   'silentMinutes', 'masterAlwaysReply', 'requireAt', 'questionMarkGuard',
   'coldReplyPer10Min', 'engagedQuota', 'globalRepliesPerMinute', 'maxBubbles',
-  'lifeState', 'wakeJudge',
+  'lifeState', 'moodEnabled', 'wakeJudge',
 ];
 const SESSION_ROTATION_KEYS = ['enabled', 'maxTurns', 'maxChars', 'summaryEvery', 'maxContextTokens'];
 const TOOL_PRUNE_KEYS = ['enabled'];
@@ -145,13 +148,14 @@ export function applyCapabilityConfig(config, values) {
   if (!values || typeof values !== 'object' || Array.isArray(values)) throw new Error('配置内容无效');
   const allowedTop = [
     'mediaEnabled', 'discovery', 'vision', 'groupChat', 'groupObserver', 'crossTalk', 'memorySharing', 'sessionRotation',
-    'toolPrune', 'memoryGrowthEnabled', 'privateChat', 'groupPolicy', 'localFilter', 'closure', 'webSearch', 'biliBridge', 'proactive',
+    'toolPrune', 'memoryGrowthEnabled', 'memoryGrowthToolsEnabled', 'privateChat', 'groupPolicy', 'localFilter', 'closure', 'webSearch', 'biliBridge', 'proactive', 'lowPower', 'localLlm',
     ...EPISODE_KEYS, ...GROUP_MEMORY_KEYS,
   ];
   for (const key of Object.keys(values)) {
     if (!allowedTop.includes(key)) throw new Error(`不接受修改 ${key}`);
   }
   if (values.memoryGrowthEnabled !== undefined && typeof values.memoryGrowthEnabled !== 'boolean') throw new Error('成长记事开关必须是布尔值');
+  if (values.memoryGrowthToolsEnabled !== undefined && typeof values.memoryGrowthToolsEnabled !== 'boolean') throw new Error('实时成长工具开关必须是布尔值');
   if (values.memoryAutoEpisode !== undefined && typeof values.memoryAutoEpisode !== 'boolean') throw new Error('自动经历开关必须是布尔值');
   if (values.memoryEpisodeIdleMinutes !== undefined) {
     const minutes = Number(values.memoryEpisodeIdleMinutes);
@@ -206,6 +210,10 @@ export function applyCapabilityConfig(config, values) {
     }
     const current = normalizeGroupChat(config.groupChat);
     const submitted = values.groupChat.wakeJudge;
+    // Keep nested defaults and bounds (including maxAutonomousAgeSec) in normalizeGroupChat.
+    if (submitted !== undefined && (!submitted || typeof submitted !== 'object' || Array.isArray(submitted))) {
+      throw new Error('groupChat.wakeJudge 必须是对象');
+    }
     groupChat = normalizeGroupChat({
       ...current,
       ...values.groupChat,
@@ -262,6 +270,8 @@ export function applyCapabilityConfig(config, values) {
     ...(values.webSearch !== undefined ? { webSearch: normalizeWebSearchConfig({ ...config.webSearch, ...values.webSearch }) } : {}),
     ...(values.biliBridge !== undefined ? { biliBridge: normalizeBiliBridgeConfig({ ...config.biliBridge, ...values.biliBridge }) } : {}),
     ...(values.proactive !== undefined ? { proactive: normalizeProactiveConfig({ ...config.proactive, ...values.proactive }) } : {}),
+    ...(values.lowPower !== undefined ? { lowPower: normalizeLowPowerConfig({ ...(config.lowPower ?? {}), ...values.lowPower }) } : {}),
+    ...(values.localLlm !== undefined ? { localLlm: normalizeLocalLlmConfig({ ...(config.localLlm ?? {}), ...values.localLlm }) } : {}),
     ...(values.privateChat !== undefined
       ? { privateChat: normalizePrivateChatConfig({ ...(config.privateChat ?? {}), ...values.privateChat }) }
       : {}),
@@ -280,6 +290,7 @@ export function applyCapabilityConfig(config, values) {
     ...(values.memoryAutoEpisode !== undefined ? { memoryAutoEpisode: values.memoryAutoEpisode } : {}),
     ...(values.memoryEpisodeIdleMinutes !== undefined ? { memoryEpisodeIdleMinutes: values.memoryEpisodeIdleMinutes } : {}),
     ...(values.memoryGrowthEnabled !== undefined ? { memoryGrowthEnabled: values.memoryGrowthEnabled } : {}),
+    ...(values.memoryGrowthToolsEnabled !== undefined ? { memoryGrowthToolsEnabled: values.memoryGrowthToolsEnabled } : {}),
     ...Object.fromEntries(GROUP_MEMORY_KEYS.filter(key => values[key] !== undefined).map(key => [key, values[key]])),
   };
 
@@ -287,9 +298,15 @@ export function applyCapabilityConfig(config, values) {
 }
 
 export function validateBridgeConfig(config) {
+  for (const [key, min] of [['inboundCoalesceMs', 0], ['inboundCoalesceMaxWaitMs', 1]]) {
+    if (config[key] !== undefined && (!Number.isInteger(config[key]) || config[key] < min || config[key] > 2_147_483_647)) {
+      throw new Error(`${key} 必须是 ${min}—2147483647 之间的整数毫秒值`);
+    }
+  }
   if (config.memoryEnabled !== undefined && typeof config.memoryEnabled !== 'boolean') throw new Error('memoryEnabled 必须是布尔值');
   if (config.memoryAutoEpisode !== undefined && typeof config.memoryAutoEpisode !== 'boolean') throw new Error('memoryAutoEpisode 必须是布尔值');
   if (config.memoryGrowthEnabled !== undefined && typeof config.memoryGrowthEnabled !== 'boolean') throw new Error('memoryGrowthEnabled 必须是布尔值');
+  if (config.memoryGrowthToolsEnabled !== undefined && typeof config.memoryGrowthToolsEnabled !== 'boolean') throw new Error('memoryGrowthToolsEnabled 必须是布尔值');
   if (config.memoryEpisodeIdleMinutes !== undefined && (!Number.isInteger(config.memoryEpisodeIdleMinutes) || config.memoryEpisodeIdleMinutes < 1 || config.memoryEpisodeIdleMinutes > 60)) {
     throw new Error('memoryEpisodeIdleMinutes 必须在 1—60 之间');
   }
@@ -327,6 +344,8 @@ export function validateBridgeConfig(config) {
   if (config.webSearch !== undefined) normalizeWebSearchConfig(config.webSearch);
   const biliBridge = config.biliBridge === undefined ? undefined : normalizeBiliBridgeConfig(config.biliBridge);
   if (config.proactive !== undefined) normalizeProactiveConfig(config.proactive);
+  if (config.lowPower !== undefined) normalizeLowPowerConfig(config.lowPower);
+  if (config.localLlm !== undefined) normalizeLocalLlmConfig(config.localLlm);
   if (config.groupPolicy !== undefined) normalizeGroupPolicy(config.groupPolicy);
   if (config.localFilter !== undefined) normalizeLocalFilter(config.localFilter);
   if (config.closure !== undefined) normalizeClosureConfig(config.closure);
@@ -341,7 +360,7 @@ export function validateBridgeConfig(config) {
   }
 
   if (config.version !== 1 || config.mode !== 'test-private') throw new Error('需要明确的微信测试配置');
-  if (config.memoryBackend !== undefined && !['legacy', 'surfcore'].includes(config.memoryBackend)) throw new Error('未知羽羽记忆服务');
+  if (config.memoryBackend !== undefined && !['legacy', 'surfcore', 'native'].includes(config.memoryBackend)) throw new Error('未知羽羽记忆服务');
   if (!Array.isArray(config.peers) || config.peers.length > 20) throw new Error('私聊配置必须是 0—20 条');
   for (const key of ['accountId', 'generation', 'pythonPath', 'dbRoot', 'accountDirectory', 'keysFile']) {
     if (typeof config[key] !== 'string' || !config[key]) throw new Error('缺少 transport 配置：' + key);
@@ -398,4 +417,4 @@ export function validateBridgeConfig(config) {
   return biliBridge === undefined ? config : { ...config, biliBridge };
 }
 
-export { normalizeGroupChat, normalizeGroupObserver, normalizeSessionRotation, normalizeGroupPolicy, normalizeLocalFilter, normalizeClosureConfig, normalizeMemorySharing, DEFAULT_MEMORY_SHARING };
+export { normalizeGroupChat, normalizeGroupObserver, normalizeSessionRotation, normalizeGroupPolicy, normalizeLocalFilter, normalizeClosureConfig, normalizeMemorySharing, DEFAULT_MEMORY_SHARING, DEFAULT_LOW_POWER, normalizeLowPowerConfig, DEFAULT_LOCAL_LLM, normalizeLocalLlmConfig };

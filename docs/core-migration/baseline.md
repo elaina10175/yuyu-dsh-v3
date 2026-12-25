@@ -11,7 +11,7 @@
 
 ## 备份与恢复
 
-私有备份位置为 `<DSH_HOME>/yuyu-v3/backups/<backup-timestamp>`。Windows ACL 仅授予当前用户和系统。该目录包含 dev.80、dev.82 包、源码工作副本、设置、角色及四库，`private-manifest.json` 记录每个文件的 SHA-256。完整运行库和配置只在本机私有备份中保存。
+私有备份位置为 `<local-dsh-home>/yuyu-v3/backups/core-p0-sample`。Windows ACL 仅授予当前用户和系统。该目录包含 dev.80、dev.82 包、源码工作副本、设置、角色及四库，`private-manifest.json` 记录每个文件的 SHA-256。完整运行库和配置只在本机私有备份中保存。
 
 1. 恢复演练先复制到空目录，使用清单比对 SHA-256，逐库执行 `PRAGMA integrity_check`，比对状态计数和两个库的 `meta.journal_id`。本次演练通过。
 2. 生产回退优先恢复插件包。关闭相应适配器并等待 Core 退出后，保存当前四库、设置和最新撤销日志。核对 dev.80 包哈希，在目标 profile 安装完整包，再重启 DSH 进程加载该版本。

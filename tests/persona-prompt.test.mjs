@@ -73,7 +73,7 @@ test('本地回退人设是完整的新版七段，无占位符且不再叠加�
   const voice = readFileSync(new URL('../persona/voice.md', import.meta.url), 'utf8').trim();
   assert.equal(voice, '', '旧版说话规则应清空，避免和正文格式铁律冲突');
   const style = JSON.parse(readFileSync(new URL('../persona/style.json', import.meta.url), 'utf8'));
-  assert.deepEqual(style, { emojiLevel: '关', privateMaxChars: 180, groupMaxChars: 100 });
+  assert.deepEqual(style, { emojiLevel: '关', privateMaxChars: 100, groupMaxChars: 60 });
 });
 
 test('旧字符串签名仍可用，缺文件时不会挂空段落', () => {

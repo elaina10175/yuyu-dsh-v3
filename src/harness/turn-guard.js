@@ -6,7 +6,7 @@ export const DEFAULT_TURN_GUARD = Object.freeze({
 });
 
 // 预期内的业务引导/拒绝（例如「还在问问题不能直接收尾」或「请稍后」）：不应计入连续崩溃故障。
-const EXPECTED_REJECTION_RE = /(提问|求助|不能直接收尾|请先|已有结论|未启用|未开启|尚未|无效|须为|请提供|不能为空|不支持|不允许|不在|超过|cooldown|open-question)/iu;
+const EXPECTED_REJECTION_RE = /(提问|求助|不能直接收尾|请先|已有结论|未启用|未开启|尚未|无效|须为|请提供|不能为空|不支持|不允许|不在|超过|cooldown|open-question|proactive-wake-must-reply|master-reply-required|closure-disabled|direct-mention-refused)/iu;
 
 export function isExpectedToolError(message) {
   return EXPECTED_REJECTION_RE.test(String(message ?? ''));

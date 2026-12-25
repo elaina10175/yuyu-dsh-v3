@@ -13,7 +13,6 @@
           - id: yuyu-v3-agent
             name: '@yvyv/dsh-plugin-yuyu/agent'
             config:
-              compressionOwner: billion-context
               privateConversation: true
     - id: preset-yuyu-v3-group-test
       name: '@deepseek-ai/dsh-agent-preset'

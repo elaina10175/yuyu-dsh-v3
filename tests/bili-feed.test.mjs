@@ -53,13 +53,13 @@ test('refresh merges fixed public ledgers and API notes, filters sensitive mater
   await writeJson(path.join(d.accountDir, 'credentials.json'), { sessdata: 'fixture-token', bili_jct: 'fixture-csrf', buvid3: 'fixture-browser' });
   await fs.writeFile(path.join(d.stateDir, 'whale-diary.md'), [
     '# 合成见闻', '## 2026-01-07', `### [纸飞机动画](https://www.bilibili.com/video/${videoC})`, '感想：虚构昵称喜欢这个场景。', '引用：蓝色机翼',
-    '### 明星绯闻', '不可入库', '### 公开滑冰', '理由：陌生人推给我',
+    '### 私信记录', '不可入库', '### 公开滑冰', '理由：wxid_secret123 推给我',
   ].join('\n'));
   await writeJson(path.join(d.stateDir, 'scores.json'), { [videoA]: { score: 9, date: '2026-01-08', reason: '像素画转场' } });
   await writeJson(path.join(d.accountDir, 'scores.json'), [{ title: '不得覆盖角色评分' }]);
   await writeJson(path.join(d.accountDir, 'favorites.json'), { items: [
-    { bvid: videoB, date: '2026-01-06', note: '合成乐曲' }, { title: '政治选举声音剪辑' }, { title: '群友聊天记录' },
-    { title: 'DEBUG 运行日志' }, { title: '仅自己可见的星空', shareable: false }, { title: '标注了 DM 的视频' },
+    { bvid: videoB, date: '2026-01-06', note: '合成乐曲' }, { title: '私聊语音片段' }, { title: '群友聊天记录' },
+    { title: 'Traceback 崩溃报告' }, { title: '仅自己可见的星空', shareable: false }, { title: '标注了 dm-inbox 的视频' },
   ] });
   await writeJson(path.join(d.accountDir, 'quota.json'), { used: 17, publicNotes: [
     { title: '合成观影回顾', public: true, date: '2026-01-05' }, { title: '合成内部计数' },
@@ -118,7 +118,7 @@ test('refresh merges fixed public ledgers and API notes, filters sensitive mater
   assert.deepEqual(Object.keys(snapshot.entries[0]).sort(), [
     'id', 'type', 'title', 'bvid', 'url', 'pic', 'text', 'quote', 'reason', 'anecdote', 'score', 'favorite', 'date', 'at', 'priority', 'shareable',
   ].sort());
-  assert.doesNotMatch(raw, /虚构昵称|fixture-token|synthetic-file-marker|不得覆盖|绯闻|陌生人|政治|聊天记录|DEBUG|仅自己可见|隐藏星图|转发星图|内部计数|旧缓存/u);
+  assert.doesNotMatch(raw, /虚构昵称|fixture-token|synthetic-file-marker|不得覆盖|私信|wxid_secret|私聊|聊天记录|Traceback|仅自己可见|隐藏星图|转发星图|内部计数|旧缓存/u);
   assert.match(snapshot.entries.find(entry => entry.bvid === videoA).pic, /\/fixture\.jpg$/u);
   const recent = await feed.readNotes({ limit: 2 });
   assert.equal(recent.totalCount, 5);
@@ -149,7 +149,7 @@ test('missing credentials avoid network, and disk snapshots are rechecked for bl
   assert.equal((await api.fetchVideoInfo('invalid')).ok, false);
   await writeJson(d.memory, { generatedAt: new Date(timestamp).toISOString(), entries: [
     { type: 'diary', title: '合成昵称的公开笔记', shareable: true }, { type: 'diary', title: '合成私有标记', shareable: false },
-    { type: 'diary', title: '候鸟', anecdote: '收件 / 额度', shareable: true }, { type: 'dynamic', title: '合成限制记录', visibility: 'followers' },
+    { type: 'diary', title: '候鸟', anecdote: '私聊备份', shareable: true }, { type: 'dynamic', title: '合成限制记录', visibility: 'followers' },
   ] });
   await writeJson(path.join(d.accountDir, 'scores.json'), { [videoA]: 9 });
   await writeJson(path.join(d.accountDir, 'bili-dynamics-cache.json'), { items: [{ title: '无凭据也能读的公开动态' }] });
@@ -307,7 +307,9 @@ test('regular private and group turn bodies contain zero Bilibili observations e
 
 test('management Bilibili status and forced refresh validate the exact operation before dispatch', async t => {
   const d = await directories(t);
-  await writeJson(path.join(d.stateDir, 'favorites.json'), [{ title: '合成收藏' }]);
+  const nativeStateDir = path.join(d.home, 'yuyu-v3', 'ext-data', 'bilibili', 'state');
+  await fs.mkdir(nativeStateDir, { recursive: true });
+  await writeJson(path.join(nativeStateDir, 'favorites.json'), [{ title: '合成收藏' }]);
   let facade;
   const cleanups = [];
   const teardown = async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); };
@@ -319,6 +321,7 @@ test('management Bilibili status and forced refresh validate the exact operation
     provide: (name, value) => { if (name === 'yuyu') facade = value; },
     get: () => null, on: () => {},
   });
+  await facade.extensionsAdmin('enable', { id: 'bilibili' });
   const admin = t.mock.fn(facade.biliAdmin);
   const server = createServer(managementHandler({ biliAdmin: admin }));
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));

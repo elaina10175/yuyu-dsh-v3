@@ -1,12 +1,24 @@
 import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
+import { captureStreamUsage } from '../host/token-usage.js';
 
+import { WORK_MEMORY_NATIVE } from '../memory/work-store.js';
+export { WORK_MEMORY_NATIVE };
+const pending = new Map();
+export async function whenWorkArchiveIdle(memory) {
+  for (;;) {
+    const tasks = [...pending].filter(([,store]) => !memory || store === memory).map(([task]) => task);
+    if (!tasks.length) return;
+    await Promise.allSettled(tasks);
+  }
+}
+export const workMemory = ctx => ctx.get(WORK_MEMORY_NATIVE) ?? (ctx.get?.('yuyu')?.migrationStatus?.()?.memoryBackend === 'native' ? null : ctx.get(WORK_MEMORY));
 export const WORK_PRESET = 'yuyu-work';
 export const WORK_MEMORY = 'surfcore.yuyu.work-memory.v1';
 export const name = 'yuyu-work-archive';
 export const inject = ['llm', 'sessionProjections'];
 
-const optOut = /(?:不要|别|不用|无需|请勿|禁止)\s*(?:再\s*|把[^\n。！？]{0,20}?)?(?:记|存|归档|留存|写入)|不[想用要]?进记忆/u;
+const optOut = /(?:(?:这轮|本轮|这次|这条|刚才|这个|今天)?(?:不要|别|不用|无需|请勿|禁止)\s*(?:再\s*)?(?:记进|存进|写入|留存到|归档到)(?:工作)?(?:记忆|摘要|笔记|档案)|(?:这轮|本轮|这次)(?:不要|别|不用|无需|请勿)(?:再\s*)?(?:记|存|归档)|(?:不要|别|不用|无需|请勿)(?:再\s*)?把(?:这轮|本轮|这次|刚才|这段|这个对话)[^\n。！？]{0,12}(?:记|存|归档|写入)|不[想用要]?进(?:工作)?记忆)/u;
 const explicit = /记下|记住|(?:保存|归档)(?:这次工作|这个决定|这条结论)|(?:写|存)进(?:工作)?记忆/u;
 const states = new WeakMap();
 
@@ -57,18 +69,25 @@ function workInput(session, end, memory) {
   };
 }
 
-async function extract(llm, route, sessionId, input, signal) {
+async function extract(ctx, route, sessionId, input, signal) {
   let text = '';
   let completed = false;
-  for await (const chunk of llm.stream({
-    provider: route.provider, model: route.model, sessionId, purpose: 'compaction', maxTokens: 1800, signal,
-    messages: [
-      { role: 'system', content: [{ type: 'text', text: instructions }] },
-      { role: 'user', content: [{ type: 'text', text: JSON.stringify(input) }] },
-    ],
-  })) {
-    if (chunk.type === 'text-delta') text += chunk.text;
-    if (chunk.type === 'finish') completed = chunk.reason?.kind === 'stop';
+  const meter = captureStreamUsage(ctx, route);
+  try {
+    for await (const chunk of ctx.llm.stream({
+      provider: route.provider, model: route.model, sessionId, purpose: 'compaction', maxTokens: 1800, signal,
+      messages: [
+        { role: 'system', content: [{ type: 'text', text: instructions }] },
+        { role: 'user', content: [{ type: 'text', text: JSON.stringify(input) }] },
+      ],
+    })) {
+      signal.throwIfAborted();
+      meter.observe(chunk);
+      if (chunk.type === 'text-delta') text += chunk.text;
+      if (chunk.type === 'finish') completed = chunk.reason?.kind === 'stop';
+    }
+  } finally {
+    if (!signal.aborted) meter.record();
   }
   if (!completed) throw new Error('工作记忆摘要未正常完成');
   const summary = JSON.parse(text.trim().replace(/^```(?:json)?\s*|\s*```$/gi, ''));
@@ -83,10 +102,10 @@ export function apply(ctx) {
   ctx.on('session/event', (session, end) => {
     if (end.type !== 'turn/end' || end.data.reason?.kind !== 'completed' ||
         ctx.sessionProjections.stateOf(session, 'agentPreset') !== WORK_PRESET) return;
-    const memory = ctx.get(WORK_MEMORY);
+    const memory = workMemory(ctx);
     const route = session.requestHeader()?.config;
     const project = workProject(session);
-    if (!memory || !route?.provider || !route?.model || !project) return;
+    if (lifetime.signal.aborted || !memory || memory.blocked || !route?.provider || !route?.model || !project) return;
     const input = workInput(session, end, memory);
     if (!input?.user || !input.answer) return;
     const state = { status: 'pending' };
@@ -96,18 +115,29 @@ export function apply(ctx) {
       ctx.logger.warn('羽羽工作记忆整理队列已满，本轮未归档');
       return;
     }
+    // 在入队时固定门禁信号，备份结束后也不能复活旧任务。
+    const gate = memory.archiveSignal;
+    const blocked = () => lifetime.signal.aborted || gate?.aborted || memory.blocked;
     queued++;
     queue = queue.then(async () => {
-      if (lifetime.signal.aborted) return;
-      const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(45000)]);
-      const summary = await extract(ctx.llm, route, session.id, input, signal);
-      if (lifetime.signal.aborted) return;
-      if (summary) memory.save({ project, sessionId: session.id, turn: end.data.turn, endedAt: end.time, summary });
+      if (blocked()) { state.status = 'cancelled'; return; }
+      const signal = AbortSignal.any([lifetime.signal, gate, AbortSignal.timeout(45000)].filter(Boolean));
+      const { promise, resolve } = Promise.withResolvers();
+      signal.addEventListener('abort', resolve, { once: true });
+      let summary;
+      try {
+        summary = await Promise.race([extract(ctx, route, session.id, input, signal), promise]);
+      } finally { signal.removeEventListener('abort', resolve); }
+      if (blocked()) { state.status = 'cancelled'; return; }
+      signal.throwIfAborted();
+      if (summary) await memory.save({ project, sessionId: session.id, turn: end.data.turn, endedAt: end.time, summary });
       state.status = summary ? 'saved' : 'empty';
     }).catch(() => {
-      if (lifetime.signal.aborted) return;
+      if (blocked()) { state.status = 'cancelled'; return; }
       state.status = 'failed';
       ctx.logger.warn('羽羽工作记忆整理或写入失败，本轮未归档');
-    }).finally(() => { queued--; });
+    }).finally(() => { queued--; pending.delete(task); });
+    const task = queue;
+    pending.set(task, memory);
   });
 }

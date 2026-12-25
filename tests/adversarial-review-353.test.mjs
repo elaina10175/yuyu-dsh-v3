@@ -248,7 +248,7 @@ test('P1-4/P2-2: 第三人称摘要正常写入、亲属与 ASCII 引号转述�
   const turn = (id, text) => ({
     scope,
     principal: { senderId: 'owner' },
-    event: { eventId: id, chatType: 'private', chatId: 'owner', senderId: 'owner', sentAt: at, text },
+    event: { eventId: id, kind: 'text', chatType: 'private', chatId: 'owner', senderId: 'owner', sentAt: at, text },
   });
 
   // 通用 topic 下的两个不同中性显式事实不应互相覆盖
@@ -356,7 +356,7 @@ test('P1-6/P2-1/P2-2: ownerPendingKind 拦截 thread-followup 并发、改期后
   const longText = '明天下午要参加一个超级重要而且准备了很久的专业课公开试讲演练活动';
   growth.observe({
     scope, principal: { senderId: 'owner' },
-    event: { eventId: 'wxdb:long', chatType: 'private', chatId: 'owner', senderId: 'owner', sentAt: gat, text: '我' + longText },
+    event: { eventId: 'wxdb:long', kind: 'text', chatType: 'private', chatId: 'owner', senderId: 'owner', sentAt: gat, text: '我' + longText },
   }, { kind: 'thread', topic: 'longlesson', quote: '我' + longText, text: longText });
   gat += 2 * DAY_MS;
   const deps = [];

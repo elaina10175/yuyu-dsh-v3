@@ -73,7 +73,7 @@ test('the outer tool guard denies inherited and internal tools during proactive 
     ctx.yuyu.isProactiveTurn = id => id === 'fixture-proactive';
     applyAgent(ctx);
   } });
-  for (const name of ['yuyu_web_search', 'yuyu_bili_read', 'memory_search', 'growth_search',
+  for (const name of ['yuyu_web_search', 'yuyu_read_link', 'yuyu_bili_read', 'memory_search', 'growth_search',
     'yuyu_private_send', 'yuyu_group_send', 'decompress', 'synthetic_inherited_tool']) {
     assert.match(f.guard(name, 'fixture-proactive'), /主动触发.*禁止调用工具.*\[SKIP\]/u);
   }
@@ -89,11 +89,11 @@ test('agent isolates inherited and late MCP tools in both schemas and execution'
     for (const name of [MCP_SEARCH, fetch, 'run_code', ...COMPRESSION_TOOLS]) ctx.tools.register({ name, ...execution });
     applyAgent(ctx, { compressionOwner: 'billion-context' });
   } });
-  assert.deepEqual(f.ctx.tools.schemas().map(tool => tool.name).sort(), [...COMPRESSION_TOOLS, 'yuyu_web_search'].sort());
+  assert.deepEqual(f.ctx.tools.schemas().map(tool => tool.name).sort(), [...COMPRESSION_TOOLS, 'yuyu_read_link', 'yuyu_web_search'].sort());
   f.ctx.tools.register({ name: late, ...execution });
   f.change();
   f.change();
-  assert.deepEqual(f.ctx.tools.schemas().map(tool => tool.name).sort(), [...COMPRESSION_TOOLS, 'yuyu_web_search'].sort());
+  assert.deepEqual(f.ctx.tools.schemas().map(tool => tool.name).sort(), [...COMPRESSION_TOOLS, 'yuyu_read_link', 'yuyu_web_search'].sort());
   for (const name of [MCP_SEARCH, fetch, late, 'run_code']) assert.match(f.guard(name), /工具/u);
   assert.equal(f.guard('yuyu_web_search'), undefined);
   assert.equal((await f.call('fixture query')).ok, true);

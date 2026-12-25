@@ -122,14 +122,75 @@ export function threadPhase(row, now) {
   return now < row.followup_until && row.last_followup_at == null ? 'followup' : 'past';
 }
 
-export function threadPhaseLabel(row, now, allowFollowup) {
+// Display only. Never feed an inferred end back into scheduling or expiry.
+const CLOCK = /(?<!\d)(凌晨|清晨|早上|早晨|上午|中午|下午|傍晚|晚上|夜里)?\s*(\d{1,2}:\d{2}|(?:\d{1,2}|[零〇一二两三四五六七八九十]{1,3})\s*[点时](?:半|(?:\d{1,2}|[零〇一二两三四五六七八九十]{1,3})分)?)(?![\d:])/gu;
+
+function plannedEndAt(row, evidence) {
+  const day = threadEventDay(row);
+  const quotes = [...evidence];
+  if (row.quote && !quotes.some(item => item.quote === row.quote)) quotes.push({ quote: row.quote });
+  let end = null;
+  for (const {quote, at, event_id} of quotes) {
+    const sample = String(quote ?? '').normalize('NFKC');
+    const dates = [...sample.matchAll(DATE)];
+    const clocks = [...sample.matchAll(CLOCK)];
+    if (!clocks.length) continue;
+    if (dates.length > 1 || clocks.length > 2 || UNCERTAIN.test(sample) ||
+        /跨天|跨日|次日|翌日|隔天|第二天|通宵|[?？]/u.test(sample)) return null;
+    const date = dates[0];
+    if (date) {
+      if (date.index > clocks[0].index) return null;
+      // Relative dates refer to the original utterance, never to the rendering date.
+      const anchor = at ?? (day - (RELATIVE[date[4]] ?? 0) * DAY);
+      const timing = parseThreadTiming(date[0], anchor);
+      if (!timing) return null;
+      if (threadEventDay(timing) !== day) {
+        // A previous occasion may still be attached to this thread after a reschedule.
+        if (event_id && event_id !== row.event_id && quote !== row.quote && at != null) continue;
+        return null;
+      }
+    }
+    const [first, last] = clocks;
+    const period = first[1] ?? (date?.[0].endsWith('晚') ? '晚上' : '');
+    const clock = part => {
+      // Do not turn a next-morning 08:30 into 20:30 by inheriting 今晚.
+      const inherited = part === last && (/^\d{2}:/u.test(part[2]) || Number.parseInt(first[2], 10) > 12) ? '' : period;
+      return parseThreadTiming('今天' + (part[1] ?? inherited) + part[2].replace(/\s/gu, ''), day);
+    };
+    const start = clock(first);
+    if (start?.time_precision !== 'exact' || start.event_at !== row.event_at) return null;
+    if (!last) {
+      if (isThreadReschedule(sample) || /(?:到|至|[-–—~～])/u.test(sample.slice(first.index + first[0].length))) return null;
+      continue;
+    }
+    if (!/^\s*(?:到|至|[-–—~～])\s*$/u.test(sample.slice(first.index + first[0].length, last.index))) return null;
+    const finish = clock(last);
+    if (finish?.time_precision !== 'exact' || finish.event_at <= row.event_at ||
+        (end != null && finish.event_at !== end)) return null;
+    end = finish.event_at;
+  }
+  return end;
+}
+
+export function threadPhaseLabel(row, now, allowFollowup, evidence = []) {
   const phase = threadPhase(row, now);
   if (!phase) return '';
   const iso = new Date(row.event_at + OFFSET).toISOString();
   const date = iso.slice(5, 10).replace('-', '/');
   const period = row.time_precision === 'exact' ? ` ${iso.slice(11, 16)}` : LABEL[row.time_precision] ?? '';
   const when = date + period;
+  const ask = '；仅聊到相关话题时可顺口问一次结果，急事先处理';
+  if (row.time_precision === 'exact') {
+    const end = plannedEndAt(row, evidence);
+    if (end != null) {
+      const range = when + '–' + new Date(end + OFFSET).toISOString().slice(11, 16);
+      if (now < row.event_at) return `准备中，${range}，可聊准备，先不问结果`;
+      if (now < end) return `计划时段内（${range}），先不问结果`;
+      return `${range} 计划时段已过，结果未知` + (allowFollowup && phase !== 'past' && row.last_followup_at == null ? ask : '');
+    }
+    if (now >= row.event_at) return `已到计划开始时间，结束未知（${when}）` + (phase === 'followup' && allowFollowup ? ask : '');
+  }
   if (phase === 'preparing') return `准备中，${when}，可聊准备，先不问结果`;
-  if (phase === 'followup' && allowFollowup) return `${when}已过，结果未知；仅聊到相关话题时可顺口问一次结果，急事先处理`;
+  if (phase === 'followup' && allowFollowup) return `${when}已过，结果未知` + ask;
   return `${when}已过`;
 }

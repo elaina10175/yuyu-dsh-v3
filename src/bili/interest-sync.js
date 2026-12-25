@@ -10,7 +10,7 @@ export const INTERESTS_END = '<!-- YUYU-WECHAT-INTERESTS-END -->';
 
 const PRIVATE = /私聊|私信|群聊|群友|告诉我|跟我说|对我说|说过|发来|微信|桌宠|主人|某人|同事|家人|住址|密码|银行卡|身份证|手机号|电话|公司名|真实姓名|凭据|验证码|口令|密钥|令牌|wxid_|@chatroom|["'“”‘’「」『』`]/iu;
 export const PRIVATE_LOCATOR = /\p{Nd}{5,}|[\w.%+-]+@[\p{L}\p{N}-]+|(?:\b[a-z][a-z\d+.-]*:\/\/|www\.)|[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)*\.(?:[a-z]{2,63}|xn--[a-z\d-]+|[\p{Script=Han}]{2,})(?![\p{L}\p{N}-])|[a-z]:[\\/]|[\\/]/iu;
-const TOPIC = /^[\p{L}\p{M}\p{N} +#&·-]+$/u;
+const TOPIC = /^[\p{L}\p{M}\p{N} +#&·._-]+$/u;
 const PREFERENCE = /^(?:(?:最近|近期|平时|以前|一直|目前|现在|这几天|这段时间|今天|昨晚|昨天|上周|上个月|(?:在|去过)[\p{L}\p{N} ]{1,16}[，,])\s*[，,]?\s*)*(?:(?:我|他|她|TA|对方|用户|此人)\s*)?(?:(?:最近|近期|平时|一直|目前|现在|很|特别|比较|最|也)\s*)*(?:喜欢|爱看|常玩|在追|关注|入坑|沉迷|想看|爱听|研究)\s*(.+?)[。.!！]?$/iu;
 const PERSONAL_CLAUSE = /我(?:家|的|们|在|和)|[他她](?:家|的|们)|[和跟陪带][我他她]|当时|那天|的时候|因为|所以|一起|独自|一个人|上次|昨天|今天|昨晚|每次|每周|周[一二三四五六日末]|下班后|放学后|然后|之后|发现|遇到|买了|看了|去了|去过|住在|叫作|叫做|但是|不过/u;
 const SYNC_ERROR = 'B 站公开兴趣同步未完成';
@@ -53,7 +53,7 @@ function publicTopic(value, names) {
   if (typeof value !== 'string' || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value)) return null;
   const topic = clean(value);
   const size = Array.from(topic).length;
-  return size >= 2 && size <= 40 && /\p{L}/u.test(topic) && !/\p{N}/u.test(topic) && TOPIC.test(topic) && !PREFERENCE.test(topic) &&
+  return size >= 2 && size <= 40 && /\p{L}/u.test(topic) && TOPIC.test(topic) && !PREFERENCE.test(topic) &&
     !PERSONAL_CLAUSE.test(topic) && isPublicText(topic, names) ? topic : null;
 }
 
@@ -115,7 +115,8 @@ export function createBiliInterestSync({ dataDir, targetPath, legacyTargetPath, 
       const names = contactNames(contacts());
       view = sanitizeState(state, names);
       view.blocked = view.blocked.filter(value => publicTopic(value, names));
-      if (!corrupted && !state.pendingCleanup && enabled(getConfig()) && isPublicText(verifiedSection, names)) biliPreview = verifiedSection;
+      if (!corrupted && !state.pendingCleanup && enabled(getConfig()) && verifiedSection &&
+        view.synced.every(item => isPublicText(item.topic, names))) biliPreview = verifiedSection;
     }
     catch { view = { ...empty(), lastError: state.lastError ?? SYNC_ERROR }; }
     return { ...view, ...Object.fromEntries(Object.keys(syncDefaults).map(key => [key, state[key]])),
@@ -201,8 +202,9 @@ export function createBiliInterestSync({ dataDir, targetPath, legacyTargetPath, 
         const names = contactNames(known);
         next = sanitizeState(next, names);
         const seen = new Set(next.blocked);
-        const facts = store?.db?.prepare(`SELECT * FROM facts
-          WHERE status='active' AND type='fact' ORDER BY updated_at DESC LIMIT 200`).all() ?? [];
+        const facts = (store?.db?.prepare(`SELECT * FROM facts
+          WHERE status='active' AND type='fact' ORDER BY updated_at DESC LIMIT 200`).all() ?? [])
+          .filter(fact => typeof store?.factEffectiveness !== 'function' || store.factEffectiveness(fact.id, at).effective);
         const candidates = [...next.manual.map(({ id, topic, addedAt }) => ({ id, topic, source: 'manual', updatedAt: addedAt ?? at })),
           ...extractPublicInterests(facts, { contacts: known, now: at, allow: fact => allowedFact(fact, config) })];
         for (const item of candidates) {
@@ -220,18 +222,23 @@ export function createBiliInterestSync({ dataDir, targetPath, legacyTargetPath, 
       lastError = SYNC_ERROR;
     }
     if (lastError) { section = ''; synced = []; }
-    await persist({ ...next, lastSyncAt: at, lastError, pendingCleanup: !section,
-      syncState: section ? 'pending-sync' : 'pending-cleanup' });
     if (section) {
+      // 逐条校验纯兴趣词（在持久化 pendingCleanup 前完成，防止过滤为空后写盘失败漏记 pendingCleanup）
       try {
-        if (!isPublicText(section, contactNames(contacts()))) lastError = PRIVACY_ERROR;
-      } catch { lastError = PRIVACY_ERROR; }
-      if (lastError) {
+        const latestNames = contactNames(contacts());
+        const filtered = synced.filter(item => publicTopic(item.topic, latestNames));
+        if (filtered.length !== synced.length) {
+          synced = filtered;
+          section = markdown(synced);
+        }
+      } catch {
+        lastError = PRIVACY_ERROR;
         section = '';
         synced = [];
-        await persist({ ...state, pendingCleanup: true, syncState: 'pending-cleanup', lastError });
       }
     }
+    await persist({ ...next, lastSyncAt: at, lastError, pendingCleanup: !section,
+      syncState: section ? 'pending-sync' : 'pending-cleanup' });
     try {
       await writeExport(targetPath, legacyTargetPath, INTERESTS_BEGIN, INTERESTS_END, section, signal);
     } catch {

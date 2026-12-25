@@ -1,3 +1,5 @@
+import {isSecretText} from '../core/policy.js';
+
 /** 唯一的模型侧访问入口：从持久工作与私聊绑定解析身份，不接收模型 scope。 */
 export class MemoryGateway {
  constructor({store,ledger,accountId,generation,workspaceId}){Object.assign(this,{store,ledger,accountId,generation,workspaceId});}
@@ -38,6 +40,23 @@ export class MemoryGateway {
    inputText:typeof work.input_text==='string'?work.input_text:null,
    lineSpeakers,
    visible:Object.freeze(Object.fromEntries(['search','recent','get','candidate','rememberExplicit'].map(name=>[name,checked(name)])))};
+ }
+ groupQuote(turn, quote, boundary){
+  if(turn.event.chatType!=='group'||typeof quote!=='string'||!quote.trim()||quote.length>500)return null;
+  const {event}=turn;
+  const evidence=new Map([[event.eventId,event]]);
+  const find=this.ledger.db.prepare('SELECT payload FROM inbox WHERE event_id=?');
+  for(const row of turn.lineSpeakers??[]){
+   if(row.isSelf||row.section!=='batch'||!row.text?.includes(quote)||evidence.has(row.eventId))continue;
+   const item=find.get(row.eventId);
+   if(item)evidence.set(row.eventId,JSON.parse(item.payload));
+  }
+  const matches=[...evidence.values()].filter(item=>item.eventId.startsWith('wxdb:')&&item.origin!=='proactive'&&
+   item.accountId===event.accountId&&item.generation===event.generation&&item.chatType==='group'&&
+   item.chatId===event.chatId&&item.kind==='text'&&item.text?.includes(quote)&&
+   !isSecretText(item.text)&&
+   !boundary?.sourceRevoked?.(item.eventId)&&!this.store.policy?.sourceIsRevoked?.(item.eventId));
+  return matches.length===1?matches[0]:null;
  }
  forTurn(sessionId,requestId){return this.turn(sessionId,requestId).visible;}
 }

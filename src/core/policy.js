@@ -1,6 +1,8 @@
+import {queueCleanup} from '../memory/cleanup.js';
 const OWNER = 'person:owner';
 const AUDIENCES = new Set(['conversation', 'owner-private', 'explicit-set', 'public']);
-const SECRET = /(?:别|不要|不能|不许)(?:告诉|说给|讲给|传出去)|保密|secret|偷偷说|仅本会话|(?:密码|口令|密钥|令牌|验证码)\s*(?:是|为|[:：=])/iu;
+const SECRET = /(?:别|不要|不能|不许|请勿|禁止).{0,16}(?:告诉|说给|讲给|传出去|说出去|外传|跟.{0,8}说|对.{0,8}说|写进档案|记进档案|记进记忆|记下来|归档到记忆)|保密|偷偷说|仅本会话|私下说|悄悄告诉你|(?<![a-z0-9])keepitsecret(?![a-z0-9])|(?:密码|口令|密钥|令牌|验证码)\s*(?:[:=：]\s*\S+|(?:是|为)\s*(?!什么|怎么|多少|哪|谁|吗|呢|不|没|忘)\S+)/iu;
+const CREDENTIALS = /(?<![a-z0-9_-])(?:sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{12,})|(?<![a-z0-9])Bearer(?:\s+|\s*[:=]\s*)[A-Za-z0-9._~+/=-]{8,}|(?<![a-z0-9])Basic(?:\s+|\s*[:=]\s*)(?=[A-Za-z0-9+/=_-]{10,})(?=[A-Za-z0-9+/=_-]*(?:\d|=))[A-Za-z0-9+/=_-]+|(?<![a-z0-9_.-])(?:api[_ -]?key|password|passcode)\s+is\s+\S+|(?<![a-z0-9_.-])(?:api[_ -]?key|access[_-]?token|refresh[_-]?token|token|password|passcode|SESSDATA|bili_jct|ac_time_value)["']?(?:\s*[:=：]\s*(?!(?:null|true|false|undefined|\d{1,4})\b)\S+|\s+(?=[A-Za-z0-9._~+/=-]{6,})(?=[A-Za-z0-9._~+/=-]*\d)\S+|(?:是|为)\s*(?!什么|怎么|多少|哪|谁|吗|呢|不|没|忘)[A-Za-z0-9._~+/=-]{3,})/iu;
 const WECHAT = 'wechat';
 
 export const DEFAULT_MEMORY_SHARING = Object.freeze({
@@ -23,7 +25,11 @@ const MEMORY_SHARING_KEYS = [
 ];
 const VALID_TRUSTED_BRIDGE_MODES = new Set(['overlap-or-recent', 'overlap-only']);
 
-export const isSecretText = text => typeof text === 'string' && SECRET.test(text);
+export const isSecretText = text => {
+  if (typeof text !== 'string') return false;
+  const normalized = text.normalize('NFKC').replace(/\p{Cf}/gu, '');
+  return CREDENTIALS.test(normalized) || SECRET.test(normalized.replace(/\s+/gu, ''));
+};
 
 function normalizeChatIdList(rawList, fieldName) {
   const out = [];
@@ -207,11 +213,16 @@ export class MemoryPolicy {
   }
 
   inheritAudience(previous, next) {
-    const previousAudience = this.#currentAudience(previous);
-    if (previousAudience?.kind !== 'owner-private' || next.sensitive) return;
-    // Preserve the operator or user grant when the current record is explicitly corrected.
-    this.identity.db.prepare('INSERT OR IGNORE INTO core_audiences VALUES (?,?,?,?,?)')
-      .run(next.id, next.contentHash, previousAudience.kind, previousAudience.audience_ids, previousAudience.revision);
+    const grants = [previous].flat().filter(Boolean).map(row => this.#currentAudience(row)).filter(Boolean);
+    if (!grants.length && !next.sensitive) return;
+    const sets = grants.filter(g => g.kind === 'explicit-set').map(g => JSON.parse(g.audience_ids));
+    const ids = sets.reduce((common, set) => common.filter(id => set.includes(id)), sets[0] ?? []);
+    let kind = grants.some(g => g.kind === 'owner-private') ? 'owner-private' : 'public';
+    if (sets.length) kind = ids.length ? 'explicit-set' : 'conversation';
+    if (next.sensitive || grants.some(g => g.kind === 'conversation')) kind = 'conversation';
+    const revision = Math.max(0, ...grants.map(g => g.revision));
+    this.store.db.prepare('INSERT OR REPLACE INTO revocations.core_audiences VALUES (?,?,?,?,?)')
+      .run(next.id, next.contentHash, kind, JSON.stringify(kind === 'explicit-set' ? ids : []), revision);
   }
 
   #verifiedSource(row) {
@@ -222,7 +233,8 @@ export class MemoryPolicy {
   }
 
   #sourceRevoked(id) {
-    return Boolean(id && this.identity.db.prepare('SELECT 1 FROM core_revoked_sources WHERE event_id=?').get(id));
+    this.revokedSourceStatement??=this.identity.db.prepare('SELECT 1 FROM core_revoked_sources WHERE event_id=?');
+    return Boolean(id && this.revokedSourceStatement.get(id));
   }
 
   #migrateRevokedSources() {
@@ -234,13 +246,13 @@ export class MemoryPolicy {
     }, {invalidate: false});
   }
 
-  isActive(row) {
+  isActive(row,now=this.store.now()) {
     if (!row || row.character_id !== 'yuyu' || row.status !== 'active') return false;
-    const now = this.store.now();
+    if (row.revoked_at!=null)return false;
     if ([row.expires_at, row.valid_to].some(value => value != null && value <= now) ||
         (row.valid_from != null && row.valid_from > now)) return false;
-    if (this.identity.db.prepare('SELECT 1 FROM revocations WHERE fact_id=? OR (scope=? AND fingerprint=?)')
-        .get(row.id, row.scope, row.fingerprint)) return false;
+    this.revokedFactStatement??=this.identity.db.prepare('SELECT 1 FROM revocations WHERE fact_id=? OR (scope=? AND fingerprint=?)');
+    if (this.revokedFactStatement.get(row.id, row.scope, row.fingerprint)) return false;
     if (row.replaces && !this.identity.db.prepare("SELECT 1 FROM revocations WHERE fact_id=? AND reason='corrected'").get(row.replaces))
       return false;
     return !sourceIds(row).some(id => this.#sourceRevoked(id));
@@ -258,6 +270,8 @@ export class MemoryPolicy {
   }
 
   isTrustedOpen(destination) {
+    if (destination?.channel === WECHAT && destination.chatType === 'private' &&
+        this.identity.revokedWechatOwner(destination.accountId, destination.chatId)) return false;
     return Boolean(destination?.chatId && this.identity.principal(destination) &&
       this.memorySharingConfig().trustedChats.includes(destination.chatId));
   }
@@ -311,7 +325,8 @@ export class MemoryPolicy {
     if (rowChatType === 'group') return rowPlatform === WECHAT;
     if (rowPlatform === 'coopanion') return this.#desktopIsOwner(rowAccountId, rowSubject, isSelf);
     if (rowPlatform === WECHAT && rowChatType === 'private') {
-      return this.identity.resolveSubject(WECHAT, rowAccountId, rowChatId) === OWNER || trustedChats.includes(rowChatId);
+      return this.identity.resolveSubject(WECHAT, rowAccountId, rowChatId) === OWNER ||
+        (trustedChats.includes(rowChatId) && !this.identity.revokedWechatOwner(rowAccountId, rowChatId));
     }
     return false;
   }
@@ -452,7 +467,7 @@ export class MemoryPolicy {
       ? '保守模式（仅关键词重叠）'
       : '自然模式（方案B）';
     for (const chatId of sharing.trustedChats) {
-      if (seenChats.has(chatId)) continue;
+      if (seenChats.has(chatId) || (accountId && this.identity.revokedWechatOwner(accountId, chatId))) continue;
       seenChats.add(chatId);
       const peer = peerById.get(chatId);
       const chatType = peer?.chatType ?? (/@chatroom$/u.test(chatId) ? 'group' : 'private');
@@ -553,6 +568,16 @@ export class MemoryPolicy {
     });
   }
 
+  recordCorrectionSources(row, at) {
+    const db = this.store.db;
+    db.prepare('INSERT INTO revocations.core_policy_changes(kind,actor,reason,occurred_at) VALUES (?,?,?,?)')
+      .run('memory.sources-revoked', 'core', 'corrected', at);
+    const insert = db.prepare('INSERT OR IGNORE INTO revocations.core_revoked_sources VALUES (?)');
+    for (const id of sourceIds(row)) {insert.run(id);queueCleanup(db,id,at,true);}
+    queueCleanup(db,row.id,at,true,'fact');
+    this.store.afterCommit(()=>this.store.vectorCache?.clear());
+  }
+
   recordRevocation(row, reason, at) {
     // Block raw crossTalk and derived growth/episode content that came from the revoked fact.
     // Commands may produce multiple facts. Restrict any shared source for which provenance is known.
@@ -561,8 +586,10 @@ export class MemoryPolicy {
       this.identity.db.prepare('INSERT OR IGNORE INTO revocations VALUES (?,?,?,?,?)')
         .run(row.id, row.scope, row.fingerprint, reason, at);
       const insert = this.identity.db.prepare('INSERT OR IGNORE INTO core_revoked_sources VALUES (?)');
-      for (const id of ids) insert.run(id);
-    }, {invalidate: false});
+      for (const id of ids) {insert.run(id);queueCleanup(this.identity.db,id,at);}
+      queueCleanup(this.identity.db,row.id,at,false,'fact');
+    });
+    this.store.vectorCache?.clear();
   }
 
   memoryRevoked(reason) {
@@ -574,16 +601,21 @@ export class MemoryPolicy {
   }
 
   revokeSource(eventId,actorId) {
-    if(this.#sourceRevoked(eventId))return;
+    if(this.#sourceRevoked(eventId)){
+      queueCleanup(this.identity.db,eventId,this.store.now());
+      return;
+    }
     this.identity.change('memory.source-changed',{actorId,reason:'Changed or recalled source row'},()=>{
       this.identity.db.prepare('INSERT OR IGNORE INTO core_revoked_sources VALUES (?)').run(eventId);
+      queueCleanup(this.identity.db,eventId,this.store.now());
     });
+    this.store.vectorCache?.clear();
   }
 
   sourceIsRevoked(eventId) { return this.#sourceRevoked(eventId); }
 
   matchingFacts(destination, text) {
-    return this.store.db.prepare("SELECT * FROM facts WHERE text=? AND type='fact' ORDER BY created_at DESC,id").all(text)
+    return this.store.db.prepare("SELECT * FROM facts WHERE normalize_fact(text)=normalize_fact(?) AND type='fact' ORDER BY created_at DESC,id").all(text)
       .filter(row => this.canModify(destination, row));
   }
 
@@ -610,8 +642,7 @@ export class MemoryPolicy {
       if (!matches.length) return {text: '没有找到可修改的这条记忆。'};
       if (command.kind === 'correct' && command.text === command.replacement) return {text: '更正前后相同，记忆未修改。'};
       if (command.kind === 'correct') {
-        this.store.correctFromEvidence(matches[0], evidence, destination);
-        for (const duplicate of matches.slice(1)) this.store.adminRevoke(duplicate.id, 'corrected');
+        this.store.correctFromEvidence(matches[0], evidence, destination, matches.slice(1));
         return {text: '已更正这条记忆。'};
       }
       for (const match of matches) this.store.adminRevoke(match.id, 'forgotten');

@@ -203,17 +203,21 @@ test('平时聊天换行与多句自然分条，长回复保留网址和代码�
     '我把截图和操作步骤也放在下面，遇到同样的情况可以按照这个顺序试一遍。',
     '如果还有报错，把完整提示给我看一下，我再帮你看一下是不是同一个原因。',
   ];
-  assert.deepEqual(dispatcher.bubbles(paragraphs.join('\n\n')),[paragraphs.slice(0,2).join('\n\n'),paragraphs.slice(2).join('\n\n')]);
+  assert.deepEqual(dispatcher.bubbles(paragraphs.join('\n\n')),[paragraphs[0],paragraphs[1],paragraphs.slice(2).join('\n\n')]);
   assert.deepEqual(dispatcher.bubbles('第一句\n\n第二句'),['第一句','第二句']);
   assert.deepEqual(dispatcher.bubbles('毕竟是我嘛\n算你有眼光\n记账上了'),['毕竟是我嘛','算你有眼光','记账上了']);
   assert.deepEqual(dispatcher.bubbles('算了\n？'),['算了？'],'孤立标点行合并到前一句');
-  assert.deepEqual(dispatcher.bubbles('明天下午有小雨，出门记得带伞。记账上了，下次拿好喝的抵。'),['明天下午有小雨，出门记得带伞。','记账上了，下次拿好喝的抵。']);
+  const short='明天下午有小雨，出门记得带伞。风大时可以走屋檐下面那条路。';
+  assert.deepEqual(dispatcher.bubbles(short),[short]);
+  const almost='雨'.repeat(16)+'。'+'风'.repeat(16);
+  assert.deepEqual(dispatcher.bubbles(almost),[almost]);
+  assert.deepEqual(dispatcher.bubbles(almost+'大'),['雨'.repeat(16)+'。','风'.repeat(16)+'大']);
   assert.deepEqual(dispatcher.bubbles('嗯？真的吗，那行。'),['嗯？真的吗，那行。']);
   const fenced='看下这段：\n```\nline1\n\nline2\n```\n拿去用吧';
   assert.deepEqual(dispatcher.bubbles(fenced),['看下这段：','```\nline1\n\nline2\n```','拿去用吧'],'代码块内换行不拆分');
   const url='https://example.test/a/1.23?q=look!';
   const code='```\nprint(1.23)\n\nprint("OK!")\n```';
-  const two=[paragraphs.slice(0,2).join(''),'这里是链接 '+url+' 和代码 '+code+'，带在一条里就好。'];
+  const two=[paragraphs[0],'这里是链接 '+url+' 和代码 '+code+'，带在一条里就好。'];
   assert.deepEqual(dispatcher.bubbles(two.join('')),two);
   const {dispatcher:single}=fixture(t,{groupChat:{enabled:true,maxBubbles:1}});
   assert.deepEqual(single.bubbles(two.join('')),[two.join('')]);

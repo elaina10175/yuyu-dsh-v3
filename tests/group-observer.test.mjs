@@ -138,10 +138,12 @@ test('group turn summaries dedupe by session, survive retry and restart, and res
   const firstBody = renderTurn(dispatcher, first, 'engaged');
   assert.match(firstBody, summaryHeader);
   assert.match(renderTurn(dispatcher, first, 'engaged'), summaryHeader);
-  assert.doesNotMatch(renderTurn(dispatcher, second), summaryHeader);
+  assert.match(renderTurn(dispatcher, second), summaryHeader);
+  assert.equal(dispatcher.injectedTopicSummaries.has(sessionId), false);
   assert.match(renderTurn(dispatcher, second, 'active', 'fixture-other-session'), summaryHeader);
 
   recordTurn(first, firstBody);
+  assert.doesNotMatch(renderTurn(dispatcher, second), summaryHeader);
   const restarted = createDispatcher();
   assert.doesNotMatch(renderTurn(restarted, second), summaryHeader);
   assert.match(renderTurn(restarted, first), summaryHeader);
@@ -153,9 +155,9 @@ test('group turn summaries dedupe by session, survive retry and restart, and res
   assert.doesNotMatch(renderTurn(dispatcher, second, 'engaged'), summaryHeader);
   const secondBody = renderTurn(dispatcher, second);
   assert.ok(secondBody.includes(updatedTopic.text));
-  assert.doesNotMatch(renderTurn(dispatcher, third), summaryHeader);
   assert.match(renderTurn(dispatcher, second), summaryHeader);
   recordTurn(second, secondBody);
+  assert.doesNotMatch(renderTurn(dispatcher, third), summaryHeader);
 
   await dispatcher.clearSessionHistory({
     binding: { session_id: sessionId }, sessions: { repairHistory: async () => [] }, peer, event: third,
@@ -203,6 +205,79 @@ test('group observer yields between eligible peers and stops before the next pee
   abortBetweenPeers = true;
   await observer.tick();
   assert.deepEqual(timeline, [peers[0].chatId, 'event loop']);
+});
+
+test('两群先完成实时判题，群 A 摘要和提炼挂起时仍在同一轮依次补跑', { timeout: 5000 }, async t => {
+  const ledger = new Ledger(':memory:');
+  t.after(() => ledger.close());
+  const peers = ['A', 'B'].map(displayName => ({
+    displayName, chatId: 'fixture-' + displayName, chatType: 'group', groupMode: 'regular', replying: true,
+  }));
+  let now = 1000000;
+  const rows = new Map();
+  const timeline = [], timings = [];
+  const summary = Promise.withResolvers(), extraction = Promise.withResolvers();
+  const summaryStarted = Promise.withResolvers(), extractionStarted = Promise.withResolvers();
+  const observer = new GroupObserver({
+    ledger, registry: { list: () => peers }, accountId: ACCOUNT, generation: EPOCH, now: () => now,
+    boundary: {
+      revision: 'fixture', canRead: () => true, sourcesExist: () => true,
+      recentGroupMessages: id => (rows.get(id) ?? []).toReversed(),
+      groupMessagesAfter: (id, { afterSentAt }) => rows.get(id).filter(row => row.sentAt > afterSentAt),
+    },
+    groupGate: createGroupGate({ settings: { enabled: true, continuous: true, wakeJudge: { mode: 'rules+model' } } }),
+    groupAdmission: groupCaptureAdmission({ ledger, now: () => now, maxAgeMs: 180000,
+      decide: () => null, peerFor: id => peers.find(peer => peer.chatId === id) }),
+    growth: {}, memoryGroupEnabled: true,
+    config: { summaryEnabled: true, summaryMinMessages: 6, memoryExtractEnabled: true, memoryExtractMinMessages: 8 },
+    telemetry: { recordGroupObserverTiming: sample => timings.push(sample) },
+    wakeJudge: { judgeTopic: async ({ chatName }) => {
+      timeline.push('judge-' + chatName);
+      return { wake: false, reason: 'skip' };
+    } },
+    summarizeRunner: async () => {
+      timeline.push('summary-start');
+      summaryStarted.resolve();
+      await summary.promise;
+      timeline.push('summary-end');
+      return { ok: true, text: '大家在讨论周末的去处。' };
+    },
+    extractRunner: async () => {
+      timeline.push('extract-start');
+      extractionStarted.resolve();
+      await extraction.promise;
+      timeline.push('extract-end');
+      return { ok: true, text: '{"people":[],"episode":null}' };
+    },
+  });
+  await observer.tick(); // 首次启用只播撒记忆游标。
+  now += 30000;
+  peers.forEach(({ chatId }, i) => rows.set(chatId, Array.from({ length: i ? 1 : 8 }, (_, j) => ({
+    eventId: wxId(i * 100 + j + 1), senderId: FRIEND_A, sentAt: now - 10000 + j,
+    text: '大家周末想去什么地方玩呀' + j,
+  }))));
+  const tick = observer.tick();
+  try {
+    await Promise.race([summaryStarted.promise, tick]);
+    assert.deepEqual(timeline, ['judge-A', 'judge-B', 'summary-start']);
+    const overlapping = observer.tick();
+    summary.resolve();
+    await Promise.race([extractionStarted.promise, tick]);
+    assert.deepEqual(timeline.slice(3), ['summary-end', 'extract-start']);
+    extraction.resolve();
+    await Promise.all([tick, overlapping]);
+  } finally {
+    summary.resolve();
+    extraction.resolve();
+    await tick;
+  }
+  assert.deepEqual(timeline, ['judge-A', 'judge-B', 'summary-start', 'summary-end', 'extract-start', 'extract-end']);
+  const { metrics } = observer.stats();
+  assert.deepEqual([metrics.judgeChecks, metrics.summariesBuilt, metrics.extractRuns], [2, 1, 1]);
+  assert.deepEqual(timings.map(Object.keys), [
+    ['judgeMs', 'judgeQueueWaitMs'], ['judgeMs', 'judgeQueueWaitMs'], ['summarizeMs'], ['extractMs'],
+  ]);
+  assert.ok(timings.flatMap(Object.values).every(ms => Number.isFinite(ms) && ms >= 0));
 });
 
 test('后台群提炼要求模型明确返回 people 数组和 episode 对象或 null', () => {
@@ -512,7 +587,7 @@ test('3.2.17 GroupObserver：burst 话题判别唤醒 + 滚动话题梗概 fail-
   const deferred = groupGate.decide(GROUP_ID, {
     eventId: wxId(999), senderId: FRIEND_B, text: '随便聊点什么呀', mentionedSelf: false, deferModelWake: true,
   });
-  assert.deepEqual(deferred, { wake: false, reason: 'deferred-to-topic-judge' });
+  assert.deepEqual(deferred, { wake: false, reason: 'deferred-to-topic-judge', seriousContext: false });
   assert.equal(groupGate.canRunTopicJudge(GROUP_ID, { memberCount: 2, nowMs: now }).allow, true, 'deferModelWake 不得提前占用话题判题冷却/次数配额');
 
   const insertObs = transport.prepare('INSERT INTO observations VALUES (?, ?, ?)');
@@ -672,7 +747,7 @@ test('3.2.17 config-schema：groupObserver 与 wakeJudge 新增字段校验', ()
     version: 1, mode: 'test-private', memoryEnabled: true, mediaEnabled: true,
     accountId: 'wxid_fixture', generation: 'g1', pythonPath: 'C:/python/python.exe',
     dbRoot: 'C:/db', accountDirectory: 'wxid_fixture_dir', keysFile: 'C:/keys.json',
-    peers: [{ chatType: 'private', chatId: 'wxid_fixture', displayName: '测试主人', alias: 'fixture', focusPolicy: 'foreground-allowed' }],
+    peers: [{ chatType: 'private', chatId: 'wxid_fixture', displayName: '示例主人', alias: 'fixture', focusPolicy: 'foreground-allowed' }],
   };
   const next = applyCapabilityConfig(base, {
     groupObserver: {
@@ -698,6 +773,10 @@ test('3.2.17 config-schema：groupObserver 与 wakeJudge 新增字段校验', ()
     },
     groupObserver: { summaryEnabled: true, provider: 'openrouter', model: 'qwen/qwen3-8b' },
   });
+  const patch = maxAutonomousAgeSec => applyCapabilityConfig(fullCfg, { groupChat: { wakeJudge: { maxAutonomousAgeSec } } });
+  assert.equal(patch(0).groupChat.wakeJudge.maxAutonomousAgeSec, 0);
+  assert.equal(patch(600).groupChat.wakeJudge.provider, 'deepseek-account');
+  for (const value of [601, -1, '2', 3.5]) assert.throws(() => patch(value));
   assert.equal(fullCfg.groupChat.wakeJudge.provider, 'deepseek-account');
   assert.equal(fullCfg.groupChat.wakeJudge.burstSettleSec, 5);
   assert.equal(fullCfg.groupObserver.summaryEnabled, true);
@@ -1073,4 +1152,44 @@ test('3.3.5 wakeJudge 调松、活跃小群放行、空判不烧光小时额度�
   ledger.db.exec('DELETE FROM inbox; DELETE FROM group_capture_grants;');
   now += 9 * 60_000;
   assert.equal(groupGate.canRunTopicJudge(GROUP_ID, { memberCount: 3, nowMs: now }).reason, 'model-wake-throttled');
+});
+
+test('自主选择按被选中消息计龄，限频只越过过期前缀，模型与随机兜底返回时重检', async t => {
+  for (const mode of ['model', 'fallback', 'off', 'cooldown', 'cancel']) {
+    const ledger = new Ledger(':memory:');
+    t.after(() => ledger.close());
+    let now = 1_000_000;
+    const peer = { chatId: GROUP_ID, chatType: 'group', groupMode: 'regular', replying: true };
+    const gate = createGroupGate({ now: () => now, settings: { enabled: true, continuous: true, freeChatChance: 1,
+      wakeJudge: { mode: 'rules+model', minIntervalSec: 1, maxAutonomousAgeSec: mode === 'off' ? 0 : 45 } } });
+    const rows = [mode === 'cooldown' || mode === 'off' ? 51_000 : 44_500, 5_000].map((age, i) => ({
+      eventId: wxId(i+1), senderId: i ? FRIEND_B : FRIEND_A, sourceCursor: String(i+1), sentAt: now-age,
+      text: i ? '周末打算去哪里' : '好想吃一碗面啊',
+    }));
+    if (mode === 'fallback') rows.pop();
+    if (mode === 'cancel') rows.forEach(row => { row.text = '算了不用了'; });
+    const calls = [];
+    const observer = new GroupObserver({ ledger, accountId: ACCOUNT, generation: EPOCH, now: () => now, random: () => 0,
+      groupGate: gate, registry: { list: () => [peer] }, config: { summaryEnabled: false },
+      boundary: { recentGroupMessages: () => rows.toReversed(), canRead: () => true },
+      groupAdmission: groupCaptureAdmission({ ledger, now: () => now, maxAgeMs: 180000, decide: () => null, peerFor: () => peer }),
+      wakeJudge: { judgeTopic: async ({ burst }) => {
+        calls.push(burst.map(item => item.eventId));
+        now += 1000;
+        return mode === 'fallback' ? { wake: false, reason: 'model-wake-failed' } : { wake: true, pick: 1 };
+      } },
+    });
+    if (mode === 'cooldown') {
+      gate.noteTopicJudgeCall(GROUP_ID, 'prior', now);
+      await observer.tick();
+      assert.equal(observer.judgeCursors.get(GROUP_ID).eventId, rows[0].eventId);
+      assert.equal(observer.stats().metrics.lastJudgeBlock, 'model-wake-throttled');
+      now += 1100;
+    }
+    await observer.tick();
+    assert.equal(calls.length, mode === 'cancel' ? 0 : 1);
+    const found = ledger.db.prepare('SELECT event_id FROM inbox').get();
+    assert.equal(found?.event_id, mode === 'off' ? wxId(1) : mode === 'cooldown' ? wxId(2) : undefined, mode);
+    if (mode === 'model' || mode === 'fallback') assert.match(observer.stats().metrics.lastJudgeBlock, /expired/);
+  }
 });

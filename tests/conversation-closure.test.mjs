@@ -142,3 +142,16 @@ test('Fix 2 (core.31): 按发言人隔离未答提问，群友乙「不用了」
   );
   assert.equal(hasUnansweredOpenQuestion(['明天几点去？', '算了']), false);
 });
+
+test('逐句改口只清除唯一、同人的旧事，后续新问题保留', () => {
+  const msg = (text, senderId = '甲') => ({ text, senderId });
+  const assess = (...messages) => assessConversationClosure({ kind: 'group', messages });
+  assert.equal(assess(msg('推荐个游戏'), msg('不用查了，晚安')).hasOpenQuestion, true);
+  assert.equal(assess(msg('推荐个游戏'), msg('不用推荐了，晚安')).verdict, 'should_close');
+  assert.equal(assess(msg('帮我看北京天气'), msg('改上海，明天的')).hasOpenQuestion, true);
+  assert.equal(assess(msg('帮我找耳机'), msg('算了我找到了，帮我看看值不值')).hasOpenQuestion, true);
+  assert.equal(assess(msg('多少钱？'), msg('找到了，晚安', '乙')).hasOpenQuestion, true);
+  assert.equal(assess(msg('多少钱？'), msg('找到了，晚安')).hasOpenQuestion, false);
+  assert.equal(assess(msg('查一下票价'), msg('帮我看天气'), msg('算了，晚安')).hasOpenQuestion, true);
+  assert.equal(assess({ text: '查一下价格' }, { text: '算了，晚安' }).hasOpenQuestion, true);
+});

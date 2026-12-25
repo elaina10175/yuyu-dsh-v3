@@ -2,6 +2,7 @@
 import sqlite3
 import time
 from .database_reader import SourceUnavailable
+from .spool import STORAGE_LIMIT, storage_bytes
 
 # 自动发现节奏：新聊天出现要「很快」建会话，但枚举本身要打开 session.db/contact.db，
 # 太频繁会反复做 WAL 校验。30 秒足够快，也不至于把只读快照压出问题。
@@ -33,52 +34,36 @@ class BridgeLoop:
         self.consecutive_read_failures = 0
         # 单个聊天的失败单独记账：一个聊天坏了不该让所有聊天一起 source-unavailable。
         self.chat_failures = {}
+        self._baselined = set()
         self._previous_step_end = None
         self._empty_claim_count = 0
         self._empty_claim_first = None
         self._empty_claim_last = None
 
     def initialize(self):
-        initialized = self.spool.db.execute("SELECT value FROM meta WHERE key='reader-initialized'").fetchone()
-        any_initialized = initialized is not None
-        pending = []
-        for peer in self.peers:
-            marker = 'reader-initialized:' + peer['chatId']
-            if self.spool.db.execute("SELECT 1 FROM meta WHERE key=?", (marker,)).fetchone():
-                # 群每次启动都重建基线（成员/消息分片可能变）；确认过的私聊不再动。
-                if peer.get('chatType') == 'group':
-                    pending.append((peer['chatId'], peer.get('chatType')))
-                continue
-            # 没有 marker 的聊天（首次启动 / 新增配置）必须显式建基线，
-            # 否则 poll 会以「new shard needs explicit baseline」永久读不了。
-            pending.append((peer['chatId'], peer.get('chatType')))
-        self._baseline_many(pending, any_initialized=any_initialized, refresh=True)
+        # Cold start is the explicit tail-baseline decision for missing shards.
+        # initialize_many uses INSERT OR IGNORE, preserving every existing cursor.
+        self._baseline_many([peer['chatId'] for peer in self.peers])
         with self.spool.transaction():
             self.spool.db.execute("INSERT OR IGNORE INTO meta VALUES ('reader-initialized','true')")
 
-    def _baseline_many(self, targets, *, any_initialized, force=False, refresh=False):
-        """批量建基线；每片只 open 一次，避免 O(聊天数) 次 WAL/quick_check。
-
-        force=True：不考虑既有 marker，一律建（自动发现的新聊天没有水位）。
-        refresh=True：marker 不构成跳过理由，但仍走 INSERT OR IGNORE，
-        已有水位不会被覆盖——这正是 dev.62 对群的「每次启动重建基线」语义。
-        """
-        due = []
-        for chat_id, chat_type in targets:
-            if not chat_id:
-                continue
-            has_marker = bool(self.spool.db.execute(
-                "SELECT 1 FROM meta WHERE key=?", ('reader-initialized:' + chat_id,)).fetchone())
-            if has_marker and not refresh:
-                continue
-            if force or refresh or not any_initialized or chat_type == 'group':
-                due.append(chat_id)
+    def _baseline_many(self, targets):
+        due = list(dict.fromkeys(chat for chat in targets if chat and chat not in self._baselined))
         if not due:
-            return []
+            return
+        started = int(time.time())
+        since = {}
+        for chat_id in due:
+            row = self.spool.db.execute("""
+                SELECT (SELECT value FROM meta WHERE key=?)
+                FROM meta WHERE key=?""", ('reader-initialized-at:' + chat_id,
+                                           'reader-initialized:' + chat_id)).fetchone()
+            if row:
+                since[chat_id] = int(row[0]) if row[0] is not None else started
         failures = {}
         if hasattr(self.reader, 'initialize_many'):
             try:
-                failures = self.reader.initialize_many(due) or {}
+                failures = self.reader.initialize_many(due, since_by_chat=since) or {}
             except (SourceUnavailable, sqlite3.DatabaseError, OSError):
                 failures = {chat_id: 'baseline-unavailable' for chat_id in due}
         else:
@@ -93,12 +78,10 @@ class BridgeLoop:
                 if chat_id in failures:
                     continue
                 self.spool.db.execute("INSERT OR IGNORE INTO meta VALUES (?, 'true')", ('reader-initialized:' + chat_id,))
+                self.spool.db.execute("INSERT OR IGNORE INTO meta VALUES (?, ?)",
+                                      ('reader-initialized-at:' + chat_id, str(started)))
                 fresh.append(chat_id)
-        return fresh
-
-    def _ensure_baseline(self, chat_id, chat_type, any_initialized, force=False):
-        """给一条聊天建立只读观察基线（从当前尾部开始，不回灌历史）。"""
-        return bool(self._baseline_many([(chat_id, chat_type)], any_initialized=any_initialized, force=force))
+        self._baselined.update(fresh)
 
     def _run_discovery(self):
         """枚举微信聊天清单；新聊天立刻建基线并上报宿主。失败只记录，不拖垮采集。"""
@@ -122,11 +105,10 @@ class BridgeLoop:
                         self.learn(chat)
                     except Exception:
                         pass
-                targets.append((chat_id, chat.get('chatType')))
+                targets.append(chat_id)
             try:
-                # 自动发现的聊天一律 force：它们没有历史水位，必须显式建基线。
-                # 已经有 marker 的聊天直接跳过，所以这里不会每 30 秒重做一次基线。
-                self._baseline_many(targets, any_initialized=True, force=True)
+                # First discovery per process also covers previously known, unconfigured chats.
+                self._baseline_many(targets)
             except (SourceUnavailable, sqlite3.DatabaseError, OSError):
                 # 基线失败只影响对应聊天；下一轮会重试。
                 pass
@@ -196,7 +178,7 @@ class BridgeLoop:
         self.last_read_ok_at = now_ms()
         return True
 
-    def step(self):
+    def step(self, *, storage_full=False):
         if self.stop.is_set():
             return 'stopped'
         started_at = now_ms()
@@ -220,10 +202,10 @@ class BridgeLoop:
                 mark_at = next_mark
 
         try:
-            state, result = self._poll_and_claim(measure)
+            state, result = self._poll_and_claim(measure, storage_full)
             ended_at = now_ms()
             if result is None:
-                outcome = 'stopped'
+                outcome = state
                 return state
             command = result.get('command') or {}
             outcome = 'claimed' if command else 'empty'
@@ -237,7 +219,7 @@ class BridgeLoop:
             return state
         finally:
             try:
-                if command or sum(stages.values()) >= SLOW_CLAIM_MS or outcome == 'interrupted':
+                if not storage_full and (command or sum(stages.values()) >= SLOW_CLAIM_MS or outcome == 'interrupted'):
                     if command:
                         stages['stepFinishedAt'] = now_ms()
                     stages.update(emptyClaimCount=self._empty_claim_count,
@@ -252,8 +234,9 @@ class BridgeLoop:
                 pass
             self._previous_step_end = time.perf_counter_ns()
 
-    def _poll_and_claim(self, measure):
-        measure('discovery', self._run_discovery)
+    def _poll_and_claim(self, measure, storage_full):
+        if not storage_full:
+            measure('discovery', self._run_discovery)
 
         def capture():
             pending = self.spool.db.execute('SELECT count(*) FROM inbound WHERE acked=0').fetchone()[0]
@@ -262,14 +245,22 @@ class BridgeLoop:
             read = self._read_chats()
             return 'stopped' if read is None else ('ready' if read else 'source-unavailable')
 
-        state = measure('capture', capture)
+        state = 'storage-capacity' if storage_full else measure('capture', capture)
         if state == 'stopped':
             return state, None
+        if hasattr(self.host, 'pump_revocations'):
+            more = measure('revocationUpload', lambda: self.host.pump_revocations(self.spool))
+            if more is True:
+                # Never claim while an already observed recall is waiting behind this batch.
+                measure('receiptUpload', lambda: self.host.pump_receipts(self.spool))
+                return state, None
         measure('eventUpload', lambda: self.host.pump_events(self.spool))
         measure('reconcile', self.sender.reconcile)
         measure('receiptUpload', lambda: self.host.pump_receipts(self.spool))
         if self.stop.is_set():
             return 'stopped', None
+        if storage_full:
+            return state, None
         return state, measure('claimRequest', lambda: self.host.request('claim'))
 
     def health(self, state):
@@ -280,7 +271,14 @@ class BridgeLoop:
         commands = self.spool.db.execute(
             "SELECT count(*) FROM commands WHERE state IN ('received','executing','unknown')"
         ).fetchone()[0]
+        size = storage_bytes(self.spool.db.execute("PRAGMA database_list").fetchone()[2])
+        if state == 'ready' and self.chat_failures:
+            state = 'source-unavailable' if self.consecutive_read_failures else 'chat-unavailable'
         return {
+            'storageBytes': size,
+            'storageLimitBytes': STORAGE_LIMIT,
+            'storageWarning': size * 5 >= STORAGE_LIMIT * 4,
+            'oversizedEvents': len(getattr(self.host, 'oversized', {})),
             'at': now_ms(), 'state': state,
             'readAttempts': self.read_attempts,
             'lastReadOkAt': self.last_read_ok_at,

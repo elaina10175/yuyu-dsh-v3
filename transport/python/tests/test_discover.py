@@ -97,7 +97,7 @@ class DiscoverTests(unittest.TestCase):
             ccon.executemany(
                 "INSERT INTO contact VALUES (?,?,?,?)",
                 [
-                    (1, "10000000001@chatroom", "张哥粉丝群", ""),
+                    (1, "10000000001@chatroom", "示例测试群", ""),
                     (2, "wxid_friend", "微信昵称", "备注名"),
                     (3, "wxid_room_nick", "全局昵称", "备注名C"),
                     (4, "wxid_nick_only", "只有昵称", ""),
@@ -113,7 +113,7 @@ class DiscoverTests(unittest.TestCase):
             chats = discover_chats(FakeSnapshotSource(sess_path, contact_path))
             self.assertEqual([c["chatId"] for c in chats], ["10000000001@chatroom", "wxid_friend"])
             group = chats[0]
-            self.assertEqual(group["displayName"], "张哥粉丝群")
+            self.assertEqual(group["displayName"], "示例测试群")
             self.assertEqual(
                 group["members"],
                 {

@@ -107,13 +107,15 @@ test('Markdown 定界块原位替换保留 BOM、混合换行、块外空格和�
 test('兴趣只接受清洁主题且记忆先校验完整来源文本', () => {
   const contacts = ['样例群名', { displayName: '样例昵称', alias: 'Ｆｉｘｔｕｒｅ Ａｌｉａｓ', remark: '样例备注',
     members: { [wx]: '样例群成员', [custom]: '样例自定义微信号' } }, '甲'];
-  const blocked = ['政治评论', '娱乐八卦', 'DM 游戏', '微信玩法', '项目凭据', '群聊攻略', '确认电话', '带主人拍照',
+  const blocked = ['私聊截图', '私信备份', 'dm-notes', '微信玩法', '项目凭据', '群聊攻略', '确认电话', '带主人拍照',
     `搜索 ${wx}`, `图鉴 ${groupId}`, '合成 00000', '零号 ０００００', 'a@example.invalid', 'example.invalid',
     'https://example.invalid', 'C:\\fixture\\demo', '/fixture/demo', '摄影「合成引用」', '摄影“合成引用”', '摄影\u200B练习',
     '样例群名科普', '看样例昵称剪辑', '样例备注绘图', '样例群成员摄影', 'fixture alias 的剪辑', custom,
     '爱看天文摄影', '天文摄影然后去了拍摄', ' ', 'A', '0000', '——', '星'.repeat(41)];
   for (const value of blocked) assert.equal(sanitizePublicTopic(value, contacts), null, value);
   assert.equal(sanitizePublicTopic('　ＡＳＭＲ  雨声  ', contacts), 'ASMR 雨声');
+  assert.equal(sanitizePublicTopic('FF14', contacts), 'FF14');
+  assert.equal(sanitizePublicTopic('PS5 独游', contacts), 'PS5 独游');
   assert.equal(sanitizePublicTopic('甲壳动物', contacts), '甲壳动物');
   const facts = [
     { text: '昨晚，在天文馆，我喜欢天文摄影。' }, { text: '最近她爱听爵士乐！' }, { text: '在追科幻动画' },
@@ -247,7 +249,7 @@ test('默认从可核验的主人非敏感私聊抽取，热关闭后只保留�
   remember('海洋图鉴', { sensitive: true });
   remember('合成备注摄影');
   remember('爵士音乐', { kind: 'public', senderId: custom });
-  remember('合成数字三零 32');
+  remember('合成数字三零 12345');
   const config = { enabled: true };
   const sync = createBiliInterestSync({ ...d, store, policy, getConfig: () => config, now: () => now, getContacts: () => ['合成备注'] });
   assert.deepEqual(topics(await sync.sync()).sort(), ['天文摄影', '木工模型', '爵士音乐'].sort());
@@ -329,19 +331,26 @@ test('关闭时的清理错误持久化，两类同步重启后继续清理并�
   }
 });
 
-test('兴趣整块末检失败时清空已导出的旧内容', async t => {
+test('联系人命中 HTML 定界符或短英文名时绝不清空合法公开兴趣，仅过滤撞名条目', async t => {
   const d = await sandbox(t);
   let contacts = [];
   const sync = createBiliInterestSync({ ...d, getConfig: () => DEFAULT_BILI_BRIDGE, getContacts: () => contacts });
   await sync.addManual('天文摄影');
+  await sync.addManual('FF14');
   assert.match(await read(d.targetPath), /天文摄影/u);
-  contacts = [INTERESTS_END];
-  const rejected = await sync.sync({ force: true });
-  assert.equal(rejected.ok, false);
-  assert.equal(rejected.biliWritten, false);
-  assert.equal(rejected.biliPreview, '');
-  assert.match(rejected.lastError, /隐私校验/u);
-  assert.equal(await read(d.targetPath), '');
+  // 联系人名为 Yu / End / INTERESTS_END 绝不能和 <!-- YUYU-WECHAT-INTERESTS-BEGIN/END --> 冲突清库
+  contacts = ['Yu', 'End', INTERESTS_END];
+  const kept = await sync.sync({ force: true });
+  assert.equal(kept.ok, true);
+  assert.equal(kept.biliWritten, true);
+  assert.deepEqual(topics(kept), ['天文摄影', 'FF14']);
+  // 命中某个具体主题时只过滤该条，不连坐清空其他合法主题
+  contacts = ['天文摄影'];
+  const partial = await sync.sync({ force: true });
+  assert.equal(partial.ok, true);
+  assert.deepEqual(topics(partial), ['FF14']);
+  assert.doesNotMatch(await read(d.targetPath), /天文摄影/u);
+  assert.match(await read(d.targetPath), /FF14/u);
 });
 
 test('对齐预览列出合并、UID 替换和主人转移，保持本地与公开文件不变', async t => {
@@ -364,22 +373,18 @@ test('对齐预览列出合并、UID 替换和主人转移，保持本地与公�
   assert.deepEqual([await read(localFile), await read(d.targetPath), align.status()], previous);
 });
 
-test('手动降级、空状态无目标文件、整块终检拒绝且错误不包含隐私输入', async t => {
+test('手动降级、空状态无目标文件、联系人撞名仅过滤单条且错误不包含隐私输入', async t => {
   const d = await sandbox(t);
   let contacts = [];
   const config = { enabled: true, interestSyncEnabled: true };
   const sync = createBiliInterestSync({ ...d, getContacts: () => contacts, getConfig: () => config });
   await sync.sync();
   await absent(d.targetPath);
-  contacts = [{ remark: '合成保密昵称' }, INTERESTS_END];
+  contacts = [{ remark: '合成保密昵称' }, 'Yu'];
   await assert.rejects(sync.addManual('合成保密昵称摄影'), /隐私校验/u);
-  const rejected = await sync.addManual('鸟类观察');
-  assert.equal(rejected.ok, false);
-  assert.match(rejected.lastError, /未通过隐私校验/u);
-  assert.doesNotMatch(JSON.stringify(rejected), /合成保密昵称|INTERESTS-END/u);
-  await absent(d.targetPath);
-  contacts = [];
-  assert.deepEqual(topics(await sync.sync({ force: true })), ['鸟类观察']);
+  const kept = await sync.addManual('鸟类观察');
+  assert.equal(kept.ok, true);
+  assert.deepEqual(topics(kept), ['鸟类观察']);
   contacts = ['鸟类观察'];
   await sync.sync({ force: true });
   assert.equal(await read(d.targetPath), '');
@@ -446,23 +451,19 @@ test('对齐拒绝非法字段和所有微信泄漏，拒写时保留最近成�
     ...['https://example.invalid', '00000', wx, groupId, '星'.repeat(61)].map(note => ({ note }))]) {
     await assert.rejects(align.upsert({ ...entry, ...invalid }), /wechatId|biliMid|label|biliName|wechatName|isOwner|note/u);
   }
-  for (const invalid of [{ label: wx }, { biliName: 'ｗｘｉｄ＿' }, { label: groupId }, { label: '合成微信备注别名' },
+  for (const invalid of [{ label: wx }, { biliName: 'ｗｘｉｄ＿' }, { label: groupId },
     { label: 'user@example.invalid' }, { biliName: 'https://example.invalid/u/1' }, { biliName: 'C:\\Users\\Demo' },
     { label: '13800138000' }, { biliName: '1000000' },
-    { wechatId: custom, biliName: custom.toLowerCase() }, { wechatId: custom, biliName: wx, biliMid: secondMid },
-    { wechatId: custom, label: '合成微信备注另名', biliMid: secondMid }]) {
+    { wechatId: custom, biliName: custom.toLowerCase() }, { wechatId: custom, biliName: wx, biliMid: secondMid }]) {
     await assert.rejects(align.upsert({ ...entry, ...invalid }), /未通过隐私校验/u);
     assert.equal(await read(d.targetPath), prior);
     assert.equal(await read(path.join(d.dataDir, 'wechat-bili-alignments.json')), saved);
   }
-  await assert.rejects(align.upsert({ ...entry, wechatName: entry.biliName }), /清空「微信昵称或备注」/u);
-  const loadedAfterSave = await align.load();
-  const collided = [{ ...loadedAfterSave.links[0], wechatName: loadedAfterSave.links[0].biliName }];
-  await seedTarget(path.join(d.dataDir, 'wechat-bili-alignments.json'), JSON.stringify({
-    version: 1, updatedAt: 1, syncState: 'synced', pendingCleanup: false, biliWritten: false, lastVerifiedAt: null, lastError: null, links: collided,
-  }));
-  const reloadedCollision = await createIdentityAlign({ ...d, getConfig: () => DEFAULT_BILI_BRIDGE }).load();
-  assert.match(reloadedCollision.lastError, /清空「微信昵称或备注」/u);
+  // 微信昵称与 B 站昵称同名，以及未导出的 note 含「主人」「公开」均合法且绝不泄露 wechatId/note
+  const sameName = await align.upsert({ ...entry, wechatName: entry.biliName, note: '主人公开备注' });
+  assert.equal(sameName.syncState, 'synced');
+  assert.equal(sameName.lastError, null);
+  assert.doesNotMatch(await read(d.targetPath), new RegExp(`${wx}|主人公开备注`, 'u'));
   const cleared = await align.upsert({ ...entry, wechatName: '' });
   assert.equal(cleared.syncState, 'synced');
   assert.equal(cleared.lastError, null);
@@ -692,7 +693,10 @@ test('宿主保存同一关闭配置和后台时钟都重试两份待清理文�
   for (const retry of ['same-config', 'timer']) {
     const content = await Promise.all(paths.map(read));
     for (const file of paths) { await rm(file); await mkdir(file); }
-    await assert.rejects(disable(), /同步未完成/u);
+    const saved = await disable();
+    assert.equal(saved.configApplied, true);
+    assert.equal(saved.bili.interests.retryPending, true);
+    assert.equal(saved.bili.alignments.retryPending, true);
     assert.deepEqual(pending(), [true, true]);
     for (const [index, file] of paths.entries()) {
       await rm(file, { recursive: true });

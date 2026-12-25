@@ -8,7 +8,7 @@ const BLOCK_TAGS = [
   'function', 'invoke',
   'antml:function_calls', 'antml:invoke', 'antml:thinking',
 ];
-// 这些标签只删标签本身、保留内部正文（例如 <system>、<text>...</text>、<parameter=text>...</parameter>、<p>...</p>）；
+// 这些标签只删标签本身、保留内部正文（例如孤立的 <system>、<text>...</text>、<parameter=text>...</parameter>、<p>...</p>）；
 // 整条只有标签时清洗后自然为空，走 scaffold-only/SKIP。
 const STRIP_TAGS = [
   ...BLOCK_TAGS,
@@ -19,7 +19,7 @@ const STRIP_TAGS = [
   'text', 'messages', 'message',
 ];
 // 成对块标签（排除自闭合 <tag/>）：连同内部推理或工具调用载荷一起删除。
-const PAIRED_BLOCK = new RegExp(`<(${BLOCK_TAGS.join('|')})(?:(?=[\\s=>])[^>\\n]*?(?<!\\/))?>[\\s\\S]*?<\\/\\1\\s*>`, 'giu');
+const PAIRED_BLOCK = new RegExp(`<(system|${BLOCK_TAGS.join('|')})(?:(?=[\\s=>])[^>\\n]*?(?<!\\/))?>[\\s\\S]*?<\\/\\1\\s*>`, 'giu');
 // 未闭合且非自闭合的块标签：从标签起到结尾整段丢弃，避免把内部推理或半截工具调用当成正文。
 const OPEN_BLOCK = new RegExp(`<(?:${BLOCK_TAGS.join('|')})(?:(?=[\\s=>])[^>\\n]*?(?<!\\/))?>[\\s\\S]*$`, 'iu');
 // Qwen 非正文参数块（如 <parameter=reason>done</parameter>）：整块删除；text/message(s) 参数保留内部正文。
@@ -41,7 +41,7 @@ const STANDALONE_CLOSE_TAG = /^[ \t]*<\/[a-z][a-z0-9_:-]{0,39}[ \t]*>[ \t]*$/iu;
 
 // 代理层把上游流错误写进了模型输出（例如「❌ [ACP] stream error: ...」）。
 // 这类行是传输故障，不是羽羽说的话：整行删掉，什么也不留。
-export const PROXY_STREAM_ERROR = /\[ACP\]?\s*stream error:/iu;
+export const PROXY_STREAM_ERROR = /\[ACP\]?\s*stream error(?:\s*[:：]|(?=\s|$))/iu;
 const PROXY_ERROR_LINE = new RegExp(`^[^\\n]*${PROXY_STREAM_ERROR.source}[^\\n]*$`, 'gimu');
 const PROXY_TOOL_NUDGE = /\[billion-context\]/iu;
 

@@ -14,10 +14,9 @@ import subprocess
 import sys
 import tempfile
 import time
-
 from .adapter import load_db_module, load_media_module
 
-# 数据库里的消息类型由外部适配器映射为中文类型名，别按数字类型猜。
+# 数据库里的消息类型是中文名（兼容适配层别名），别按数字类型猜。
 MEDIA_TYPES = {"图片": "image", "动画表情": "sticker"}
 MAX_BYTES = 8 * 1024 * 1024
 DEFAULT_KEEP_DAYS = 7

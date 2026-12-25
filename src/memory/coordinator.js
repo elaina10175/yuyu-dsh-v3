@@ -5,11 +5,14 @@ import {parseMemoryCommand} from '../core/policy.js';
 import {isArchiveQuestion} from './narrative-retrieval.js';
 import {formatRecentCrossChannel, formatTrustedGroupOwnerBridge} from './cross-channel.js';
 import {renderPersonCards} from './person-card.js';
+import {groupMemberAliases,groupMembersNamedIn,resolveGroupMember} from './group-members.js';
 const digest=value=>createHash('sha256').update(value).digest('hex');
 const scopeOf=event=>JSON.stringify([event.accountId,event.chatType,event.chatId]);
 export class MemoryCoordinator {
- constructor({store,ledger,sessions,workspace,accountId,generation,signal,retrieval=null,growth=null,boundary=null,recallBudgetMs=1600}){
-  Object.assign(this,{store,ledger,sessions,workspace,accountId,generation,signal,retrieval,growth,boundary,recallBudgetMs});
+ constructor({store,ledger,sessions,workspace,accountId,generation,signal,retrieval=null,growth=null,boundary=null,
+  personRelations=store.personRelations,registry=null,memoryGroupEnabled=false,recallBudgetMs=1600}){
+  Object.assign(this,{store,ledger,sessions,workspace,accountId,generation,signal,retrieval,growth,boundary,
+   personRelations,registry,memoryGroupEnabled,recallBudgetMs});
   this.gateway=new MemoryGateway({store,ledger,accountId,generation,workspaceId:workspace.id});
   this.recalls=new Map();
   ledger.db.exec(`CREATE TABLE IF NOT EXISTS memory_operations(event_id TEXT PRIMARY KEY REFERENCES inbox(event_id),hash TEXT NOT NULL,status TEXT NOT NULL,result TEXT);
@@ -43,11 +46,54 @@ export class MemoryCoordinator {
   const work=this.workFor(sessionId);
   if(!work)throw new Error('本轮已结束，没有可用的微信轮次；直接回复或输出 [SKIP]');
   const turn=this.gateway.turn(sessionId,work.request_id);
+  turn.sourceRevoked=id=>this.boundary?.sourceRevoked?.(id);
+  if(turn.event.chatType==='group'){
+   const peer=this.registry?.get(turn.event.chatId)??turn.event;
+   turn.groupMembers=groupMemberAliases(this.store,peer,[turn.event,...(turn.lineSpeakers??[])]);
+   for(const owner of this.registry?.list()??[]){
+    if(owner.chatType!=='private'||owner.isMaster!==true)continue;
+    const names=turn.groupMembers.get(owner.chatId)??new Set();
+    for(const label of ['主人',owner.displayName,owner.alias,this.store.personLabel(owner.chatId)])if(label)names.add(label);
+    turn.groupMembers.set(owner.chatId,names);
+   }
+  }
   return Object.freeze({
    observe:input=>this.growth.observe(turn,input),
    boundary:input=>this.growth.boundary(turn,input),
    context:options=>this.growthContext(sessionId,options)
   });
+ }
+ groupRelation(sessionId,input={},call){
+  const denied={ok:false,error:'群内关系工具仅限开启群记忆的常规群聊使用'};
+  if(!this.memoryGroupEnabled||!this.personRelations||!sessionId)return denied;
+  const work=this.ledger.db.prepare(`SELECT w.request_id FROM event_work w JOIN inbox i USING(event_id)
+   WHERE w.session_id=? AND i.state='processing' ORDER BY w.created_at DESC`).all(sessionId)
+   .find(row=>!this.sessions?.activeTurn||this.sessions.activeTurn(sessionId,row.request_id,call?.id?call:undefined));
+  if(!work)return denied;
+  let turn;
+  try{turn=this.gateway.turn(sessionId,work.request_id);}catch{return denied;}
+  const event=turn.event;
+  const peer=this.registry?.get(event.chatId);
+  if(event.chatType!=='group'||peer?.chatType!=='group'||peer.groupMode!=='regular')return denied;
+  const {action,personA,personB,relation,quote}=input;
+  if(!['observe','remove'].includes(action))return{ok:false,error:'群内关系操作无效'};
+  const members=groupMemberAliases(this.store,peer,[turn.event,...(turn.lineSpeakers??[])]);
+  const subjectA=resolveGroupMember(members,personA),subjectB=resolveGroupMember(members,personB);
+  if(!subjectA||!subjectB||subjectA===subjectB)return{ok:false,error:'需要两个可以唯一识别且不同的本群成员'};
+  const target={scope:turn.scope,subjectA,subjectB};
+  try{
+   const source=this.gateway.groupQuote(turn,quote,this.boundary);
+   if(!source)return{ok:false,error:'需要本轮群消息中可唯一定位的精确原文'};
+   const named=groupMembersNamedIn(quote,members);
+   const firstPerson=/(?:我|咱|俺|本人)/u.test(String(quote??''));
+   const refers=uid=>named.has(uid)||(firstPerson&&uid===source.senderId);
+   if(![subjectA,subjectB].every(refers))return{
+    ok:false,saved:false,error:'relation-quote-mismatch',note:'引文未指向这两位群成员，不能记录无关成员的关系。'};
+   if(action==='remove')return{ok:true,removed:Boolean(this.personRelations.remove(target))};
+   const item=this.personRelations.observe({...target,accountId:event.accountId,chatId:event.chatId,
+    relation,quote,eventId:source.eventId});
+   return{ok:true,id:item.id};
+  }catch(error){return{ok:false,error:error.message};}
  }
  growthContext(sessionId,options){
   try{
@@ -62,7 +108,7 @@ export class MemoryCoordinator {
    return text;
   }catch{return '';}
  }
- renderPersonCards(event,{targets,maxChars=320,includeCandidatesFor=null,maxPerPerson=6,sourceIds,growthDeps,nameOf}={}){
+ renderPersonCards(event,{targets,maxChars=320,includeCandidatesFor=null,maxPerPerson=6,sourceIds,revocationIds,growthDeps,relationDepsByLine,nameOf}={}){
   if(!event)return '';
   try{
    const destination=this.store.policy?.resolveWechat(event)??null;
@@ -70,6 +116,9 @@ export class MemoryCoordinator {
    return renderPersonCards({
     store:this.store,
     growth:this.growth,
+    relations:event.chatType==='group'&&this.memoryGroupEnabled&&this.registry?.get(event.chatId)?.groupMode==='regular'
+     ?this.personRelations:null,
+    sourceRevoked:id=>this.boundary?.sourceRevoked?.(id),
     policy:this.store.policy,
     destination,
     scope,
@@ -78,7 +127,9 @@ export class MemoryCoordinator {
     maxChars,
     maxPerPerson,
     sourceIds,
+     revocationIds,
     growthDeps,
+    relationDepsByLine,
     nameOf,
    });
   }catch(error){console.error('[yuyu] person card view failed',error?.message??error);return '';}
@@ -103,6 +154,11 @@ export class MemoryCoordinator {
   if(!this.retrieval)return{text:'',items:[],degraded:'retrieval-disabled'};
   const scope=JSON.stringify([event.accountId,event.chatType,event.chatId]);
   let recall;
+  if(this.store.segments){
+   excludeEventIds=new Set(excludeEventIds??[]);
+   this.renderPersonCards(event,{maxChars:360,sourceIds:excludeEventIds,revocationIds:excludeEventIds});
+   archive=archive&&event.mentionedSelf===true;
+  }
   try{recall=await this.retrieval.recall({sessionId,query:query??event.text,recent,scope,scopeOnly,destination:this.store.policy?.resolveWechat(event),archive,signal,budgetMs,mention,excludeEventIds});}
   catch(error){recall={text:'',items:[],degraded:error?.code??'recall-error'};}
   if(recall?.text&&!scopeOnly)this.recalls.set(sessionId,recall);
@@ -221,6 +277,13 @@ export class MemoryCoordinator {
    return text.length>maxChars?text.slice(0,maxChars-1)+'…':text;
   }catch(error){console.error('[yuyu] person card failed',error?.message??error);return '';}
  }
+  rotateRecall(previous,current,recall){
+   if(previous===current)return;
+   this.clearRecalls(previous);
+   this.clearRecalls(current);
+   if(recall?.items?.length&&recall.policyRevision===this.store.policy?.revision&&this.boundary?.sessionCurrent(current)!==false)
+    this.recalls.set(current,recall);
+  }
   context(sessionId){
   try{
    const work=this.workFor(sessionId);
@@ -302,6 +365,7 @@ export class MemoryCoordinator {
       AND COALESCE(json_extract(payload,'$.origin'),'inbound')<>'proactive'
      ORDER BY rowid DESC LIMIT 3`).all(event.accountId,event.generation,event.chatType,event.chatId).map(row=>row.text).filter(Boolean).reverse();
     const excluded=new Set(excludeEventIds??[]);
+    if(!command&&this.store.segments)this.renderPersonCards(event,{sourceIds:excluded,revocationIds:excluded});
     if(!command&&destination&&this.retrieval.recentCrossChannel){
      const bridge=this.retrieval.recentCrossChannel(destination);
      for(const item of bridge?.items??[]){
@@ -343,13 +407,14 @@ export class MemoryCoordinator {
   else{
    const scope=JSON.stringify([event.accountId,event.chatType,event.chatId]);
    const rows=destination&&event.chatType==='private'?policy.matchingFacts(destination,command.text):
-    this.store.db.prepare('SELECT id FROM facts WHERE scope=? AND subject=? AND text=? ORDER BY created_at DESC').all(scope,event.senderId,command.text);
+    this.store.db.prepare("SELECT id FROM facts WHERE scope=? AND subject=? AND normalize_fact(text)=normalize_fact(?) AND status IN ('active','candidate') ORDER BY created_at DESC").all(scope,event.senderId,command.text);
    let blocked=false;
-   if(correct&&rows.length){
+   const committed=correct&&this.store.db.prepare(`SELECT 1 FROM facts f JOIN revocations.revocations r ON r.fact_id=f.replaces
+        WHERE f.event_id=? AND f.source_kind='correction' AND r.reason='corrected'`).get(event.eventId);
+      if(correct&&rows.length&&!committed){
     try{
-     if(destination&&event.chatType==='private')this.store.correctFromEvidence(rows[0],evidence,destination);
-     else bound.correctExplicit(rows[0].id);
-     for(const row of rows.slice(1))if(destination&&event.chatType==='private')this.store.adminRevoke(row.id,'corrected');else bound.forget(row.id);
+     if(destination&&event.chatType==='private')this.store.correctFromEvidence(rows[0],evidence,destination,rows.slice(1));
+     else bound.correctExplicit(rows[0].id,rows.slice(1));
     }
     catch(error){if(error.message!=='内容已撤销，不能由导入或重复提炼恢复')throw error;blocked=true;}
    }
@@ -366,7 +431,15 @@ export class MemoryCoordinator {
      const retained=await this.sessions.repairHistory(binding.session_id,plan,this.signal);
      this.boundary.finishRepair(binding.session_id,plan,retained,revision);
      sessionId=binding.session_id;
-    }else sessionId=await this.sessions.createInWorkspace(this.workspace.id,this.signal);
+    }else{
+     const inheritedModel=(typeof this.sessions.readModelSelection==='function'
+       ?await this.sessions.readModelSelection(binding.session_id,this.signal).catch(()=>null)
+       :null)??this.ledger.getChatDefaultModel?.(event.accountId,event.generation,event.chatType,event.chatId)??null;
+     sessionId=await this.sessions.createInWorkspace(this.workspace.id,this.signal);
+     if(inheritedModel&&typeof this.sessions.applyModelSelection==='function'){
+       try{await this.sessions.applyModelSelection(sessionId,inheritedModel,this.signal,{allowGlobalFallback:false});}catch(error){if(this.signal?.aborted)throw error;}
+     }
+    }
     this.signal.throwIfAborted();
     this.ledger.tx(()=>{
      this.ledger.db.prepare('UPDATE conversation_bindings SET session_id=? WHERE binding_key=?').run(sessionId,bindingKey);
@@ -374,7 +447,7 @@ export class MemoryCoordinator {
     });
     this.recalls.delete(binding.session_id);
    }
-   result=correct?{promptText:blocked?'用户提出的更正目标内容存在遗忘记录，宿主拒绝重新激活，未完成更正。请如实简短说明。':rows.length?'用户明确更正了一条长期事实。宿主已保存更正的新内容，撤销旧内容，并重建不带旧对话的原生上下文。请简短确认，不复述旧内容。':'用户要求更正一条资料，但没有找到匹配事实，未新增资料。原生上下文已重建。请如实说明，可提示用“记住：内容”明确保存。',memoryResult:blocked?'revoked-content-rejected':rows.length?'corrected':'not-found',contextRebuilt:true}:
+   result=correct?{promptText:blocked?'用户提出的更正目标内容存在遗忘记录，宿主拒绝重新激活，未完成更正。请如实简短说明。':(committed||rows.length)?'用户明确更正了一条长期事实。宿主已保存更正的新内容，撤销旧内容，并重建不带旧对话的原生上下文。请简短确认，不复述旧内容。':'用户要求更正一条资料，但没有找到匹配事实，未新增资料。原生上下文已重建。请如实说明，可提示用“记住：内容”明确保存。',memoryResult:blocked?'revoked-content-rejected':(committed||rows.length)?'corrected':'not-found',contextRebuilt:true}:
     {promptText:'用户请求忘记一条资料。宿主已撤销匹配的长期记忆，并清理了旧对话上下文。请简短确认，不复述原资料。原始归档仍保留。',memoryResult:'forgotten',contextRebuilt:true};
   }
   this.ledger.db.prepare("UPDATE memory_operations SET status='done',result=? WHERE event_id=?").run(JSON.stringify(result),event.eventId);

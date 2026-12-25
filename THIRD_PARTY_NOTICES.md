@@ -1,7 +1,7 @@
 # Third-Party Notices & Acknowledgements
 
-This repository (`yuyu-dsh-v3`) is distributed under the MIT License (see `LICENSE`).
-Its design references the following open-source projects and community works, whose original licenses and attributions are preserved below. No proprietary runtimes, closed-source wheels, or decryption tools are bundled in this repository.
+This repository (`yuyu-dsh-v3`, v4.0.1) is distributed under the MIT License (see `LICENSE`).
+As of **v4.0.0**, Yuyu runs completely independently with its own native memory engine, hybrid vector retrieval, persona publishing store, Extension Host v2, and built-in Bilibili extension — requiring no external plugin runtime. Its historical design references the following open-source projects and community works, whose original licenses and attributions are preserved below. No proprietary runtimes, closed-source wheels, or decryption tools are bundled in this repository.
 
 ---
 
@@ -16,7 +16,7 @@ Its design references the following open-source projects and community works, wh
 
 - **Scope**:
   - Pure-logic dialogue rhythm & safety modules (`src/harness/conversation-closure.js`, `src/harness/group-policy.js`, `src/harness/turn-guard.js`, `src/harness/wake-filter.js`) reference design patterns from SurfCore.
-  - Optional runtime host service contracts (`contracts/core-v1/surfcore/`) target SurfCore's versioned DSH service interfaces (`surfcore.yuyu.memory.v1`, `surfcore.bili.control.v1`).
+  - Historical compatibility contracts (`contracts/core-v1/surfcore/`) and the standalone offline migration utility (`scripts/migrate-from-surfcore.mjs`) support migrating data from legacy SurfCore installations into Yuyu v4's native storage.
 
 ```text
 MIT License

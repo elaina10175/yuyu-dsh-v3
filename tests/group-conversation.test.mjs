@@ -111,13 +111,15 @@ function batchFixture(t,{continuous=false,groupChat={}}={}){
   const dir=mkdtempSync(path.join(tmpdir(),'yuyu-batch-'));
   const file=path.join(dir,'host.sqlite');
   const turns=new Map();
-  let now=100_000,ledger,dispatcher,createdSessions=0;
+  let now=100_000,ledger,dispatcher,controller,createdSessions=0;
   const reply='我看了你前面那几句话，我觉得可以先把第一件事做完，这样后面的步骤会好安排一些。'
     +'如果你待会还有空，也可以把第二件事的细节一并发我，我帮你看看哪里需要提前准备。'
     +'等我们把需要准备的东西列清楚，再一起约时间就比较容易了。';
   function restart(){
+    controller?.abort();
     ledger?.close();
     ledger=new Ledger(file);
+    controller=new AbortController();
     const boundary=new WechatMemoryBoundary({ledger,accountId,generation,policy:{
       revision:'1',resolveWechat:event=>event,authorizeSameConversationSource:()=>true,sourceIsRevoked:()=>false,
     }});
@@ -131,13 +133,13 @@ function batchFixture(t,{continuous=false,groupChat={}}={}){
       },
       activeTurn(_sessionId,requestId){return turns.get(requestId)?.final.turnId;},
     };
-    dispatcher=new TextDispatcher({ledger,accountId,generation,workspace:{id:'ws'},signal:new AbortController().signal,
+    dispatcher=new TextDispatcher({ledger,accountId,generation,workspace:{id:'ws'},signal:controller.signal,
       sessions:peerSessions,regularGroupSessions:peerSessions,now:()=>now,batchReplies:true,deferGroupContext:true,
       groupToolReplies:true,sparseGroupCapture:true,boundary,crossTalk:{mode:'off'},groupChat:{continuous,maxBubbles:3,...groupChat},
       peers:[{chatId:'friend',chatType:'private',replying:true},{chatId:groupId,chatType:'group',groupMode:'regular',replying:true}]});
   }
   restart();
-  t.after(()=>{ledger.close();rmSync(dir,{recursive:true,force:true});});
+  t.after(()=>{controller.abort();ledger.close();rmSync(dir,{recursive:true,force:true});});
   return {
     turns,restart,get ledger(){return ledger;},get dispatcher(){return dispatcher;},get createdSessions(){return createdSessions;},
     async tick(at){now=at;await dispatcher.tick();},
@@ -164,7 +166,7 @@ test('私聊 1.5 秒合并三句，重启和事件重投不新开回合，窗口
   f.restart();
   await f.tick(101_501);
   assert.equal(f.turns.size,1);
-  assert.equal(f.ledger.db.prepare('SELECT count(*) n FROM outbox').get().n,2);
+  assert.equal(f.ledger.db.prepare('SELECT count(*) n FROM outbox').get().n,3);
   await f.tick(103_000);
   assert.equal(f.turns.size,2);
   assert.equal(f.createdSessions,1);
@@ -182,9 +184,9 @@ test('私聊遇到明显的记忆命令和图片时单独提交',async t=>{
   await f.tick(104_004);
   const submitted=[...f.turns.values()].map(turn=>turn.text);
   assert.equal(submitted.length,3);
-  assert.match(submitted[0],/【当前时间】[\s\S]*\n\n晚上好$/u);
-  assert.match(submitted[1],/【当前时间】[\s\S]*\n\n记住：晚上八点开会$/u);
-  assert.match(submitted[2],/【当前时间】[\s\S]*\n\n\[图片\]$/u);
+  assert.match(submitted[0],/【现在】[\s\S]*\n\n晚上好$/u);
+  assert.match(submitted[1],/【现在】[\s\S]*\n\n记住：晚上八点开会$/u);
+  assert.match(submitted[2],/【现在】[\s\S]*\n\n\[图片\]$/u);
   for(const text of submitted)assert.doesNotMatch(text,/对方连发的消息/u);
   assert.doesNotMatch(submitted[0],/记住：晚上八点开会|\[图片\]/u);
   assert.doesNotMatch(submitted[1],/晚上好|\[图片\]/u);
@@ -218,7 +220,7 @@ test('稀疏群在 2.2 秒窗内合并消息，窗内 @ 升级主消息，补充
   assert.match(first.text,/我有一件事情[^\n]+\n[^\n]+其实我刚刚想起来[^\n]+\n[^\n]+点名你，请优先回答[^\n]+这件事你觉得怎么样/u);
   assert.doesNotMatch(first.text,/另一个问题/u);
   await f.tick(102_201);
-  assert.equal(f.ledger.db.prepare('SELECT count(*) n FROM outbox').get().n,2);
+  assert.equal(f.ledger.db.prepare('SELECT count(*) n FROM outbox').get().n,3);
   await f.tick(103_199);
   assert.equal(f.turns.size,1);
   await f.tick(103_200);
@@ -338,10 +340,11 @@ test('批处理默认等待时间保留未说完句子的延长窗口', async ()
 function continuousRegressionFixture(t, options = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), 'yuyu-cont-fix-'));
   const ledger = new Ledger(path.join(dir, 'host.sqlite'));
+  const controller = new AbortController();
   const transportFile = path.join(dir, 'transport.sqlite');
   const transport = new DatabaseSync(transportFile);
   const store = new MemoryStore(path.join(dir, 'memory.sqlite'), path.join(dir, 'revocations.sqlite'), { now: () => 100_000 });
-  t.after(() => { store.close(); transport.close(); ledger.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { controller.abort(); store.close(); transport.close(); ledger.close(); rmSync(dir, { recursive: true, force: true }); });
   transport.exec('CREATE TABLE observations(source_id TEXT PRIMARY KEY,payload TEXT,hash TEXT)');
   let now = 100_000;
   const turns = new Map();
@@ -367,7 +370,7 @@ function continuousRegressionFixture(t, options = {}) {
   };
   const peer = { chatId: groupId, chatType: 'group', groupMode: 'regular', replying: true, members: { member: '群友甲', member2: '群友乙' } };
   const dispatcher = new TextDispatcher({
-    ledger, accountId, generation, workspace: { id: 'ws' }, signal: new AbortController().signal,
+    ledger, accountId, generation, workspace: { id: 'ws' }, signal: controller.signal,
     sessions: peerSessions, regularGroupSessions: peerSessions, now: () => now,
     batchReplies: true, deferGroupContext: true, groupToolReplies: true, sparseGroupCapture: true,
     boundary, crossTalk: { mode: 'off' }, groupChat: { enabled: true, continuous: true, maxBubbles: 3 },
@@ -400,6 +403,37 @@ function continuousRegressionFixture(t, options = {}) {
     admit(at, ...events) { now = at; return dispatcher.groupAdmission.admit(events); },
   };
 }
+
+test('群工具提交到入箱只在轻松可旁听轮允许一个问号，合法双气泡照发', async t => {
+  for (const [input, args, expected, direct] of [
+    ['哈哈我又把鞋穿反了', { text: '？' }, ['？']],
+    ['笑死我了', { messages: ['?', '？'] }, ['?']],
+    ['哈哈我又把鞋穿反了', { text: '???' }, []],
+    ['刚才还有件事', { text: '？' }, []],
+    ['车站怎么走？', { text: '?' }, []],
+    ['帮我查一下车票', { text: '？' }, []],
+    ['@羽羽 来啦', { text: '？' }, [], true],
+    ['那就这么定了', { messages: ['好呀', '明早九点见'] }, ['好呀', '明早九点见']],
+  ]) {
+    const f = continuousRegressionFixture(t);
+    f.dispatcher.groupGate.noteConfirmedReply(groupId, { turnKey: 'last', at: 99000 });
+    const event = f.makeMsg(901, 100000, input, direct ?
+      { groupTrigger: 'mention', mentionedSelf: true } : { groupTrigger: 'conversation' });
+    f.putObs(event);
+    assert.deepEqual(f.admit(100000, event), [event.eventId], input);
+    f.ledger.receive([event], 100000);
+    await f.tick(106500);
+    const [turn] = f.turns.values();
+    const send = (args, id) => f.dispatcher.groupAction(turn.sessionId, 'send', args, { id, name: 'yuyu_group_send' });
+    assert.throws(() => send({ text: '？wxid_fixture' }, 'leak'), /敏感内容/u);
+    assert.throws(() => send({ text: '【当前群消息】内部说明\n？' }, 'strip'), /敏感内容/u);
+    assert.equal(send(args, 'send').accepted, true);
+    if (input === '刚才还有件事') f.dispatcher.groupGate.noteSeriousContext(groupId, '我刚刚失恋了', 'later');
+    turn.final = { status: 'ready', turnId: turn.turnId, text: '' };
+    await f.tick(107000);
+    assert.deepEqual(f.ledger.db.prepare('SELECT text FROM outbox ORDER BY bubble').all().map(row => row.text), expected, input);
+  }
+});
 
 test('群聊按本群已送达的羽羽发言判断「嗯」能否收尾', async t => {
   for (const [previous, blocked] of [['还想让我陪你聊会儿吗？', true], ['那你早点休息呀', false]]) {
@@ -454,6 +488,7 @@ test('群聊 wait 用最新批次重判：道别后的求助须由原提问者�
 
 test('Fix 1a: 发气泡与处理期间非 @ 续聊可排队等待发完后再合批，不抢后续准入且跳过已读来源', async t => {
   const f = continuousRegressionFixture(t);
+  f.dispatcher.groupGate.noteConfirmedReply(groupId, { turnKey: 'warmup', at: 99_000 });
   const m1 = f.makeMsg(1, 100_000, '@羽羽 在不在', { groupTrigger: 'mention', mentionedSelf: true });
   f.putObs(m1);
   assert.deepEqual(f.admit(100_000, m1), [m1.eventId]);
@@ -619,6 +654,7 @@ test('Fix 1c & Fix 2: continuous 8 秒节流只拦 skipped，且 pat/直接点�
 
 test('异步 turnText 窗口提前置为 processing 不阻断后续准入，边界失效时完整回滚', async t => {
   const f = continuousRegressionFixture(t);
+  f.dispatcher.groupGate.noteConfirmedReply(groupId, { turnKey: 'warmup', at: 99_000 });
   const m1 = f.makeMsg(41, 100_000, '@羽羽 看下状态', { groupTrigger: 'mention', mentionedSelf: true });
   f.putObs(m1);
   assert.deepEqual(f.admit(100_000, m1), [m1.eventId]);
@@ -642,7 +678,7 @@ test('异步 turnText 窗口提前置为 processing 不阻断后续准入，边�
   assert.ok(wPaused);
   assert.equal(wPaused.input_text, null);
 
-  // turnText 未返回期间，非 @ 续聊仍可利用 processing+mentioned 立即准入
+  // turnText 未返回期间，已在互动窗口的非 @ 续聊仍可准入并等待。
   const m2 = f.makeMsg(42, 106_200, '顺便再问一句', { groupTrigger: 'conversation' });
   f.putObs(m2);
   assert.deepEqual(f.admit(106_200, m2), [m2.eventId]);
@@ -835,6 +871,7 @@ test('groupAction / finishGroupAction 防误吞：pat 拒收尾、定论后禁 w
 
   // wait 遇到「记住：…」记忆命令必须停在前一条，命令保留在 inbox received
   const fMem = continuousRegressionFixture(t);
+  fMem.dispatcher.groupGate.noteConfirmedReply(groupId, { turnKey: 'warmup', at: 139_000 });
   const mMain = fMem.makeMsg(74, 140_000, '@羽羽 看这里', { groupTrigger: 'mention', mentionedSelf: true });
   fMem.putObs(mMain);
   assert.deepEqual(fMem.admit(140_000, mMain), [mMain.eventId]);
@@ -1037,8 +1074,8 @@ test('群工具发送与现场快照拦截 Qwen XML 工具标签碎片且不吞�
   assert.equal(recentTexts.some(t => /<\/text>|<\/function>/u.test(t)), false);
 });
 
-test('3.3.4 方案 A：主动插话（model-wake / free-chat）必须接话并禁 skip/dive/close，续聊尾巴（engaged）仍允许自然收尾或跳过', async t => {
-  // 1) model-wake：提示词明确必接、持久化 wake_reason、拒绝 skip/dive/close（含重启后从 DB 恢复），旁观敷衍词触发重试而非沉默
+test('自主插话允许显式 skip，禁止 dive/close，续聊尾巴（engaged）仍允许自然收尾或跳过', async t => {
+  // 1) model-wake：提示词明确可旁听、持久化 wake_reason、拒绝 dive/close（含重启后从 DB 恢复），旁观敷衍词触发重试而非沉默
   const f = continuousRegressionFixture(t);
   const mModel = f.makeMsg(201, 100_000, '今天晚饭吃寿喜锅还是麻辣烫呀', { groupTrigger: 'sample' });
   f.putObs(mModel);
@@ -1049,15 +1086,15 @@ test('3.3.4 方案 A：主动插话（model-wake / free-chat）必须接话并�
   assert.equal(f.turns.size, 1);
 
   const [turnModel] = f.turns.values();
-  assert.match(turnModel.text, /本轮已触发主动接话/);
-  assert.doesNotMatch(turnModel.text, /yuyu_group_skip|yuyu_group_close/);
+  assert.match(turnModel.text, /yuyu_group_skip/);
+  assert.doesNotMatch(turnModel.text, /yuyu_group_dive|yuyu_group_close/);
 
   const wModel = f.ledger.db.prepare('SELECT session_id,request_id,wake_reason FROM event_work WHERE event_id=?').get(mModel.eventId);
   assert.equal(wModel.wake_reason, 'model-wake');
 
-  // 清空内存 wakeReasons（模拟恢复/跨事件循环），验证仅凭持久化列 + 准入表仍硬拒 skip / dive / close
+  // 清空内存 wakeReasons（模拟恢复/跨事件循环），验证仅凭持久化列 + 准入表仍硬拒 dive / close
   f.dispatcher.wakeReasons.clear();
-  for (const kind of ['skip', 'dive', 'close']) {
+  for (const kind of ['dive', 'close']) {
     const refused = await f.dispatcher.groupAction(
       wModel.session_id,
       kind,
@@ -1069,14 +1106,14 @@ test('3.3.4 方案 A：主动插话（model-wake / free-chat）必须接话并�
     assert.equal(refused.reason, 'proactive-wake-must-reply');
   }
 
-  // 提交纯旁观套话（「我当观众就好」）绝不能发进群或静默跳过，应退回带主动必接提示的重试轮
+  // 提交纯旁观套话（「我当观众就好」）绝不能发进群或静默跳过，应退回带可选旁听提示的重试轮
   f.dispatcher.groupAction(wModel.session_id, 'send', { text: '我当观众就好' }, { id: 'sd-spectator', name: 'yuyu_group_send' });
   f.turns.set(turnModel.requestId, { ...turnModel, final: { status: 'ready', turnId: turnModel.turnId, text: '' } });
   await f.tick(107_000);
   assert.equal(f.ledger.db.prepare('SELECT count(*) n FROM outbox WHERE event_id=?').get(mModel.eventId).n, 0);
   const wRetry = f.ledger.db.prepare('SELECT request_id,input_text FROM event_work WHERE event_id=?').get(mModel.eventId);
   assert.match(wRetry.request_id, /:group-tool-retry$/);
-  assert.match(wRetry.input_text, /本轮已触发主动接话/);
+  assert.match(wRetry.input_text, /yuyu_group_skip/);
 
   await f.tick(107_200);
   const retryTurn = [...f.turns.values()][1];
@@ -1087,7 +1124,7 @@ test('3.3.4 方案 A：主动插话（model-wake / free-chat）必须接话并�
   assert.deepEqual(outModel.map(r => r.text), ['那肯定寿喜锅呀', '蘸无菌蛋超香']);
   f.ledger.db.prepare("UPDATE outbox SET status='confirmed' WHERE event_id=?").run(mModel.eventId);
 
-  // 2) free-chat（概率抽中唤醒）：同样走必接分支，拒 skip 后必须 send
+  // 2) free-chat（概率抽中唤醒）：仍可以 send
   const fFree = continuousRegressionFixture(t, {
     groupChat: { enabled: true, continuous: true, freeChatChance: 1, cooldownSec: 0, maxBubbles: 3 },
     random: () => 0,
@@ -1099,13 +1136,9 @@ test('3.3.4 方案 A：主动插话（model-wake / free-chat）必须接话并�
   await fFree.tick(206_500);
   assert.equal(fFree.turns.size, 1);
   const [turnFree] = fFree.turns.values();
-  assert.match(turnFree.text, /本轮已触发主动接话/);
+  assert.match(turnFree.text, /yuyu_group_skip/);
   const wFree = fFree.ledger.db.prepare('SELECT session_id,wake_reason FROM event_work WHERE event_id=?').get(mFree.eventId);
   assert.equal(wFree.wake_reason, 'free-chat');
-  const freeSkip = await fFree.dispatcher.groupAction(wFree.session_id, 'skip', {}, { id: 'free-skip', name: 'yuyu_group_skip' });
-  assert.equal(freeSkip.refused, true);
-  assert.equal(freeSkip.reason, 'proactive-wake-must-reply');
-
   fFree.dispatcher.groupAction(wFree.session_id, 'send', { text: '想去逛漫展凑个热闹' }, { id: 'free-send', name: 'yuyu_group_send' });
   fFree.turns.set(turnFree.requestId, { ...turnFree, final: { status: 'ready', turnId: turnFree.turnId, text: '' } });
   await fFree.tick(207_000);
@@ -1133,4 +1166,43 @@ test('3.3.4 方案 A：主动插话（model-wake / free-chat）必须接话并�
   await fFree.tick(217_000);
   assert.equal(fFree.ledger.db.prepare('SELECT state FROM inbox WHERE event_id=?').get(mTail.eventId).state, 'skipped');
   assert.equal(fFree.ledger.db.prepare('SELECT reason FROM event_work WHERE event_id=?').get(mTail.eventId).reason, 'conversation-closed');
+});
+
+test('自主模型和随机轮只允许显式旁听，漏调工具重试，过期时保留已并入的直叫', async t => {
+  for (const mode of ['model-wake', 'free-chat', 'missing', 'expired', 'direct', 'incomplete']) {
+    const f = continuousRegressionFixture(t);
+    const msg = f.makeMsg(701, 100_000, '今晚的星星可真亮', { groupTrigger: 'sample' });
+    f.putObs(msg);
+    const reason = mode === 'free-chat' ? mode : 'model-wake';
+    f.dispatcher.groupAdmission.admitObserved(msg, reason);
+    f.dispatcher.groupGate.noteTopicWake(groupId, { eventId: msg.eventId, reason });
+    f.ledger.receive([msg], 100_000);
+    await f.tick(106_000);
+    const [turn] = f.turns.values();
+    const work = () => f.ledger.db.prepare('SELECT * FROM event_work WHERE event_id=?').get(msg.eventId);
+    const act = (kind, args = {}) => f.dispatcher.groupAction(turn.sessionId, kind, args, { id: kind, name: 'yuyu_group_' + kind });
+    if (mode === 'direct') {
+      f.now = 107_000;
+      f.putObs(f.makeMsg(702, f.now, '@羽羽 你能看到吗', { mentionedSelf: true, senderId: 'member2' }));
+      assert.equal((await act('wait', { seconds: 1 })).items.length, 1);
+    }
+    if (mode === 'incomplete') f.ledger.db.prepare('UPDATE event_work SET batch_source_ids=?').run('["missing"]');
+    if (['model-wake', 'free-chat'].includes(mode)) {
+      assert.equal(act('dive').refused, true);
+      assert.equal(act('close').refused, true);
+      assert.equal(act('skip').accepted, true);
+    } else if (mode !== 'missing') {
+      if (mode !== 'expired') assert.equal(act('skip').refused, true);
+      act('send', { text: '窗外能看见几颗星星' });
+    }
+    turn.final = { status: 'ready', turnId: turn.turnId, text: '' };
+    const required = ['direct', 'incomplete'].includes(mode);
+    await f.tick(required || mode === 'expired' ? 146_000 : 108_000);
+    assert.equal(f.ledger.db.prepare('SELECT count(*) n FROM outbox').get().n, Number(required), mode);
+    if (mode === 'missing') assert.match(work().request_id, /group-tool-retry/);
+    else if (!required) {
+      assert.equal(work().reason, mode === 'expired' ? 'autonomous-expired-before-enqueue' : 'group-tool-skip');
+      assert.equal(f.dispatcher.groupGate.stats().perChat[groupId].engaged, false);
+    }
+  }
 });

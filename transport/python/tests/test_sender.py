@@ -1,8 +1,11 @@
 from pathlib import Path
+import json
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
+from unittest.mock import Mock, patch
 from yuyu_transport.spool import Spool
 from yuyu_transport.sender import Sender
 from yuyu_transport.database_reader import SourceUnavailable
@@ -78,6 +81,41 @@ class SenderTests(unittest.TestCase):
         return Sender(self.spool, host or Host(), self.ui, self.evidence, [peer], self.stop,
                       clock=lambda: 2000, ack_seconds=0, verify_group=verify_group)
 
+    def test_cancelled_lease_is_aborted_before_same_group_successor_begins(self):
+        for explicit in (True, False):
+            with self.subTest(explicit=explicit):
+                first = group_command(f'old-{explicit}')
+                successor = dict(group_command(f'urgent-{explicit}', lease='next-lease'), text='紧急回复')
+                cancelled = set()
+                host = BlockedHost()
+                authorize = host.request
+
+                def request(route, **body):
+                    if route == 'executing' and body['commandId'] in cancelled:
+                        response = dict(body, executing=False)
+                        if explicit:
+                            response['cancelled'] = True
+                        return response
+                    return authorize(route, **body)
+
+                def prepare(*_):
+                    self.assertEqual(self.spool.accept_command(first, 2000), 'received')
+                    cancelled.add(first['commandId'])
+
+                host.request = request
+                self.ui.prepare = prepare
+                self.evidence.group_origin_current = lambda *_: True
+                sender = self.proactive_group_sender(lambda _: 4, host)
+                actions = self.ui.actions
+                self.assertEqual(sender.process(first), 'cancelled-before-executing')
+                self.assertEqual(self.spool.accept_command(first, 2000), 'failed')
+                self.assertEqual(self.ui.actions, actions)
+                self.assertEqual(host.receipts[0]['status'], 'failed')
+                self.ui.prepare = lambda *_: None
+                self.ui.after_commit = lambda: setattr(self.evidence, 'available', True)
+                self.assertEqual(sender.process(successor), 'confirmed')
+                self.assertEqual(self.ui.actions, actions + 1)
+
     def test_proactive_group_retains_prepare_membership_memory_and_confirmed_evidence(self):
         stages = []
         proof = {'sourceEventId': 'fixture-source'}
@@ -148,6 +186,171 @@ class SenderTests(unittest.TestCase):
         self.assertEqual(verified, ['chat-a'])
         self.assertEqual(self.spool.pending_receipts()[0]['status'], 'failed')
 
+    def test_wrong_account_rejected_before_opening_same_name(self):
+        from unittest.mock import Mock
+        from yuyu_transport.windows_uia import ZeroFocusUI
+        ui = ZeroFocusUI.__new__(ZeroFocusUI)
+        ui.bind = Mock(return_value=Mock(ProcessId=91))
+        ui.verify_account_pid = Mock(return_value=False)
+        ui._zero_module, ui.write, ui.commit = Mock(), Mock(), Mock()
+        self.sender.ui = ui
+        self.assertEqual(self.sender.process(command()), 'blocked:account-mismatch')
+        with self.assertRaisesRegex(UIBlocked, 'logged-in account mismatch'):
+            ui.prepare_group('fixture-account', dict(displayName='好友'), 'background-only')
+        self.assertEqual(ui.verify_account_pid.call_count, 2)
+        for method in (ui._zero_module, ui.write, ui.commit):
+            method.assert_not_called()
+
+    def test_restart_manager_resizes_and_ends_session(self):
+        from unittest.mock import Mock, patch
+        from yuyu_transport import wechat_snapshots as snapshots
+        rm = Mock()
+        rm.RmStartSession.return_value = rm.RmRegisterResources.return_value = 0
+
+        def query(session, needed, count, entries, reboot):
+            if entries is None:
+                needed._obj.value = 2
+                return 234
+            self.assertEqual(count._obj.value, 2)
+            entries[0].process.pid, entries[1].process.pid = 12, 34
+            return 0
+
+        rm.RmGetList.side_effect = query
+        with patch.object(snapshots.ctypes, 'WinDLL', return_value=rm, create=True):
+            self.assertEqual(snapshots._database_holders(['fixture.db']), {12, 34})
+            rm.RmRegisterResources.return_value = 5
+            self.assertFalse(snapshots._database_holders(['fixture.db']))
+            self.assertEqual(rm.RmEndSession.call_count, 2)
+
+    def test_database_holders_require_same_weixin_tree(self):
+        from unittest.mock import patch, Mock
+        from yuyu_transport import wechat_snapshots as snapshots
+        source = WeChatSnapshots.__new__(WeChatSnapshots)
+        tree = {1: (0, 'explorer.exe'), 2: (1, 'Weixin.exe'), 3: (2, 'Weixin.exe'),
+                4: (2, 'Weixin.exe'), 5: (1, 'Weixin.exe')}
+        with tempfile.TemporaryDirectory() as folder, patch.object(snapshots.sys, 'platform', 'win32'), \
+                patch.object(snapshots, '_database_holders', return_value={3}) as holders, \
+                patch.object(snapshots, '_process_tree', return_value=tree):
+            source.db = Mock(account_dir=folder)
+            self.assertFalse(source.verify_process_owner(3))
+            wal = Path(folder) / 'db_storage/contact/contact.db-wal'
+            wal.parent.mkdir(parents=True)
+            wal.touch()
+            for pid in (2, 3, 4):
+                self.assertTrue(source.verify_process_owner(pid))
+            holders.assert_called_with([wal])
+            for pid in (0, 1, 5, None):
+                self.assertFalse(source.verify_process_owner(pid))
+            holders.return_value = set()
+            self.assertFalse(source.verify_process_owner(3))
+            holders.side_effect = OSError()
+            self.assertFalse(source.verify_process_owner(3))
+
+    def test_delivery_at_real_typing_boundary(self):
+        from contextlib import nullcontext
+        from itertools import count
+        from types import SimpleNamespace
+        from yuyu_transport import zero_focus as z
+        from yuyu_transport.windows_uia import ZeroFocusUI
+
+        for case, expected in (
+            ('revoked', 'blocked:authorization-revoked'), ('offline', 'blocked:host-unavailable'),
+            ('unique', 'confirmed'), ('same', 'blocked:target-mismatch'),
+            ('database', 'blocked:target-mismatch'), ('rename', 'blocked:target-mismatch'),
+            ('recall', 'blocked:source-changed'), ('group', 'blocked:group-source-changed'),
+            ('memory', 'blocked:memory-source-changed'), ('stop', 'stopped'),
+            ('expiresAt', 'blocked:expired'), ('leaseUntil', 'blocked:expired'),
+            ('switch', 'blocked:zero-chat-mismatch'), ('gbk', 'blocked:zero-gbk-unsupported'),
+        ):
+            with self.subTest(case=case):
+                self.stop.clear()
+                self.evidence.available = False
+                host = BlockedHost()
+                cmd = dict(group_command() if case == 'group' else command(), commandId=case,
+                           sourceCursor='fixture', text='晚安🌙', memorySources=[dict(sourceEventId='history')])
+                if case == 'expiresAt':
+                    cmd['expiresAt'] = cmd['leaseUntil'] - 1
+                peer = dict(chatId='chat-a', displayName='好友', chatType=cmd['chatType'])
+                ui = ZeroFocusUI.__new__(ZeroFocusUI)
+                ui.bind = lambda: SimpleNamespace(NativeWindowHandle=123, ProcessId=42)
+                ui.verify_group_window = Mock()
+                state = dict(chat='好友', value='', nodes=[1]*30, edit=Mock(), send_xy=(1, 2))
+                state['edit'].GetValuePattern.return_value.SetValue.side_effect = lambda v: state.update(value=v)
+                typed, clicks = [], []
+                now = 2000
+                if case in ('revoked', 'offline'):
+                    def recheck(identity, lease):
+                        self.assertEqual(typed, [cmd['text']])
+                        if case == 'offline':
+                            raise OSError('private detail')
+                        return dict(executing=False, cancelled=True)
+                    host.verify_executing = Mock(side_effect=recheck)
+
+                def verify(target):
+                    if case == 'database' or (case == 'rename' and typed):
+                        raise SourceUnavailable('proactive target identity changed or ambiguous')
+
+                def current(*_):
+                    if case == 'switch' and typed:
+                        state.update(chat='B', value='用户草稿')
+                    return not (typed and case in ('recall', 'group'))
+
+                def type_text(text, **kwargs):
+                    nonlocal now
+                    typed.append(text)
+                    state.update(value=text)
+                    if case == 'stop':
+                        self.stop.set()
+                    if case in ('leaseUntil', 'expiresAt'):
+                        now = cmd[case]
+                    return True, []
+
+                def click(*xy):
+                    clicks.append(state['value'])
+                    state.update(value='')
+                    self.evidence.available = True
+
+                self.evidence.private_origin_current = self.evidence.group_origin_current = current
+                self.evidence.memory_sources_current = lambda _: 'history' if typed and case == 'memory' else None
+                sender = Sender(self.spool, host, ui, self.evidence, [peer], self.stop, clock=lambda: now,
+                                ack_seconds=0, verify_group=lambda _: 3, verify_proactive_private=verify)
+                if case == 'same':
+                    sender.learn(dict(chatId='B', displayName='好友（2）'))
+                window = SimpleNamespace(hwnd=123, type_text=type_text, click_screen=click, end_input=Mock())
+                read = lambda *a, **kw: state.copy()
+                timer = Mock(wraps=time)
+                timer.perf_counter_ns.side_effect = count(900_000_000_000, 2_000_000)
+                with patch('yuyu_transport.sender.time', timer), patch.multiple(
+                                    z, user32=Mock(GetForegroundWindow=lambda: 0), _WriteGuard=nullcontext,
+                                    time=Mock(monotonic=lambda: 0), read_ui=read, _ensure_tree=read, WeChatSender=lambda _: window,
+                                    detect_char_mode_cached=lambda *a, **kw: 'gbk' if case == 'gbk' else 'utf16'):
+                    self.assertEqual(sender.process(cmd), expected)
+                timing = self.spool.db.execute(
+                    'SELECT outcome, marks FROM delivery_timing WHERE command_id=? AND lease_id=?',
+                    (case, cmd['leaseId'])).fetchone()
+                self.assertEqual(timing['outcome'], expected)
+                marks = json.loads(timing['marks'])
+                if case == 'unique':
+                    stages = ('accepted', 'initialMemoryChecked', 'initialSourceChecked', 'chatPrepared',
+                              'baselineReady', 'executionAuthorized', 'executionMemoryChecked', 'inputReady',
+                              'typingStarted', 'typingFinished', 'draftVerified', 'beforeClickStart',
+                              'finalMemoryChecked', 'finalSourceChecked', 'verifyExecutingDone',
+                              'clickPosted', 'confirmationStarted', 'confirmed')
+                    self.assertEqual([marks[k] for k in stages], list(range(2, 2 * len(stages) + 1, 2)))
+                self.assertEqual(typed, [] if case in ('same', 'database', 'gbk') else [cmd['text']])
+                self.assertEqual(clicks, [cmd['text']] if case == 'unique' else [])
+                self.assertEqual(state['value'], '用户草稿' if case == 'switch' else '')
+                self.assertEqual(self.spool.accept_command(cmd, 2000), 'confirmed' if case == 'unique' else 'failed')
+                if case in ('revoked', 'offline'):
+                    host.verify_executing.assert_called_once_with(case, cmd['leaseId'])
+                    self.assertIn('beforeClickStart', marks)
+                    self.assertNotIn('verifyExecutingDone', marks)
+                    self.assertNotIn('clickPosted', marks)
+                if case in ('gbk', 'revoked', 'offline', 'stop', 'leaseUntil'):
+                    self.assertEqual(host.receipts[0]['code'], expected)
+                    self.assertEqual(self.spool.pending_receipts()[-1], host.receipts[0])
+                    self.assertEqual(host.receipts[0]['status'], 'failed')
+
     def test_proactive_contact_name_must_identify_exactly_the_selected_chat(self):
         db = sqlite3.connect(':memory:')
         self.addCleanup(db.close)
@@ -157,6 +360,10 @@ class SenderTests(unittest.TestCase):
         verify(db, dict(chatId='fixture-target', displayName='Fixture contact'))
         with self.assertRaises(SourceUnavailable):
             verify(db, dict(chatId='fixture-other', displayName='Fixture contact'))
+        db.execute("UPDATE contact SET remark='新备注'")
+        with self.assertRaises(SourceUnavailable):
+            verify(db, dict(chatId='fixture-target', displayName='Fixture contact'))
+        db.execute("UPDATE contact SET remark=''")
         db.execute('INSERT INTO contact VALUES (?,?,?)', ('fixture-other', 'Another fixture', 'Fixture contact'))
         with self.assertRaises(SourceUnavailable):
             verify(db, dict(chatId='fixture-target', displayName='Fixture contact'))
@@ -283,13 +490,31 @@ class SenderTests(unittest.TestCase):
         self.ui.after_commit = lambda:setattr(self.evidence, 'available', True)
         self.assertEqual(self.sender.process(dict(cmd, commandId='next', leaseId='next-lease')), 'confirmed')
         self.assertEqual(self.ui.actions, 1)
+    def test_timing_storage_failure_keeps_confirmation_and_does_not_resend(self):
+        self.ui.after_commit = lambda: setattr(self.evidence, 'available', True)
+        with patch.object(self.spool, 'record_delivery_timing', side_effect=sqlite3.OperationalError('full')) as record:
+            self.assertEqual(self.sender.process(command()), 'confirmed')
+            record.assert_called_once()
+            self.assertIn('beforeClickStart', record.call_args.args[2])
+        self.assertEqual(self.spool.pending_receipts()[0]['status'], 'confirmed')
+        self.assertEqual(self.sender.process(command()), 'confirmed')
+        self.assertEqual(self.ui.actions, 1)
+
+    def test_timing_clock_failure_does_not_change_delivery(self):
+        self.ui.after_commit = lambda: setattr(self.evidence, 'available', True)
+        timer = Mock(wraps=time)
+        timer.perf_counter_ns.side_effect = [1000, OSError('clock unavailable')]
+        with patch('yuyu_transport.sender.time', timer):
+            self.assertEqual(self.sender.process(command()), 'confirmed')
+        self.assertEqual(self.ui.actions, 1)
+        self.assertEqual(self.spool.pending_receipts()[0]['status'], 'confirmed')
+
     def test_positive_database_evidence_confirms_once(self):
         self.ui.after_commit = lambda:setattr(self.evidence,'available',True)
         self.assertEqual(self.sender.process(command()),'confirmed')
         timing = self.spool.db.execute('SELECT * FROM delivery_timing').fetchone()
         self.assertEqual(timing['outcome'], 'confirmed')
         self.assertEqual(timing['lease_id'], command()['leaseId'])
-        import json
         marks = json.loads(timing['marks'])
         ordered = [marks[key] for key in ('initialSourceChecked', 'chatPrepared', 'baselineReady',
                     'finalSourceChecked', 'clickPosted', 'confirmationStarted', 'confirmed')]

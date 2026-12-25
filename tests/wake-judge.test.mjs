@@ -63,7 +63,7 @@ test('topic judge asks for a clear public opening and preserves the strict JSON 
 test('rules 模式：提到第三人仍然直接不接，行为和 dev.79 一致', () => {
   const gate = createGroupGate({settings: {...DEFAULT_GROUP_CHAT, enabled: true, freeChatChance: 1}, now: clock(), random: dice([0])});
   gate.noteIncoming('g', {senderId: 'a', senderName: '甲', text: '先这样'});
-  assert.deepEqual(gate.decide('g', {eventId: 'e1', senderId: 'a', text: '他刚才说那个不行'}), {wake: false, reason: 'talking-to-others'});
+  assert.deepEqual(gate.decide('g', {eventId: 'e1', senderId: 'a', text: '他刚才说那个不行'}), {wake: false, reason: 'talking-to-others', seriousContext: false});
 });
 
 test('rules+model 模式：第三人称不再一票否决，改为交给模型（返回 ask，不发请求）', () => {
@@ -83,7 +83,7 @@ test('rules+model：点名别的群成员仍然是硬拦，两种模式都保留
     now: clock(), random: dice([0.99]),
   });
   gate.noteIncoming('g', {senderId: 'b', senderName: '小赵', text: '在的'});
-  assert.deepEqual(gate.decide('g', {eventId: 'e2', senderId: 'a', text: '小赵你说呢'}), {wake: false, reason: 'talking-to-others'});
+  assert.deepEqual(gate.decide('g', {eventId: 'e2', senderId: 'a', text: '小赵你说呢'}), {wake: false, reason: 'talking-to-others', seriousContext: false});
   assert.equal(gate.decide('g', {eventId: 'e3', senderId: 'b', text: '今天这个方案我觉得还行'}).reason, 'model-wake-pending');
 });
 
@@ -251,20 +251,20 @@ test('3.3.5 isWakeJudgeErrorReason 与单条 rules+model 故障概率兜底边�
 
   // 正常 model-wake-refused 绝不走概率兜底
   verdicts.set('e-refuse', {wake: false, reason: 'model-wake-refused'});
-  assert.deepEqual(gate.decide('g1', {eventId: 'e-refuse', senderId: 'u1', text: '今天吃啥呀'}), {wake: false, reason: 'model-wake-refused'});
+  assert.deepEqual(gate.decide('g1', {eventId: 'e-refuse', senderId: 'u1', text: '今天吃啥呀'}), {wake: false, reason: 'model-wake-refused', seriousContext: false});
 
   // 接口失败 / 乱码只在未点第三人称且非大群安静时按 freeChatChance 兜底成 free-chat
   verdicts.set('e-fail-3p', {wake: false, reason: 'model-wake-failed'});
-  assert.deepEqual(gate.decide('g1', {eventId: 'e-fail-3p', senderId: 'u1', text: '他刚才说那个不行'}), {wake: false, reason: 'model-wake-failed'});
+  assert.deepEqual(gate.decide('g1', {eventId: 'e-fail-3p', senderId: 'u1', text: '他刚才说那个不行'}), {wake: false, reason: 'model-wake-failed', seriousContext: false});
 
   verdicts.set('e-unclear', {wake: false, reason: 'model-wake-unclear'});
-  assert.deepEqual(gate.decide('g1', {eventId: 'e-unclear', senderId: 'u2', text: '周末想出去逛逛'}), {wake: true, reason: 'free-chat'});
+  assert.deepEqual(gate.decide('g1', {eventId: 'e-unclear', senderId: 'u2', text: '周末想出去逛逛'}), {wake: true, reason: 'free-chat', seriousContext: false});
 
   // 超时（stale askTimes）同样走一次概率兜底，若大群安静则阻断
   assert.equal(gate.decide('g1', {eventId: 'e-stale', senderId: 'u3', text: '晚上开黑不', memberCount: 3}).reason, 'model-wake-pending');
   now.advance(5000);
-  assert.deepEqual(gate.decide('g1', {eventId: 'e-stale', senderId: 'u3', text: '晚上开黑不', memberCount: 3}), {wake: true, reason: 'free-chat'});
+  assert.deepEqual(gate.decide('g1', {eventId: 'e-stale', senderId: 'u3', text: '晚上开黑不', memberCount: 3}), {wake: true, reason: 'free-chat', seriousContext: false});
 
   verdicts.set('e-large', {wake: false, reason: 'model-wake-timeout'});
-  assert.deepEqual(gate.decide('g2', {eventId: 'e-large', senderId: 'u4', text: '大家晚上吃什么', memberCount: 50}), {wake: false, reason: 'large-group-quiet'});
+  assert.deepEqual(gate.decide('g2', {eventId: 'e-large', senderId: 'u4', text: '大家晚上吃什么', memberCount: 50}), {wake: false, reason: 'large-group-quiet', seriousContext: false});
 });

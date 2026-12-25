@@ -1,10 +1,27 @@
 // DSH 原生模型目录发现与一次性轻量推理调用（仅消费 DSH llm / agentDefaultModel，不触碰外部凭据）。
 
+import { captureStreamUsage } from './token-usage.js';
+
 function validRoute(selection) {
   if (!selection || typeof selection !== 'object') return null;
   const provider = typeof selection.provider === 'string' ? selection.provider.trim() : '';
   const model = typeof selection.model === 'string' ? selection.model.trim() : '';
-  return provider && model ? { provider, model } : null;
+  if (!provider || !model) return null;
+  const effort = typeof selection.reasoningEffort === 'string' ? selection.reasoningEffort.trim() : '';
+  return effort ? { provider, model, reasoningEffort: effort } : { provider, model };
+}
+
+function extractReasoningEfforts(raw) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    const id = typeof item === 'string' ? item.trim() : (typeof item?.id === 'string' ? item.id.trim() : '');
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
 }
 
 async function withTimeout(promise, timeoutMs) {
@@ -60,7 +77,19 @@ export async function listDshModels(ctx, { timeoutMs = 4000 } = {}) {
       if (!modelId || seenModels.has(modelId)) continue;
       seenModels.add(modelId);
       const modelName = typeof model?.name === 'string' && model.name.trim() ? model.name.trim() : modelId;
-      models.push({ id: modelId, name: modelName });
+      const efforts = extractReasoningEfforts(model?.reasoning?.efforts);
+      models.push(efforts.length ? { id: modelId, name: modelName, reasoningEfforts: efforts } : { id: modelId, name: modelName });
+    }
+    if (typeof llm.resolveModelInfo === 'function') {
+      const infoTimeout = Math.min(800, Math.max(200, timeoutMs));
+      await Promise.all(models.map(async entryModel => {
+        if (entryModel.reasoningEfforts?.length) return;
+        try {
+          const info = await withTimeout(llm.resolveModelInfo(id, entryModel.id), infoTimeout);
+          const efforts = extractReasoningEfforts(info?.reasoning?.efforts);
+          if (efforts.length) entryModel.reasoningEfforts = efforts;
+        } catch {}
+      }));
     }
     const entry = { id, name, models };
     byId.set(id, entry);
@@ -135,6 +164,7 @@ export async function streamDshText(ctx, {
   timeoutMs = 10_000,
   signal = null,
   disableReasoning = true,
+  recordUsage = true,
 } = {}) {
   const llm = ctx?.get?.('llm') ?? null;
   const started = Date.now();
@@ -163,6 +193,7 @@ export async function streamDshText(ctx, {
 
   let text = '';
   let finish = null;
+  const meter = captureStreamUsage(ctx, route);
   try {
     const request = {
       provider: route.provider,
@@ -176,6 +207,7 @@ export async function streamDshText(ctx, {
       signal: reqSignal,
     };
     for await (const chunk of llm.stream(request)) {
+      meter.observe(chunk);
       if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') {
         text += chunk.text;
       } else if (chunk?.type === 'finish') {
@@ -185,9 +217,9 @@ export async function streamDshText(ctx, {
     const clean = text.trim();
     const ms = Date.now() - started;
     if (finish?.kind === 'stop' || (finish?.kind === 'max-tokens' && clean)) {
-      return { ok: true, text: clean, route, ms, error: null };
+      return { ok: true, text: clean, route, ms, error: null, usage: meter.usage };
     }
-    return { ok: false, text: clean, route, ms, error: finish?.failure?.code || finish?.kind || 'incomplete' };
+    return { ok: false, text: clean, route, ms, error: finish?.failure?.code || finish?.kind || 'incomplete', usage: meter.usage };
   } catch (error) {
     const ms = Date.now() - started;
     const aborted = signal?.aborted ? 'aborted' : (timeoutSignal.aborted || error?.name === 'AbortError' || error?.code === 'ABORT_ERR' ? 'timeout' : null);
@@ -196,7 +228,10 @@ export async function streamDshText(ctx, {
       text: '',
       route,
       ms,
+      usage: meter.usage,
       error: aborted || error?.code || error?.message || 'stream-failed',
     };
+  } finally {
+    if (recordUsage) meter.record();
   }
 }

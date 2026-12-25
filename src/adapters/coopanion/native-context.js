@@ -11,6 +11,10 @@ const scope = identity => JSON.stringify([identity.accountId, identity.epoch, id
 
 export function createNativeContext({ core, memorySources, snapshot, currentIdentity, accepting, now = Date.now }) {
   const contexts = new Map();
+  const recallDiary = () => {
+    try { return core.diary?.recentRecall({ book: 'private', now: now() })?.text ?? ''; }
+    catch { return ''; }
+  };
   const journal = core.identity.db;
   journal.exec(`CREATE TABLE IF NOT EXISTS core_native_commands (
     scope TEXT NOT NULL, event_id TEXT NOT NULL, digest TEXT NOT NULL, result TEXT,
@@ -44,6 +48,25 @@ export function createNativeContext({ core, memorySources, snapshot, currentIden
     return null;
   };
 
+  function personCard(destination,sourceIds,revocationIds) {
+    let personCardText = '';
+    const owner = destination.chatType === 'desktop' && destination.chatId === 'desktop-private' &&
+      core.identity.principal(destination) === 'person:owner';
+    if ((core.growth || core.store?.personDossiers) && owner) {
+      personCardText = renderPersonCards({
+        store: core.store,
+        growth: core.growth,
+        policy: core.policy,
+        destination,
+        scope: destination.scope,
+        targets: [destination.subjectId],sourceIds,revocationIds,
+        maxChars: 360,
+        nameOf: () => '主人',
+      });
+    }
+    return { owner, personCardText };
+  }
+
   function assertCurrent(identity, revision, signal) {
     signal.throwIfAborted();
     if (!accepting() || scope(identity) !== scope(currentIdentity()) || revision !== core.policy.revision) throw stale();
@@ -57,39 +80,30 @@ export function createNativeContext({ core, memorySources, snapshot, currentIden
       assertCurrent(identity, revision, signal);
       const character = snapshot();
       let memory = {text: '', bridgeText: '', references: []};
+      const excluded=new Set();
+      const {owner,personCardText}=personCard(destination,excluded,excluded);
       if (query.trim()) {
-        const recalled = await core.retrieval.recall({sessionId:'native-desktop:' + identity.accountId, query, destination, signal});
         const bridge = core.retrieval.recentCrossChannel?.(destination) ?? { items: [], text: '' };
+        for(const item of bridge.items??[])for(const id of [item.sourceEventId,...item.sourceEventIds??[]])excluded.add(id);
+        const recalled = await core.retrieval.recall({sessionId:'native-desktop:' + identity.accountId, query, destination, signal,excludeEventIds:excluded});
         memory = await memorySources.prepare(recalled, destination, signal, {
           bridgeItems: bridge.items,
           renderBridge: items => formatRecentCrossChannel(items, { maxChars: 420 }),
         });
       }
       assertCurrent(identity, revision, signal);
-      let personCardText = '';
-      if (core.growth && core.identity.principal(destination) === 'person:owner') {
-        personCardText = renderPersonCards({
-          store: core.store,
-          growth: core.growth,
-          policy: core.policy,
-          destination,
-          scope: destination.scope,
-          targets: [destination.subjectId],
-          maxChars: 360,
-          nameOf: () => '主人',
-        });
-      }
+      const diaryText = owner ? recallDiary() : '';
       const contextId = randomUUID();
       const expiresAt = now() + ttl;
       for (const [id, item] of contexts) if (item.expiresAt <= now()) contexts.delete(id);
       contexts.set(contextId, {
-        owner: scope(identity), revision, personaRevision: character.personaRevision, expiresAt, refs: memory.references,
+        owner: scope(identity), revision, personaRevision: character.personaRevision, expiresAt, refs: memory.references, diaryText, personCardText,
       });
       if (contexts.size > maxContexts) contexts.delete(contexts.keys().next().value);
-      const memoryText = [memory.text, personCardText, memory.bridgeText].filter(Boolean).join('\n\n');
+      const memoryText = [memory.text, personCardText, memory.bridgeText, diaryText].filter(Boolean).join('\n\n');
       return {
         ...publicSnapshot(character), contextId, expiresAt,
-        personaText: character.context.persona.text, memoryText, hasMemory: memory.references.length > 0 || Boolean(personCardText),
+        personaText: character.context.persona.text, memoryText, hasMemory: memory.references.length > 0 || Boolean(personCardText || diaryText),
       };
     },
     async check({contextId}, identity, signal) {
@@ -97,14 +111,16 @@ export function createNativeContext({ core, memorySources, snapshot, currentIden
       if (!item || item.owner !== scope(identity) || item.expiresAt <= now()) throw stale();
       assertCurrent(identity, item.revision, signal);
       if (item.personaRevision !== snapshot().personaRevision ||
+          item.diaryText && item.diaryText !== recallDiary() ||
           !await memorySources.checkContext(item.refs, identity, signal)) throw stale();
       assertCurrent(identity, item.revision, signal);
+      if (item.personCardText !== personCard(core.identity.coopanion(identity)).personCardText) throw stale();
       if (contexts.get(contextId) !== item || item.expiresAt <= now()) throw stale();
       return {ok:true};
     },
     dialogue({epoch,items},identity,signal){
       assertCurrent(identity,core.policy.revision,signal);
-      if(!core.dialogue||epoch!==identity.epoch)throw new CoreRequestError(403,'core.forbidden','桌宠对话归档未经授权','请核对 SurfCore 记忆与桌宠登记');
+      if(!core.dialogue||epoch!==identity.epoch)throw new CoreRequestError(403,'core.forbidden','桌宠对话归档未经授权','请核对羽羽记忆与桌宠登记');
       let previous=-1;
       for(const item of items){
         if(item.cursor<=previous||(item.kind==='withdraw'&&item.target>=item.cursor)||

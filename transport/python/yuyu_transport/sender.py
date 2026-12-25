@@ -1,7 +1,9 @@
 """有状态的单次动作消费者。UIA 返回值不是发送确认，unknown 不再执行。"""
 import time
 import sqlite3
-from .windows_uia import UIBlocked
+from .spool import failure_code
+from .windows_uia import UIBlocked, ZeroFocusUI
+from .chat_names import norm_chat_name
 from .database_reader import SourceUnavailable
 
 # Must match the host's WeChat session proof ceiling.
@@ -38,6 +40,21 @@ class Sender:
             'groupMode': 'regular' if chat_type == 'group' else None,
         }
 
+    def _verify_target(self, target):
+        if target.get('chatType') == 'group':
+            target['verifiedGroupMemberCount'] = self.verify_group(target)
+        elif self.verify_proactive_private:
+            self.verify_proactive_private(target)
+        name = norm_chat_name(target.get('displayName'))
+        registered = self.peer_for(target['chatId'])
+        if not registered or registered.get('displayName') != target.get('displayName'):
+            raise UIBlocked('target profile ID mismatch')
+        if not name or any(
+            uid != target['chatId'] and norm_chat_name(other.get('displayName')) == name
+            for registry in (self.peers, self.discovered) for uid, other in registry.items()
+        ):
+            raise UIBlocked('target profile ID mismatch')
+
     def reconcile(self):
         # 进程内意外（例：源库瞬时 locked）可能把命令留在 executing：它既不会被重试，
         # 又会因为 begin() 的全局单飞检查挡住之后所有发送。租约已过就只核对证据、绝不重发。
@@ -65,12 +82,20 @@ class Sender:
 
     def fail_permanent(self, command, code, evidence=None):
         """把永久性阻塞收尾成 failed，避免 received 命令堵住同会话后续消息。"""
-        self.spool.abort(command['commandId'], evidence=evidence)
+        self.spool.abort(command['commandId'], evidence=evidence, code=code)
         try:
             self.host.request('receipts', receipt=dict(
-                commandId=command['commandId'], leaseId=command['leaseId'], status='failed', evidence=evidence))
+                commandId=command['commandId'], leaseId=command['leaseId'], status='failed', evidence=evidence, **failure_code(code)))
         except Exception:
             pass
+
+    def _fail_before_click(self, command, code, proof=None):
+        receipt = self.spool.complete(command['commandId'], 'failed', proof, code=code)
+        try:
+            self.host.request('receipts', receipt=receipt)
+        except Exception:
+            pass  # durable receipt is retried by pump_receipts
+        return code
 
     def check_memory_sources(self, command, sources, *, executing=False):
         if not sources:
@@ -80,7 +105,7 @@ class Sender:
             return False
         proof = dict(kind='changed-memory-source', sourceEventId=changed)
         if executing:
-            self.spool.complete(command['commandId'], 'failed', proof)
+            self._fail_before_click(command, 'blocked:memory-source-changed', proof)
         else:
             self.fail_permanent(command, 'blocked:memory-source-changed', proof)
         return True
@@ -96,11 +121,18 @@ class Sender:
                     raise
 
     def process(self, command):
-        start = time.perf_counter_ns()
+        try:
+            start = time.perf_counter_ns()
+        except Exception:
+            start = None
         marks = {}
 
         def mark(stage):
-            marks[stage] = (time.perf_counter_ns() - start) // 1_000_000
+            if start is not None:
+                try:
+                    marks[stage] = (time.perf_counter_ns() - start) // 1_000_000
+                except Exception:
+                    pass
 
         outcome = 'error'
         try:
@@ -110,7 +142,7 @@ class Sender:
             if marks:
                 try:
                     self.spool.record_delivery_timing(command, outcome, marks, self.clock())
-                except sqlite3.Error:
+                except Exception:
                     # A diagnostic write must never change the delivery outcome or cause a retry.
                     pass
 
@@ -136,19 +168,18 @@ class Sender:
                 return 'blocked:memory-source-changed'
             mark('initialMemoryChecked')
             # 常规群没有固定的 triggerSenderId，用本条消息的发送人做成员核对对象。
-            target = dict(peer, anchorText=command.get('anchorText'),
+            target = dict(peer, chatType=command['chatType'], anchorText=command.get('anchorText'),
                           triggerSenderId=peer.get('triggerSenderId') or command.get('senderId'))
             target.pop('proactiveOrigin', None)
             if is_proactive:
                 target.update(triggerSenderId=command['accountId'], proactiveOrigin=True)
-            if target.get('chatType') == 'group':
-                if not self.verify_group or command['focusPolicy'] != 'background-only':
-                    raise UIBlocked('test group identity could not be verified')
-                target['verifiedGroupMemberCount'] = self.verify_group(target)
+            group = target.get('chatType') == 'group'
+            if group and (not self.verify_group or command['focusPolicy'] != 'background-only'):
+                raise UIBlocked('test group identity could not be verified')
+            self._verify_target(target)
+            if group:
                 if not is_proactive and not self.evidence.group_origin_current(command, target):
                     raise UIBlocked('test group source message was recalled or changed')
-            elif is_proactive and self.verify_proactive_private:
-                self.verify_proactive_private(target)
             elif not is_proactive and command.get('sourceCursor') and not self.evidence.private_origin_current(command):
                 # 私聊也要在「动手之前」复核源行，不能等打完字才发现被撤回。
                 # 真机事故：用户在私聊发了「好的」又秒撤回，源行被原地改成 revokemsg；
@@ -195,9 +226,10 @@ class Sender:
         if self.stop.is_set():
             return 'stopped'
         authorized = self.host.request('executing',commandId=command['commandId'],leaseId=command['leaseId'])
-        if is_proactive and authorized.get('executing') is False:
-            self.fail_permanent(command, 'blocked:proactive-cancelled')
-            return 'blocked:proactive-cancelled'
+        if authorized.get('cancelled') is True or authorized.get('executing') is False:
+            code = 'blocked:proactive-cancelled' if is_proactive else 'cancelled-before-executing'
+            self.fail_permanent(command, code)
+            return code
         authorization = {k:authorized[k] for k in ('commandId','leaseId','executing')}
         try:
             self.spool.begin(command['commandId'], authorization, self.clock(), attempt=baseline)
@@ -209,57 +241,101 @@ class Sender:
             reason = 'chat-busy' if 'chat blocked' in str(exc) else 'rejected'
             self.fail_permanent(command, 'blocked:begin-' + reason)
             return 'blocked:begin-' + reason
-        check_memory = lambda: self.check_memory_sources(command, sources, executing=True)
-        try:
-            if self.stop.is_set():
-                raise UIBlocked('stopped before text entry')
-            if self._retry_source_check(command, check_memory):
-                return 'blocked:memory-source-changed'
-            mark('executionMemoryChecked')
-            self.ui.write(command['text'])
-            if self.stop.is_set():
-                raise UIBlocked('stopped before send')
-            self.before_action()
-            if self._retry_source_check(command, check_memory):
-                return 'blocked:memory-source-changed'
-            mark('finalMemoryChecked')
-            group = peer.get('chatType') == 'group'
-            if is_proactive:
-                current = True
-            elif group:
-                current = self._retry_source_check(command, lambda: self.evidence.group_origin_current(command, target))
-            else:
-                current = not command.get('sourceCursor') or self._retry_source_check(command, lambda: self.evidence.private_origin_current(command))
-            if not current:
-                proof = (dict(kind='changed-memory-source', sourceEventId=command['sourceEventId'])
-                         if command.get('sourceEventId') else None)
-                self.spool.complete(command['commandId'], 'failed', proof)
-                return 'blocked:group-source-changed' if group else 'blocked:source-changed'
-            if self.stop.is_set() or self.clock() >= min(command['leaseUntil'], command['expiresAt']):
-                raise UIBlocked('send authorization expired before action')
-            mark('finalSourceChecked')
-        except Exception as exc:
-            # Only commit can send. A failure above cannot leave a possibly delivered message.
-            self.spool.complete(command['commandId'], 'failed')
-            if isinstance(exc, (SourceUnavailable, sqlite3.OperationalError)):
-                return 'blocked:source-unavailable'
+        expires = min(command['leaseUntil'], command['expiresAt'])
+        proof = None
+
+        def authorization_error():
             if self.stop.is_set():
                 return 'stopped'
-            return 'blocked:pre-send'
+            if self.clock() >= expires:
+                return 'blocked:expired'
+
+        def before_click():
+            nonlocal proof
+            mark('beforeClickStart')
+            try:
+                reason = authorization_error()
+                if reason:
+                    return reason
+                self.before_action()
+                if deferred:
+                    self._verify_target(target)
+                if sources:
+                    changed = self._retry_source_check(command, lambda: self.evidence.memory_sources_current(sources))
+                    if changed:
+                        proof = dict(kind='changed-memory-source', sourceEventId=changed)
+                        return 'blocked:memory-source-changed'
+                mark('finalMemoryChecked')
+                if not is_proactive and (group or command.get('sourceCursor')):
+                    def current():
+                        if group:
+                            return self.evidence.group_origin_current(command, target)
+                        return self.evidence.private_origin_current(command)
+                    if not self._retry_source_check(command, current):
+                        if command.get('sourceEventId'):
+                            proof = dict(kind='changed-memory-source', sourceEventId=command['sourceEventId'])
+                        return 'blocked:group-source-changed' if group else 'blocked:source-changed'
+                mark('finalSourceChecked')
+                if deferred and not authorization_error():
+                    try:
+                        if hasattr(self.host, 'verify_executing'):
+                            result = self.host.verify_executing(command['commandId'], command['leaseId'])
+                        else:
+                            result = self.host.request('executing', commandId=command['commandId'],
+                                                       leaseId=command['leaseId'], recheck=True)
+                        if result.get('executing') is False or result.get('cancelled') is True:
+                            return 'blocked:proactive-cancelled' if is_proactive else 'blocked:authorization-revoked'
+                        if result.get('executing') is not True:
+                            return 'blocked:host-unavailable'
+                        mark('verifyExecutingDone')
+                    except Exception:
+                        return authorization_error() or 'blocked:host-unavailable'
+                return authorization_error()
+            except (UIBlocked, SourceUnavailable, sqlite3.OperationalError) as exc:
+                if str(exc) in ('target profile ID mismatch', 'proactive target identity changed or ambiguous',
+                                'test group identity changed or ambiguous', 'test group membership changed'):
+                    return 'blocked:target-mismatch'
+                return authorization_error() or 'blocked:source-unavailable'
+            except Exception:
+                return 'blocked:pre-send'
+
+        deferred = isinstance(self.ui, ZeroFocusUI)
         try:
-            self.ui.commit(mark=mark)
+            reason = authorization_error()
+            if not reason:
+                if self._retry_source_check(command, lambda: self.check_memory_sources(command, sources, executing=True)):
+                    return 'blocked:memory-source-changed'
+                mark('executionMemoryChecked')
+                self.ui.write(command['text'])
+                reason = authorization_error() if deferred else before_click()
+        except Exception as exc:
+            reason = ('blocked:source-unavailable' if isinstance(exc, (SourceUnavailable, sqlite3.OperationalError))
+                      else 'blocked:pre-send')
+        if reason:
+            return self._fail_before_click(command, reason, proof)
+        try:
+            options = dict(before_click=before_click, authorization_error=authorization_error,
+                           max_typing_seconds=max(0, expires - self.clock()) / 1000) if deferred else {}
+            self.ui.commit(mark=mark, **options)
         except UIBlocked as exc:
             text = str(exc).lower()
             if text.startswith('zero focus send failed'):
                 reason = '-'.join(text.partition(':')[2].strip().replace('_', '-').split())
                 if reason in {
+                    'stopped', 'blocked:expired', 'blocked:authorization-revoked', 'blocked:host-unavailable',
+                    'blocked:proactive-cancelled', 'blocked:source-unavailable', 'blocked:pre-send',
+                    'blocked:target-mismatch', 'blocked:memory-source-changed', 'blocked:source-changed',
+                    'blocked:group-source-changed',
+                }:
+                    return self._fail_before_click(command, reason, proof)
+                if reason in {
+                    'pre-click-error', 'window-changed',
                     'input-unreadable', 'encoding-unverified', 'draft-mismatch', 'chat-mismatch',
                     'chat-not-found', 'no-input-field', 'no-send-button', 'input-not-empty',
                     'tree-not-ready', 'gbk-unsupported', 'uipi-denied',
                     'need-switch', 'no-window', 'minimized', 'empty',
                 }:
-                    self.spool.complete(command['commandId'], 'failed')
-                    return 'blocked:zero-'+reason
+                    return self._fail_before_click(command, 'blocked:zero-' + reason)
             # 可能残留输入或已经点击，只核对数据库回执。
         except Exception:
             # 打字或点击可能已经发生；只核对数据库，绝不在这里再次调用动作。

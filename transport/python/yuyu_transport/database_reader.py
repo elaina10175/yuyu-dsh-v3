@@ -8,6 +8,9 @@ from .spool import encoded, integer
 from .wechat_pat import PAT_TYPE, decode_pat_row
 
 
+VERIFY_BATCH = 64
+
+
 class SourceUnavailable(RuntimeError):
     pass
 
@@ -25,6 +28,27 @@ class DatabaseReader:
         self.group_admission = group_admission
         self.active_groups = active_groups
         self.group_batch_window = group_batch_window
+        self._verify_before = {}
+
+    def _verify_history(self, conn, table, chat, shard, maps):
+        # Check recent observations every time and rotate through older history without advancing capture.
+        recent = self.spool.observed_ids(chat, shard, VERIFY_BATCH)
+        if not recent:
+            return []
+        key = (chat, shard)
+        before = self._verify_before.get(key, recent[-1])
+        older = (self.spool.observed_ids(chat, shard, VERIFY_BATCH, min(before, recent[-1]))
+                 if len(recent) == VERIFY_BATCH else [])
+        rows = conn.execute(
+            f'SELECT *,? AS shard FROM "{table}" WHERE local_id IN (SELECT value FROM json_each(?)) '
+            'AND local_type IN (10000,10002)', (shard, encoded(recent + older))).fetchall()
+        found = []
+        for raw in rows:
+            decoded = self.source.decode(raw, {shard: maps})
+            if self.capture.is_recall(decoded.get("content"), raw["message_content"]):
+                found.append(source_event_id(self.spool.account_id, self.spool.generation, chat, shard, raw["local_id"]))
+        self._verify_before[key] = older[-1] if older else recent[-1]
+        return found
 
     def _group_rows(self, conn, table, chat_id, shard, maps, roles, *, quotes):
         if not roles:
@@ -258,13 +282,17 @@ class DatabaseReader:
                 marks[shard] = cursor
             else:
                 cursors[chat_id] = marks
-        pages = []
+        pages, revocations = [], []
         for shard in shards:
             active = [chat_id for chat_id in ids if chat_id in cursors and chat_id not in failures]
             if not active:
                 continue
             try:
                 with self.source.open(shard) as conn:
+                    # 刚创建的空库还没有 Name2Id。已有水位或任何表时仍严格检查结构。
+                    if (all(cursors[chat][shard] == 0 for chat in active)
+                            and not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone()):
+                        continue
                     maps = {int(r[0]): r[1] for r in conn.execute("SELECT rowid,user_name FROM Name2Id")}
                     for chat_id in active:
                         table, cursor = tables[chat_id], cursors[chat_id][shard]
@@ -277,6 +305,9 @@ class DatabaseReader:
                             if maximum < cursor:
                                 failures[chat_id] = "cursor-regressed"
                                 continue
+                            if cursor:
+                                revocations.extend((chat_id, identity) for identity in
+                                                   self._verify_history(conn, table, chat_id, shard, maps))
                             # local_id 在分片内唯一；不按 sort_seq 分页，避免同时间组截断和迟到历史消息漏收。
                             filtered = self.group_capture is not None and chat_id.endswith("@chatroom")
                             if filtered and enabled_groups is not None and chat_id not in enabled_groups:
@@ -317,9 +348,12 @@ class DatabaseReader:
             self.capture.commit_page(chat_id, rows, expected_cursor=cursor, through_seq=through, complete=True,
                                      position_field="local_id", stream=stream, filtered=filtered)
             total += len(rows)
+        for chat_id, identity in revocations:
+            if chat_id not in failures:
+                self.spool.revoke_observation(identity)
         return total, failures
 
-    def initialize_many(self, chat_ids):
+    def initialize_many(self, chat_ids, since_by_chat=None):
         """批量建基线：同样每个分片只打开一次。"""
         ids = [chat_id for chat_id in chat_ids if chat_id in self.capture.allowed_chats]
         if not ids:
@@ -336,7 +370,19 @@ class DatabaseReader:
                     for chat_id in ids:
                         try:
                             table = tables[chat_id]
-                            maximum = conn.execute('SELECT max(local_id) FROM "%s"' % table).fetchone()[0] if self._rows(conn, table) else 0
+                            stream = self.stream(chat_id, shard)
+                            existing = self.spool.cursor(stream)
+                            if existing is not None:
+                                positions[chat_id].append((stream, existing))
+                                continue
+                            maximum = 0
+                            if self._rows(conn, table):
+                                since = (since_by_chat or {}).get(chat_id)
+                                sql = 'SELECT COALESCE(MAX(local_id), 0) FROM "%s"' % table
+                                if since is None:
+                                    maximum = conn.execute(sql).fetchone()[0]
+                                else:
+                                    maximum = conn.execute(sql + ' WHERE create_time < ?', (since,)).fetchone()[0]
                         except (SourceUnavailable, sqlite3.DatabaseError, OSError):
                             failures[chat_id] = "baseline-unavailable"
                             continue

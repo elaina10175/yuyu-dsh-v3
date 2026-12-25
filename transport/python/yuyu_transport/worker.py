@@ -7,7 +7,7 @@ import sys
 import threading
 import time
 from .owner import AccountOwner
-from .spool import Spool
+from .spool import Spool, STORAGE_LIMIT as _STORAGE_LIMIT, storage_bytes
 from .chatset import ChatSet
 from .discover import discover_chats
 from .database_reader import DatabaseReader
@@ -19,6 +19,17 @@ from .sender import Sender
 from .bridge_loop import BridgeLoop
 from .build import build_info
 from .media import ImageFetcher, MediaStore
+
+
+_STORAGE_RETRY_SECONDS = 60
+
+
+def _storage_paused(size, paused):
+    return size > 224 * 1024**2 if paused else size >= _STORAGE_LIMIT
+
+
+def _storage_bytes(data):
+    return storage_bytes(str(data / 'transport.sqlite'))
 
 
 def assert_no_legacy_writer():
@@ -97,6 +108,7 @@ def main():
         try:
             source = WeChatSnapshots(db_root=config['dbRoot'],account_directory=config['accountDirectory'],account_id=config['accountId'],
                                     generation=config['generation'],keys_file=config['keysFile'],workdir=data/'cache')
+            ui.verify_account_pid = source.verify_process_owner
             host = HostClient(config['url'],config['token'],config['accountId'],config['generation'])
             # 采集白名单：配置里的聊天 + 自动发现新增。四处（capture/evidence/reader/loop）
             # 共用同一个实例，保证「发现到的聊天」在所有闸门上一致放行。
@@ -131,12 +143,21 @@ def main():
             emit('ready')
             previous, state = None, 'ready'
             last_health_at, last_health_failures = 0.0, -1
+            storage_paused = False
+            next_compaction = 0.0
             while not stop.is_set():
                 try:
-                    if sum(p.stat().st_size for p in data.glob('transport.sqlite*') if p.is_file()) > 256*1024*1024:
-                        state='storage-capacity'
-                    else:
-                        state=loop.step()
+                    size = _storage_bytes(data)
+                    storage_paused = _storage_paused(size, storage_paused)
+                    now_monotonic = time.monotonic()
+                    if size * 5 >= _STORAGE_LIMIT * 4 and now_monotonic >= next_compaction:
+                        next_compaction = now_monotonic + _STORAGE_RETRY_SECONDS
+                        spool.compact_settled_commands(vacuum_threshold_mb=0)
+                        size = _storage_bytes(data)
+                        storage_paused = _storage_paused(size, storage_paused)
+                    state = loop.step(storage_full=storage_paused)
+                    if state == 'ready' and loop.chat_failures:
+                        state = 'chat-unavailable'
                 except Exception as exc:
                     # 状态串只带错误类型与短原因码（宿主只放行 [a-zA-Z:-]），不传堆栈、路径或正文。
                     detail = ''.join(ch if (ch.isalnum() or ch in ':-') else '-' for ch in str(exc)[:60]).strip('-')
@@ -145,8 +166,8 @@ def main():
                     emit(state);previous=state
                 # 每 5 秒一次心跳；失败次数变化时立即补一条，便于区分瞬时与持续故障。
                 now = time.time()
-                if now - last_health_at >= 5 or loop.consecutive_read_failures != last_health_failures:
-                    last_health_at, last_health_failures = now, loop.consecutive_read_failures
+                if now - last_health_at >= 5 or (loop.consecutive_read_failures, len(loop.chat_failures)) != last_health_failures:
+                    last_health_at, last_health_failures = now, (loop.consecutive_read_failures, len(loop.chat_failures))
                     print(json.dumps(dict(type='health', **loop.health(state)), ensure_ascii=False), flush=True)
                 stop.wait(0.1 if state == 'confirmed' else 0.2)
         finally:

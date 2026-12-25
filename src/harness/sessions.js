@@ -2,10 +2,123 @@ import {selectBoundTurn,selectFinalReply,lastRawChunk} from './final-reply.js';
 import {isSilentReply} from '../text/silence.js';
 import { randomUUID } from 'node:crypto';
 
+export function readOptionalService(ctx,name){
+  if(typeof ctx?.get==='function'){
+    const found=ctx.get(name);
+    if(found!==undefined&&found!==null)return found;
+  }
+  try{return ctx?.[name]??null;}
+  catch{return null;}
+}
+
+export function normalizeModelSelection(value){
+  if(!value||typeof value!=='object')return null;
+  const provider=typeof value.provider==='string'?value.provider.trim():'';
+  const model=typeof value.model==='string'?value.model.trim():'';
+  if(!provider||!model)return null;
+  const effort=typeof value.reasoningEffort==='string'?value.reasoningEffort.trim():'';
+  return effort?{provider,model,reasoningEffort:effort}:{provider,model};
+}
+
+export function selectionFromEvents(events){
+  if(!Array.isArray(events))return null;
+  for(let i=events.length-1;i>=0;i-=1){
+    const evt=events[i];
+    if(evt?.type==='model/selection'){
+      const sel=normalizeModelSelection(evt.data);
+      if(sel)return sel;
+    }
+    if(evt?.type==='request/header'){
+      const cfg=evt.data?.header?.config;
+      const adapterDefaults=evt.data?.header?.adapterDefaults;
+      const sel=normalizeModelSelection(cfg?{
+        provider:cfg.provider,
+        model:cfg.model,
+        ...(adapterDefaults?.reasoningEffort===true?{}:{reasoningEffort:cfg.reasoningEffort}),
+      }:null);
+      if(sel)return sel;
+    }
+  }
+  return null;
+}
+
 export class NativeSessions {
   constructor(ctx,{preset='yuyu-v3',lastAssistantStreamChunk=lastRawChunk}={}) {
     this.ctx=ctx;this.preset=preset;this.lastChunk=lastAssistantStreamChunk;
     this.submissions=new Map();
+  }
+  peekModelSelection(sessionId){
+    if(!sessionId)return null;
+    const agent=this.ctx?.agents?.get?.(sessionId);
+    if(!agent)return null;
+    const recorded=normalizeModelSelection(agent.model?.recordedSelection?.());
+    if(recorded)return recorded;
+    const fromHeader=normalizeModelSelection(agent.session?.requestHeader?.()?.config);
+    if(fromHeader)return fromHeader;
+    const fromEvents=selectionFromEvents(agent.session?.ownEvents?.());
+    if(fromEvents)return fromEvents;
+    return null;
+  }
+  async readModelSelection(sessionId,signal){
+    if(!sessionId)return null;
+    signal?.throwIfAborted?.();
+    const live=this.peekModelSelection(sessionId);
+    if(live)return live;
+    if(typeof this.ctx?.sessionController?.inspect!=='function')return null;
+    try{
+      const snapshot=await this.ctx.sessionController.inspect(sessionId,signal);
+      signal?.throwIfAborted?.();
+      return selectionFromEvents(snapshot?.events)??normalizeModelSelection(snapshot?.meta?.config);
+    }catch(error){
+      if(signal?.aborted)throw error;
+      return null;
+    }
+  }
+  async applyModelSelection(sessionId,selection,signal,{allowGlobalFallback=true}={}){
+    const selected=normalizeModelSelection(selection);
+    if(!sessionId||!selected)return false;
+    signal?.throwIfAborted?.();
+    const llm=readOptionalService(this.ctx,'llm');
+    if(typeof llm?.resolveCallConfig==='function'){
+      try{await llm.resolveCallConfig(selected);}
+      catch(error){
+        if(signal?.aborted)throw error;
+        this.ctx?.logger?.warn?.(`[yuyu] skip inheriting unavailable model ${selected.provider}/${selected.model}: ${error?.message??error}`);
+        return false;
+      }
+    }
+    signal?.throwIfAborted?.();
+    let agent=this.ctx?.agents?.get?.(sessionId);
+    if(!agent&&typeof this.ctx?.sessionController?.resolveAgent==='function'){
+      try{
+        const resolved=await this.ctx.sessionController.resolveAgent(sessionId);
+        if(!resolved?.error)agent=resolved?.agent??this.ctx?.agents?.get?.(sessionId);
+      }catch(error){
+        if(signal?.aborted)throw error;
+      }
+    }
+    signal?.throwIfAborted?.();
+    if(typeof agent?.model?.select==='function'){
+      agent.model.select(selected);
+      try{await this.flushLive(sessionId,signal);}catch(error){if(signal?.aborted)throw error;}
+      return true;
+    }
+    if(allowGlobalFallback&&typeof this.ctx?.sessionController?.selectModel==='function'){
+      try{
+        await this.ctx.sessionController.selectModel({sessionId,...selected});
+        return true;
+      }catch(error){
+        if(signal?.aborted)throw error;
+        this.ctx?.logger?.warn?.(`[yuyu] selectModel fallback failed for ${sessionId}: ${error?.message??error}`);
+      }
+    }
+    return false;
+  }
+  async inheritModelSelection(fromSessionId,toSessionId,signal){
+    if(!fromSessionId||!toSessionId||fromSessionId===toSessionId)return false;
+    const selection=await this.readModelSelection(fromSessionId,signal);
+    if(!selection)return false;
+    return this.applyModelSelection(toSessionId,selection,signal);
   }
   // 群会话可能是从磁盘冷恢复的 agent：agent 还在，但 session 已经不在 live store 里。
   // 这时 flush 会抛 "session ... is not live in this store"，把一轮正常生成的回复判死。
@@ -16,7 +129,7 @@ export class NativeSessions {
     const session=attached.session;
     if(typeof this.ctx.sessions.get==='function'&&this.ctx.sessions.get(session.id)!==session)return false;
     await this.ctx.sessions.flush(session);
-    signal.throwIfAborted();
+    signal?.throwIfAborted?.();
     return true;
   }
   async createInWorkspace(workspaceId,signal){

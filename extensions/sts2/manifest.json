@@ -1,0 +1,57 @@
+{
+  "id": "sts2",
+  "name": "杀戮尖塔联动（模板）",
+  "version": "0.2.0",
+  "description": "默认关闭的联动模板扩展：用于验证声明式面板、配置表单、局部路由、动态工具与实时战况上下文热启停全链路。不启动真实游戏进程。",
+  "author": "yuyu-builtin",
+  "hostApiVersion": 2,
+  "kind": "builtin",
+  "entry": "index.js",
+  "enabled": false,
+  "capabilities": [
+    "storage",
+    "routes",
+    "tools",
+    "panels",
+    "context",
+    "proactive",
+    "events"
+  ],
+  "scopes": [
+    "owner-private",
+    "desktop"
+  ],
+  "configSchema": [
+    {
+      "key": "injectContext",
+      "label": "自动注入实时战况上下文",
+      "type": "boolean",
+      "default": true,
+      "description": "开启后，在主人私聊与桌宠对话中按需附加当前战况（瞬时参考，不写入长期记忆）"
+    },
+    {
+      "key": "maxChars",
+      "label": "战况上下文最大字数",
+      "type": "number",
+      "default": 320,
+      "min": 80,
+      "max": 600,
+      "description": "每轮注入到提示词中的战况字符上限"
+    },
+    {
+      "key": "stateFile",
+      "label": "外部战况 JSON 文件路径（可选）",
+      "type": "string",
+      "default": "",
+      "placeholder": "留空则使用扩展自带演示状态",
+      "description": "后续对接真实杀戮尖塔 MOD 导出的只读状态文件路径"
+    },
+    {
+      "key": "proactiveBossAlert",
+      "label": "Boss 战发送轻量主动信号",
+      "type": "boolean",
+      "default": false,
+      "description": "写入 Boss 战况时向羽羽主动护栏提议一条轻量事件信号"
+    }
+  ]
+}

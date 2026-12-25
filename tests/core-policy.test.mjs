@@ -52,6 +52,23 @@ const desk = (policy, destination, id, text) => policy.desktopCommand({destinati
   eventId: id, payload: {text}, occurredAt: '2026-11-13T00:00:00Z'
 }});
 
+test('格式纠错只撤销旧行，保留更正和重记；明确遗忘仍封禁等价内容', context => {
+  const {store, policy, owner} = fixture(context);
+  const old = remember(store, wechatEvent('owner','first','记住：我住在Ａ区  东侧'));
+  const duplicate = remember(store, wechatEvent('owner','second','记住：我住在Ａ区 东侧'));
+  const matches = policy.matchingFacts(owner, '我住在A区 东侧');
+  assert.equal(matches.length, 2);
+  const evidence = {kind:'admitted-message',eventId:'wxdb:fix',sentAt:1500,text:'更正：我住在Ａ区  东侧 => 我住在A区 东侧'};
+  const next = store.correctFromEvidence(matches[0], evidence, owner, matches.slice(1));
+  for (const fact of [old,duplicate]) assert.equal(policy.isActive(raw(store,fact.id)),false);
+  assert.equal(policy.isActive(raw(store,next.id)),true);
+  const retry = remember(store, wechatEvent('owner','retry','记住：我住在A区 东侧'));
+  assert.equal(policy.isActive(raw(store,retry.id)),true);
+  store.adminRevoke(next.id);
+  assert.equal(policy.isActive(raw(store,retry.id)),false);
+  assert.throws(()=>remember(store,wechatEvent('owner','later','记住：我住在Ａ区  东侧')),/内容已撤销/);
+});
+
 test('桌宠仅召回可复核的微信共享来源，缺失或暂不可用时仍召回桌宠事实', async t => {
   const {store, identity, policy, retrieval, desktop, owner, directory} = fixture(t);
   identity.bindOwner(ownerLink);
@@ -859,4 +876,86 @@ test('3.3.3 信任群主人近期桥接：显式开启门 + 主人在场门 + �
   assert.equal(scopes.items.find(i => i.chatId === 'trusted@chatroom')?.recentBridgeState, 'active');
   assert.match(scopes.items.find(i => i.chatId === 'trusted@chatroom')?.recentBridge ?? '', /保守模式/);
   assert.equal(scopes.items.find(i => i.chatId === 'trusted2@chatroom')?.recentBridgeState, 'off');
+});
+
+test('旧库配置绑定按日志升级，换主、再次授权和显式解绑互不混淆', t => {
+  const {identity, invalidations, desktop, reopen} = fixture(t);
+  const peer = chatId => ({ chatType:'private', chatId, isMaster:true });
+  identity.ensureWechatOwner(ownerLink);
+  identity.bindOwner(petLink);
+  const before = invalidations.length;
+  identity.reconcileWechatOwners('bot', [peer('B')]);
+  assert.equal(invalidations.length, before + 1);
+  assert.equal(identity.links().find(l=>l.subjectId==='owner').source, 'configured');
+  assert.notEqual(identity.resolveSubject('wechat','bot','owner'), 'person:owner');
+  assert.equal(identity.principal(desktop), 'person:owner');
+  identity.reconcileWechatOwners('bot', [peer('owner')]);
+  assert.equal(identity.resolveSubject('wechat','bot','owner'), 'person:owner');
+  identity.unlinkOwner(ownerLink);
+  const restored = reopen().identity;
+  const revision = restored.revision;
+  restored.reconcileWechatOwners('bot', [peer('owner')]);
+  assert.equal(restored.revision, revision);
+  assert.equal(restored.links().find(l=>l.subjectId==='owner').source, 'unlinked');
+  assert.notEqual(restored.resolveSubject('wechat','bot','owner'), 'person:owner');
+  restored.bindOwner(ownerLink);
+  restored.reconcileWechatOwners('bot', [peer('B')]);
+  assert.equal(restored.wechatOwnerConflict('bot'),true);
+  for (const subject of ['owner','B']) assert.notEqual(restored.resolveSubject('wechat','bot',subject),'person:owner');
+  restored.unlinkOwner(ownerLink);
+  assert.equal(restored.resolveSubject('wechat','bot','B'),'person:owner');
+});
+
+for (const ownerUnified of [false,true]) test('旧主人不能经残留信任项读取新主人记忆，统一开关 '+ownerUnified, t => {
+  const {store, identity, desktop, owner} = fixture(t);
+  identity.bindOwner(petLink);
+  identity.ensureWechatOwner(ownerLink);
+  const peers = [{chatId:'owner',chatType:'private',isMaster:false},{chatId:'B',chatType:'private',isMaster:true}];
+  identity.reconcileWechatOwners('bot',peers);
+  const policy = new MemoryPolicy({store,identity,memorySharing:{ownerUnified,trustedChats:['owner']}});
+  const b = identity.wechat(wechatEvent('B','B'));
+  const facts = ['记住：我喜欢柠檬茶','记住：保密，我喜欢苹果茶','记住：我喜欢红豆茶'].map((text,i)=>
+    remember(store,wechatEvent('B','fruit'+i,text)));
+  policy.shareOwnerFact(b,facts[2].id);
+  const reads = destination => facts.map(f=>policy.authorizeMemoryRead(destination,raw(store,f.id)));
+  assert.deepEqual(reads(owner),[false,false,false]);
+  assert.deepEqual(reads(b),[true,true,true]);
+  assert.deepEqual(reads(desktop),[ownerUnified,false,true]);
+  assert.equal(policy.describeMemorySharingScopes({accountId:'bot',peers}).items.find(i=>i.chatId==='owner').kind,'other-private');
+});
+
+for (const kind of ['conversation','explicit-set','owner-private','public']) test('更正保持受众 '+kind,t=>{
+  const {store,identity,desktop,owner}=fixture(t);
+  identity.bindOwner(ownerLink);
+  identity.bindOwner(petLink);
+  const policy=new MemoryPolicy({store,identity,memorySharing:()=>({ownerUnified:true,trustedChats:['buddy','g@chatroom']})});
+  const buddy=identity.wechat(wechatEvent('buddy','friend'));
+  const targets=[buddy,identity.wechat(wechatEvent('member','group','嗨',{chatId:'g@chatroom',chatType:'group'})),
+    desktop,identity.wechat(wechatEvent('other','visitor'))];
+  let fact=remember(store,wechatEvent('owner','origin','记住：我住在Ａ区'));
+  const ids=kind==='explicit-set'?[identity.principal(buddy)]:[];
+  policy.setAudience(fact.id,{kind,ids},audit);
+  const access=()=>targets.map(target=>policy.authorizeMemoryRead(target,raw(store,fact.id)));
+  const before=access();
+  for(const value of ['我住在A区','我住在B区']){
+    fact=store.correctFromEvidence(raw(store,fact.id),{kind:'admitted-message',eventId:'wxdb:'+value,sentAt:1500,
+      text:'更正：'+fact.text+' => '+value},owner);
+    assert.equal(policy.audience(raw(store,fact.id)).kind,kind);
+    assert.deepEqual(access(),before);
+  }
+});
+
+test('面板合并多个指定受众只保留交集，空交集锁定',t=>{
+  const {store,policy,identity}=fixture(t);
+  identity.bindOwner(ownerLink);
+  for(const overlap of [true,false]){
+    const left=remember(store,wechatEvent('owner','left'+overlap,'记住：Ａ区'+overlap));
+    const right=remember(store,wechatEvent('owner','right'+overlap,'记住：A区'+overlap));
+    policy.setAudience(left.id,{kind:'explicit-set',ids:['person:a','person:b']},audit);
+    policy.setAudience(right.id,{kind:'explicit-set',ids:overlap?['person:b','person:c']:['person:c']},audit);
+    const next=store.adminCorrect(left.id,'B区'+overlap,'B区'+overlap);
+    const grant=policy.audience(raw(store,next.id));
+    assert.equal(grant.kind,overlap?'explicit-set':'conversation');
+    assert.deepEqual(grant.ids,overlap?['person:b']:[]);
+  }
 });

@@ -26,7 +26,7 @@ node contracts/core-v1/client-example.mjs <discovery.json> <token-file> <epoch> 
 
 ```powershell
 node --test tests/core-api.test.mjs tests/ledger.test.mjs tests/group-dispatch.test.mjs tests/chat-registry-dispatch.test.mjs
-& 'python' -B transport/python/run_tests.py
+& python -B transport/python/run_tests.py
 ```
 
 JS 定向用例 76 项通过，Python 基线 121 项通过。P4 测试使用回环端口、临时 SQLite、合成事件和假生成器。实际微信 UI、线上账号发送、桌宠气泡和语音播放由相应验收另行记录。v1 轮询响应只报告可领取的动作，失败或 `unknown` 需由适配器的等待超时提示及 Core 聚合状态排查。适配器可用动作游标减一重新领取并确认同一动作 ID 仍在结果中。最后一次授权响应与桌宠实际呈现之间仍有时序窗口，已经显示的气泡或播放的声音由适配器据实记录。

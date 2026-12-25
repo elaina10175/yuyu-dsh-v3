@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto';
 import { isProxyToolNudge, sanitizeReplyText } from '../text/reply-text.js';
 import { extractGroupMemories } from '../memory/group-extractor.js';
+import { requestChange } from './conversation-closure.js';
 import { DEFAULT_WAKE_JUDGE } from './group-gate.js';
 import { stripThinkingAndFences, isWakeJudgeErrorReason } from './wake-judge.js';
 
@@ -124,9 +125,11 @@ export class GroupObserver {
     groupGate,
     groupAdmission,
     wakeJudge = null,
+    telemetry = null,
     summarizeRunner = null,
     extractRunner = null,
     growth = null,
+    groupLexicon = null,
     memoryStore = null,
     memoryGroupEnabled = false,
     resolveMemberName = null,
@@ -148,9 +151,11 @@ export class GroupObserver {
     this.groupGate = groupGate;
     this.groupAdmission = groupAdmission;
     this.wakeJudge = wakeJudge;
+    this.telemetry = telemetry;
     this.summarizeRunner = summarizeRunner;
     this.extractRunner = extractRunner ?? summarizeRunner;
     this.growth = growth;
+    this.groupLexicon = groupLexicon;
     this.memoryStore = memoryStore;
     this.memoryGroupEnabled = memoryGroupEnabled === true;
     this.resolveMemberName = resolveMemberName;
@@ -329,6 +334,20 @@ export class GroupObserver {
     };
   }
 
+  async #measure(key, run, queuedAt) {
+    const start = performance.now();
+    try {
+      return await run();
+    } finally {
+      try {
+        this.telemetry?.recordGroupObserverTiming({
+          [key]: performance.now() - start,
+          ...(queuedAt === undefined ? {} : { judgeQueueWaitMs: start - queuedAt }),
+        });
+      } catch {} // Diagnostics must not change the result of a model call.
+    }
+  }
+
   async #maybeSummarizeChat(peer, nowMs) {
     if (!this.config.summaryEnabled || typeof this.summarizeRunner !== 'function' || !this.boundary) return;
     if (this.signal?.aborted) return;
@@ -383,7 +402,7 @@ export class GroupObserver {
     const model = inheritJudgeRoute ? (gateJudge.model || 'auto') : this.config.model;
     const revisionAtStart = this.boundary.revision;
 
-    const res = await this.summarizeRunner({
+    const res = await this.#measure('summarizeMs', () => this.summarizeRunner({
       provider,
       model,
       system: SUMMARY_SYSTEM(this.config.summaryMaxChars),
@@ -393,7 +412,7 @@ export class GroupObserver {
       timeoutMs: 12_000,
       signal: this.signal,
       disableReasoning: true,
-    });
+    }));
     if (this.signal?.aborted) return;
     if (res?.route) this.metrics.lastSummaryRoute = `${res.route.provider}/${res.route.model}`;
     if (!res?.ok) {
@@ -448,7 +467,7 @@ export class GroupObserver {
     return { picked: eligible[eligible.length - 1], wakeReason: 'free-chat' };
   }
 
-  async #maybeJudgeChat(peer, nowMs) {
+  async #maybeJudgeChat(peer, nowMs, queuedAt) {
     const gateSettings = this.groupGate.settings();
     if (!this.wakeJudge || gateSettings.wakeJudge?.mode !== 'rules+model') return;
     if (!gateSettings.continuous || !gateSettings.enabled || gateSettings.quiet) return;
@@ -461,9 +480,6 @@ export class GroupObserver {
     if (this.#hasActiveReply(chatId, nowMs) || this.#hasPendingGrant(chatId, nowMs)) return;
 
     const memberCount = peer?.members ? Object.keys(peer.members).length : 0;
-    const canJudge = this.groupGate.canRunTopicJudge(chatId, { memberCount, nowMs });
-    if (!canJudge.allow) return;
-
     const rows = this.#readChronological(chatId, nowMs + 1, 30, { includeCursor: true, includeSelf: true });
     if (!rows.length) return;
 
@@ -473,6 +489,29 @@ export class GroupObserver {
     if (!fresh.length) {
       const latest = rows[rows.length - 1];
       this.judgeCursors.set(chatId, { sentAt: latest.sentAt, eventId: latest.eventId });
+      return;
+    }
+    for (const row of fresh) {
+      if (!row.isSelf && row.sentAt > nowMs - 180_000) this.groupGate.noteSeriousContext(chatId, row.text, row.eventId);
+    }
+    const tooOld = (row, at) => {
+      const settings = this.groupGate.settings();
+      const seconds = settings.wakeJudge?.maxAutonomousAgeSec ?? DEFAULT_WAKE_JUDGE.maxAutonomousAgeSec;
+      return seconds > 0 && row.sourceCursor && !row.isSelf && !row.mentionedSelf && !row.quoteToSelf &&
+        !row.directed && !row.patKind && row.kind !== 'pat' && !(settings.masterAlwaysReply && this.isMasterSender(row.senderId)) &&
+        at - row.sentAt > seconds * 1000;
+    };
+    const canJudge = this.groupGate.canRunTopicJudge(chatId, { memberCount, nowMs });
+    if (!canJudge.allow) {
+      this.metrics.lastJudgeBlock = canJudge.reason;
+      for (const row of fresh) {
+        if (!tooOld(row, nowMs)) break;
+        this.judgeCursors.set(chatId, { sentAt: row.sentAt, eventId: row.eventId });
+      }
+      if (canJudge.reason === 'serious-cooldown') {
+        const latest = fresh.at(-1);
+        this.judgeCursors.set(chatId, { sentAt: latest.sentAt, eventId: latest.eventId });
+      }
       return;
     }
 
@@ -489,7 +528,15 @@ export class GroupObserver {
       const consumed = fresh[resetIdx];
       this.judgeCursors.set(chatId, { sentAt: consumed.sentAt, eventId: consumed.eventId });
     }
-    const burst = resetIdx >= 0 ? fresh.slice(resetIdx + 1) : fresh;
+    const tail = fresh.slice(resetIdx + 1);
+    const burst = tail.filter(row => !tooOld(row, nowMs));
+    if (burst.length < tail.length) {
+      this.metrics.lastJudgeBlock = 'autonomous-expired-candidate';
+      for (const row of tail) {
+        if (!tooOld(row, nowMs)) break;
+        this.judgeCursors.set(chatId, { sentAt: row.sentAt, eventId: row.eventId });
+      }
+    }
     if (!burst.length) return;
 
     const lastMsg = burst[burst.length - 1];
@@ -502,7 +549,7 @@ export class GroupObserver {
     const candidates = [];
     for (const row of burst) {
       const clean = String(row.text ?? '').replace(/\s+/gu, ' ').trim();
-      if (!clean || isProxyToolNudge(clean)) continue;
+      if (!clean || isProxyToolNudge(clean) || requestChange(row) === 'cancel') continue;
       if ([...clean.replace(/\s+/gu, '')].length < minChars) continue;
       if (this.groupGate.namesSomeoneElse(chatId, row.senderId, clean, memberNames)) continue;
       const soft = this.groupGate.evaluateSoftFilter(chatId, { text: clean, mentionedSelf: false }, 'free-chat', { nowMs, memberCount });
@@ -531,7 +578,7 @@ export class GroupObserver {
     if (this.judgeCircuitOpenUntil > nowMs) {
       this.groupGate.noteTopicJudgeCall(chatId, lastMsg.eventId, nowMs);
       this.metrics.judgeCircuitSkips++;
-      const fb = this.#tryFreeChatFallback(chatId, burstItems, { memberCount, nowMs });
+      const fb = this.#tryFreeChatFallback(chatId, burstItems, { memberCount, nowMs: this.now() });
       if (!fb) return;
       ({ picked, wakeReason } = fb);
     } else {
@@ -541,13 +588,13 @@ export class GroupObserver {
 
       let verdict;
       try {
-        verdict = await this.wakeJudge.judgeTopic({
+        verdict = await this.#measure('judgeMs', () => this.wakeJudge.judgeTopic({
           chatName: peer.displayName ?? '',
           summary: summaryBlock?.summary ?? '',
           recent: recentRows,
           burst: burstItems,
           signal: this.signal,
-        });
+        }), queuedAt);
       } catch {
         verdict = { wake: false, reason: 'model-wake-failed' };
       }
@@ -578,6 +625,11 @@ export class GroupObserver {
     }
 
     const admitTime = this.now();
+    if (this.groupGate.seriousContext(chatId, admitTime)) return;
+    if (tooOld(picked, admitTime)) {
+      this.metrics.lastJudgeBlock = 'autonomous-expired-' + wakeReason;
+      return;
+    }
     if (admitTime - picked.sentAt > this.maxAgeMs) return;
     if (this.isGroupQuiet(chatId) || this.hasActiveClosure(chatId, admitTime)) return;
     if (this.#hasActiveReply(chatId, admitTime) || this.#hasPendingGrant(chatId, admitTime)) return;
@@ -601,6 +653,7 @@ export class GroupObserver {
       kind: 'text',
       text: picked.text,
       mentionedSelf: false,
+      ...(picked.directed ? { directed: true } : {}),
       groupTrigger: 'sample',
       ...(picked.isQuote ? {
         isQuote: true,
@@ -613,6 +666,7 @@ export class GroupObserver {
     if (!this.groupAdmission.admitObserved(event, wakeReason)) return;
     this.ledger.receive([event], admitTime);
     this.groupGate.noteTopicWake(chatId, {
+      eventId: picked.eventId,
       senderId: picked.senderId,
       reason: wakeReason,
       nowMs: admitTime,
@@ -626,7 +680,7 @@ export class GroupObserver {
     if (!this.config.memoryExtractEnabled || !this.memoryGroupEnabled || typeof this.extractRunner !== 'function' || !this.boundary?.groupMessagesAfter) {
       return;
     }
-    if (!this.growth && !this.memoryStore) return;
+    if (!this.growth && !this.memoryStore && !this.groupLexicon) return;
     if (this.signal?.aborted) return;
 
     const day = bjDayKey(nowMs);
@@ -688,7 +742,7 @@ export class GroupObserver {
 
     let result;
     try {
-      result = await extractGroupMemories({
+      result = await this.#measure('extractMs', () => extractGroupMemories({
         peer,
         batch,
         speakerNameOf: senderId => this.#speakerName(peer, senderId),
@@ -697,12 +751,13 @@ export class GroupObserver {
         model,
         signal: this.signal,
         growth: this.growth,
+        groupLexicon: this.groupLexicon,
         store: this.memoryStore,
         boundary: this.boundary,
         accountId: this.accountId,
         generation: this.generation,
         revisionAtStart,
-      });
+      }));
     } catch (error) {
       result = { ok: false, error: String(error?.message ?? 'extract-error') };
     }
@@ -759,16 +814,23 @@ export class GroupObserver {
     if (this._running) return this._running;
     this._running = (async () => {
       if (this.signal?.aborted) return;
-      const peers = this.registry?.list?.() ?? [];
+      const queuedAt = performance.now();
+      const peers = (this.registry?.list?.() ?? []).filter(peer =>
+        peer?.chatType === 'group' && peer.groupMode === 'regular' && peer.replying === true);
+      // Finish all live judgments before any background model calls in this tick.
+      for (const peer of peers) {
+        if (this.signal?.aborted) return;
+        try { await this.#maybeJudgeChat(peer, this.now(), queuedAt); } catch {}
+        await new Promise(resolve => setImmediate(resolve));
+      }
       for (const peer of peers) {
         if (this.signal?.aborted) break;
-        if (peer?.chatType !== 'group' || peer.groupMode !== 'regular' || peer.replying !== true) continue;
         const nowMs = this.now();
         try { await this.#maybeSummarizeChat(peer, nowMs); } catch (error) {
           this.metrics.summaryFailures++;
           this.metrics.lastSummaryError = String(error?.message ?? 'summary-error').slice(0, 80);
         }
-        try { await this.#maybeJudgeChat(peer, this.now()); } catch {}
+        if (this.signal?.aborted) break;
         try { await this.#maybeExtractMemories(peer, this.now()); } catch (error) {
           this.metrics.extractFailures++;
           this.metrics.lastExtractError = String(error?.message ?? 'extract-error').slice(0, 80);

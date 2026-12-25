@@ -12,6 +12,7 @@ const LIMITS={
 };
 export const DEFAULT_CONTEXT_TOKEN_LIMIT=300000;
 export const DEFAULT_SESSION_ROTATION={enabled:false,maxTurns:24,maxChars:60000,summaryEvery:30};
+export const RECOMMENDED_SESSION_ROTATION=Object.freeze({enabled:true,maxTurns:20,maxChars:40000,summaryEvery:30});
 
 export function normalizeSessionRotation(value={}){
   if(value===null||typeof value!=='object'||Array.isArray(value))throw new TypeError('sessionRotation 必须是对象');

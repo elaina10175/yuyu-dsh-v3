@@ -1,13 +1,16 @@
 import { readFileSync } from 'node:fs';
 import { registerPersona } from './persona.js';
 import {registerMemory} from './memory.js';
-import {registerGrowth} from './growth.js';
+import {registerGrowth,registerGroupRelation} from './growth.js';
+import {registerReminders} from './reminders.js';
 import {registerToolPruner} from './pruner.js';
 import {registerGroupConversation} from './group-conversation.js';
 import {registerPrivateConversation} from './private-conversation.js';
 import { registerWebSearch } from './web-search.js';
+import { registerLinkReader } from './link-reader.js';
 import { registerBiliRead } from './bili-read.js';
 import { registerBiliControl } from './bili-control.js';
+import { registerExtensions } from './extensions.js';
 
 const readText=url=>{try{return readFileSync(url,'utf8')}catch{return ''}};
 const readStyle=url=>{try{return JSON.parse(readText(url))}catch{return null}};
@@ -32,13 +35,22 @@ export function apply(ctx,config={}) {
   if(config.groupConversation===true&&typeof ctx.yuyu.groupAction==='function')extraTools.push(...registerGroupConversation(ctx));
   if(config.privateConversation===true&&typeof ctx.yuyu.privateAction==='function')extraTools.push(...registerPrivateConversation(ctx));
   if(ctx.yuyu.memoryEnabled&&config.memoryTools!==false)extraTools.push(...registerMemory(ctx));
-  if(ctx.yuyu.growthEnabled!==false&&typeof ctx.yuyu.growthForSession==='function')extraTools.push(...registerGrowth(ctx));
-  if(typeof ctx.yuyu.webSearchConfig==='function')extraTools.push(...registerWebSearch(ctx,config));
+  const growthToolsEnabled=ctx.yuyu.growthToolsEnabled===undefined
+    ?(ctx.yuyu.growthEnabled!==false)
+    :ctx.yuyu.growthToolsEnabled===true;
+  if(ctx.yuyu.growthEnabled!==false&&typeof ctx.yuyu.growthForSession==='function'){
+    extraTools.push(...registerGrowth(ctx,{...config,registerTools:growthToolsEnabled}));
+  }else if(config.groupConversation===true&&typeof ctx.yuyu.groupRelation==='function'&&ctx.yuyu.growthToolsEnabled!==false){
+    extraTools.push(...registerGroupRelation(ctx));
+  }
+  if(config.groupConversation!==true&&typeof ctx.yuyu.ownerReminderContext==='function')extraTools.push(...registerReminders(ctx));
+  if(typeof ctx.yuyu.webSearchConfig==='function')extraTools.push(...registerWebSearch(ctx,config),...registerLinkReader(ctx,config));
   if(typeof ctx.yuyu.readBiliNotes==='function')extraTools.push(...registerBiliRead(ctx,config));
   if(config.groupConversation!==true&&typeof ctx.yuyu.controlBili==='function')extraTools.push(...registerBiliControl(ctx));
+  const extBridge=registerExtensions(ctx,config);
   const personaText=typeof ctx.yuyu.personaText==='function'?id=>ctx.yuyu.personaText(id):undefined;
   const personaStyle=typeof ctx.yuyu.personaStyle==='function'?id=>ctx.yuyu.personaStyle(id):undefined;
-  registerPersona(ctx, {character, voice, style}, {...config,extraTools,workspacePath:ctx.yuyu.workspacePath,personaText,personaStyle,describeSession:id=>ctx.yuyu.describeSession(id)});
+  registerPersona(ctx, {character, voice, style}, {...config,extraTools,dynamicTools:extBridge.dynamicTools,onDynamicChange:extBridge.onDynamicChange,workspacePath:ctx.yuyu.workspacePath,personaText,personaStyle,describeSession:id=>ctx.yuyu.describeSession(id)});
   registerToolPruner(ctx);
   trimHostScaffolding(ctx);
 }

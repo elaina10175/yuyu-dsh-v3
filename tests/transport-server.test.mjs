@@ -8,7 +8,7 @@ import {spawn} from 'node:child_process';
 import {Ledger} from '../src/delivery/ledger.js';
 import {ChatRegistry} from '../src/delivery/chat-registry.js';
 import {createTransportServer} from '../src/delivery/transport-server.js';
-import {resolveTestPython} from './fixtures/python-path.mjs';
+import {analyzeLatency} from '../scripts/wechat-reply-latency.mjs';
 const token='fixture-only-'.padEnd(48,'x');
 const binding={version:1,accountId:'fixture-account',generation:'epoch-a'};
 const event=(id='event-a',chatId='chat-a')=>({...binding,eventId:id,chatType:'group',chatId,senderId:'sender-a',sourceCursor:id,sentAt:1000,kind:'text',text:'同一句话'});
@@ -100,6 +100,33 @@ test('宿主授权先持久化、同租约授权重试幂等，过期后不能�
  assert.deepEqual((await post('executing',{commandId:c.commandId,leaseId:c.leaseId})).body,first.body);
  clock.value=32000;assert.equal((await post('executing',{commandId:c.commandId,leaseId:c.leaseId})).status,409);
 });
+test('取消先落账时原租约收到 HTTP 200 撤稿，执行先落账时撤稿失败',async t=>{
+ const {ledger,post,clock}=await fixture(t);
+ for(const executingFirst of [false,true]){
+  const id=executingFirst?'executing-first':'cancel-first';
+  await post('events',{events:[event(id)]});
+  const [commandId]=enqueue(ledger,id);
+  ledger.db.prepare('INSERT INTO event_work(event_id,session_id,request_id,created_at,expires_at) VALUES (?,?,?,?,?)')
+   .run(id,'fixture-session','request-'+id,clock.value,100000);
+  const {command}= (await post('claim')).body;
+  const auth={commandId,leaseId:command.leaseId};
+  if(executingFirst)assert.equal((await post('executing',auth)).body.executing,true);
+  assert.equal(ledger.cancelStaleGroupDraft(id,{now:clock.value,isStale:()=>true}),!executingFirst);
+  if(executingFirst){
+   assert.equal(ledger.status(commandId).executed_at,clock.value);
+   assert.equal((await post('executing',auth)).body.executing,true);
+  }else{
+   assert.equal((await post('executing',{...auth,leaseId:'wrong-lease'})).status,409);
+   const cancelled={status:200,body:{version:1,...auth,executing:false,cancelled:true}};
+   assert.deepEqual(await post('executing',auth),cancelled);
+   assert.deepEqual(await post('executing',auth),cancelled);
+   const receipt={...auth,status:'failed'};
+   assert.equal((await post('receipts',{receipt})).body.duplicate,true);
+   assert.equal(ledger.status(commandId).status,'cancelled');
+   assert.equal(ledger.status(commandId).executed_at,null);
+  }
+ }
+});
 test('确认必须匹配本人消息的账号、目标、正文、执行时间，回执可幂等补报',async t=>{
  const {ledger,post}=await fixture(t);await post('events',{events:[event()]});enqueue(ledger);
  const c=(await post('claim')).body.command;await post('executing',{commandId:c.commandId,leaseId:c.leaseId});
@@ -109,6 +136,33 @@ test('确认必须匹配本人消息的账号、目标、正文、执行时间�
  assert.equal((await post('receipts',{receipt})).body.duplicate,false);
  assert.equal((await post('receipts',{receipt})).body.duplicate,true);
  assert.equal((await post('claim')).body.command,null);
+});
+test('双气泡诊断按宿主首次确认计算间隔，证据时间和回执重放不改变结果',async t=>{
+ const {ledger,post,clock}=await fixture(t);
+ ledger.receive([{...event(),groupTrigger:'sample'}],1200);
+ ledger.db.prepare(`INSERT INTO event_work(event_id,session_id,request_id,created_at,expires_at,wake_reason)
+   VALUES ('event-a','fixture-session','rpc-a',1500,100000,'model-wake')`).run();
+ ledger.enqueue({eventId:'event-a',sessionId:'fixture-session',turnId:'turn-a',texts:['第一条','第二条'],expiresAt:100000});
+ for(const start of [2000,4000]){
+  clock.value=start;
+  const c=(await post('claim')).body.command;
+  const lease={commandId:c.commandId,leaseId:c.leaseId};
+  clock.value+=100;
+  assert.equal((await post('executing',lease)).body.executing,true);
+  const receipt={...lease,status:'confirmed',evidence:{...proof(ledger,c),observedAt:start+500}};
+  clock.value=start===2000?2800:5100;
+  assert.equal((await post('receipts',{receipt})).body.duplicate,false);
+  clock.value+=100;
+  assert.equal((await post('receipts',{receipt})).body.duplicate,true);
+ }
+ const {byTrigger,bubblePairs:pairs}=analyzeLatency({db:ledger.db}).group;
+ assert.equal(byTrigger['group:sample'].stagesMs.total.p50,1800);
+ assert.equal(pairs.paired,1);
+ assert.equal(pairs.missingMarks,1);
+ assert.equal(pairs.reclaimedAttempts,null);
+ assert.equal(pairs.bubble0ConfirmedToBubble1Claim.p50,1200);
+ assert.equal(pairs.bubble0ConfirmedToBubble1Confirmed.p50,2300);
+ assert.equal(pairs.bubble1ExecutionToConfirmation.p50,1000);
 });
 test('同一本人消息 ID 不能确认两个命令；旧代际的待发任务不会分配给新代际',async t=>{
  const {ledger,post}=await fixture(t);await post('events',{events:[event(),event('event-b')]});enqueue(ledger);enqueue(ledger,'event-b');
@@ -121,11 +175,13 @@ test('同一本人消息 ID 不能确认两个命令；旧代际的待发任务�
  assert.equal((await post('claim')).body.command,null);
 });
 test('Python spool→HTTP→宿主账本→虚拟动作→持久回执跨语言闭环',async t=>{
- const {root,ledger,server}=await fixture(t);
+ const revoked=[];
+ const {root,ledger,server}=await fixture(t,{boundary:{prune:()=>[],canReply:()=>true,dependencies:()=>[],
+   revokeWechatSource:id=>revoked.push(id)}});
  // 待发来源由宿主可信事件派生，fixture 只执行固定模拟动作，不导入微信库。
  ledger.receive([event()]);enqueue(ledger);
  // Drop the TCP response after the real host has committed the request.
- const drops=new Set(['/yuyu/v1/events','/yuyu/v1/receipts']);
+ const drops=new Set(['/yuyu/v1/events','/yuyu/v1/receipts','/yuyu/v1/revocations']);
  const upstream=new URL(server.url);
  const proxy=createServer((req,res)=>{
   const forwarded=httpRequest(new URL(req.url,upstream),{
@@ -145,7 +201,7 @@ test('Python spool→HTTP→宿主账本→虚拟动作→持久回执跨语言�
  await new Promise(resolve=>proxy.listen(0,'127.0.0.1',resolve));
  t.after(()=>new Promise(resolve=>proxy.close(resolve)));
  const faultUrl=`http://127.0.0.1:${proxy.address().port}/yuyu/v1`;
- const python=resolveTestPython();
+ const python=(process.env.YUYU_TEST_PYTHON || 'python');
  const run=await new Promise((resolve,reject)=>{
   const child=spawn(python,['tests/fixtures/transport-roundtrip.py',faultUrl,root],{windowsHide:true,env:{...process.env,YUYU_FIXTURE_TOKEN:token},stdio:['ignore','pipe','pipe']});
   let out='',err='';child.stdout.on('data',b=>out+=b);child.stderr.on('data',b=>err+=b);
@@ -154,7 +210,9 @@ test('Python spool→HTTP→宿主账本→虚拟动作→持久回执跨语言�
  });
  assert.equal(run.code,0,run.err);const result=JSON.parse(run.out);assert.equal(result.virtualActions,1);assert.equal(result.receiptReplays,1);assert.equal(result.pendingReceipts,0);
  assert.equal(drops.size,0);
- assert.equal(ledger.db.prepare('SELECT count(*) n FROM inbox').get().n,1);
+ assert.equal(revoked.length,1);
+ assert.equal(ledger.db.prepare('SELECT state FROM inbox WHERE event_id=?').get(revoked[0]).state,'cancelled');
+ assert.equal(ledger.db.prepare('SELECT count(*) n FROM inbox').get().n,2);
  assert.equal(ledger.db.prepare('SELECT count(*) n FROM send_evidence').get().n,1);
  assert.equal(ledger.db.prepare("SELECT count(*) n FROM outbox WHERE status='confirmed'").get().n,1);
 });
@@ -216,4 +274,114 @@ test('登记簿模式：未知聊天也能入站，但只有开了回应的才�
  // 非法聊天清单整批拒绝。
  assert.equal((await post('discover',{chats:[{chatId:'x',chatType:'channel'}]})).status,400);
  assert.equal((await post('discover',{chats:'nope'})).status,400);
+});
+
+test('同秒禁推在领取、授权、末次复核均生效，已执行与未知保持对账状态', async t => {
+  for (const phase of ['claim', 'executing', 'recheck', 'unknown']) {
+    const { ledger, post } = await fixture(t);
+    const owner = { chatId: 'owner', chatType: 'private', isMaster: true };
+    new ChatRegistry({ ...binding, ledger, seeds: [owner] });
+    const eventId = 'proactive:bili-share:current';
+    ledger.receiveProactive({ ...binding, eventId, sourceCursor: eventId, chatId: owner.chatId, chatType: 'private',
+      senderId: binding.accountId, kind: 'text', origin: 'proactive', proactiveKind: 'bili-share', text: '视频', sentAt: 1000 }, 1000);
+    enqueue(ledger, eventId);
+    const cmd = phase !== 'claim' && (await post('claim')).body.command;
+    const permit = cmd && { commandId: cmd.commandId, leaseId: cmd.leaseId };
+    if (['recheck', 'unknown'].includes(phase)) assert.equal((await post('executing', permit)).body.executing, true);
+    if (phase === 'unknown') ledger.result({ ...permit, status: 'unknown' }, 2000);
+    const control = { ...event('wxdb:owner', owner.chatId), chatType: 'private', senderId: owner.chatId, text: '别给我推视频了' };
+    assert.equal((await post('events', { events: [control] })).status, 200);
+    if (phase === 'claim' || phase === 'unknown') assert.equal((await post('claim')).body.command, null);
+    else assert.equal((await post('executing', { ...permit, recheck: phase === 'recheck' })).body.executing, false);
+    assert.equal(ledger.db.prepare('SELECT status FROM outbox').get().status,
+      phase === 'unknown' ? 'unknown' : phase === 'recheck' ? 'executing' : 'cancelled');
+  }
+});
+
+test('撤回路由核对账号、代际、原行与时间，拒绝伪造并幂等保留待核对回执',async t=>{
+  const {createHash}=await import('node:crypto');
+  for(const phase of ['leased','executing','unknown','confirmed']){
+    const revoked=[];
+    const boundary={revokeWechatSource:id=>revoked.push(id),prune:()=>[],canReply:()=>true,dependencies:()=>[]};
+    const {ledger,post}=await fixture(t,{boundary});
+    const chatId='a@chatroom',shard='message\\message_0.db',localId=7;
+    const id='wxdb:'+createHash('sha256').update(JSON.stringify([binding.accountId,binding.generation,chatId,shard,localId])).digest('hex');
+    const original={...event(id,chatId),sourceCursor:JSON.stringify({localId,shard})};
+    const notice={...binding,chatId,chatType:'group',sentAt:1000,shard,localId,kind:'revoked',sourceEventId:id,eventId:'revoke:'+id};
+    assert.equal((await post('events',{events:[{...original,kind:'revoked'}]})).status,400);
+    assert.equal((await post('revocations',{revocation:notice})).status,400);
+    assert.equal((await post('events',{events:[original]})).status,200);
+    for(const change of [{generation:'other'},{accountId:'other'},{sentAt:1001},{chatId:'b@chatroom'},{chatType:'private'},
+      {sourceEventId:'other'},{eventId:'other'},{shard:'other'},{localId:8}])
+      assert.equal((await post('revocations',{revocation:{...notice,...change}})).status,400);
+    assert.equal((await post('revocations',{revocation:notice},{authorization:'wrong'})).status,401);
+    assert.deepEqual(revoked,[]);
+    const [commandId]=enqueue(ledger,id);
+    const command=(await post('claim')).body.command;
+    const permit={commandId,leaseId:command.leaseId};
+    if(phase!=='leased')await post('executing',permit);
+    const receipt={...permit,status:'confirmed',evidence:proof(ledger,command)};
+    if(phase==='unknown')await post('receipts',{receipt:{...permit,status:'unknown'}});
+    if(phase==='confirmed')await post('receipts',{receipt});
+    for(const duplicate of [false,true]){
+      const {body}=await post('revocations',{revocation:notice});
+      assert.deepEqual(body,{version:1,eventId:notice.eventId,durable:true,duplicate});
+    }
+    assert.deepEqual(revoked,[id]);
+    assert.equal(ledger.status(commandId).status,phase==='leased'?'cancelled':phase);
+    if(phase!=='leased'){
+      assert.equal((await post('receipts',{receipt})).status,200);
+      assert.equal(ledger.status(commandId).status,'confirmed');
+    }
+    assert.equal((await post('claim')).body.command,null);
+  }
+});
+
+test('到期毫秒不再领取、授权或通过末次复核',async t=>{
+  for(const phase of ['claim','authorize','recheck']){
+    const {ledger,post,clock}=await fixture(t);
+    ledger.receive([event()]);
+    const [commandId]=enqueue(ledger);
+    clock.value=99999;
+    const command=phase!=='claim'&&(await post('claim')).body.command;
+    const permit={commandId,leaseId:command?.leaseId};
+    if(phase==='recheck')await post('executing',permit);
+    clock.value=100000;
+    if(phase==='claim')assert.equal((await post('claim')).body.command,null);
+    else if(phase==='authorize')assert.equal((await post('executing',permit)).status,409);
+    else assert.equal((await post('executing',{...permit,recheck:true})).body.executing,false);
+  }
+});
+
+test('记忆关闭时仍确认并持久化可信撤回，再启用后仅向原账号代际补同步',async t=>{
+  const {createHash}=await import('node:crypto');
+  const {ledger,post}=await fixture(t);
+  const chatId='owner',shard='fixture.db',localId=2;
+  const id='wxdb:'+createHash('sha256').update(JSON.stringify([binding.accountId,binding.generation,chatId,shard,localId])).digest('hex');
+  const original={...event(id,chatId),chatType:'private',senderId:chatId,sourceCursor:JSON.stringify({shard,localId})};
+  const notice={...binding,chatId,chatType:'private',sentAt:original.sentAt,shard,localId,kind:'revoked',sourceEventId:id,eventId:'revoke:'+id};
+  await post('events',{events:[original]});
+  const [commandId]=enqueue(ledger,id);
+  assert.equal((await post('revocations',{revocation:notice})).body.durable,true);
+  assert.equal(ledger.status(commandId).status,'cancelled');
+  const revoked=[];
+  const boundary={sourceRevoked:key=>revoked.includes(key),revokeWechatSource:key=>revoked.push(key)};
+  ledger.syncWechatRevocations(binding.accountId,'other',boundary);
+  assert.deepEqual(revoked,[]);
+  for(let i=0;i<2;i++)ledger.syncWechatRevocations(binding.accountId,binding.generation,boundary);
+  assert.deepEqual(revoked,[id]);
+});
+
+test('复核来源耗时跨过到期毫秒时不下发，旧库含内部标记的待发草稿也不可领取',async t=>{
+  let clock=99999;
+  const {ledger,post}=await fixture(t,{now:()=>clock,boundary:{prune:()=>[],canReply:()=>true,dependencies:()=>{clock++;return [];}}});
+  ledger.receive([event(),event('old')]);
+  const [commandId]=enqueue(ledger);
+  const [old]=enqueue(ledger,'old');
+  ledger.db.prepare("UPDATE outbox SET text=? WHERE command_id=?").run('我在\nanalysis: hidden',old);
+  assert.equal((await post('claim')).body.command,null);
+  assert.equal(ledger.status(commandId).status,'expired');
+  clock=99998;
+  assert.equal((await post('claim')).body.command,null);
+  assert.equal(ledger.status(old).status,'cancelled');
 });

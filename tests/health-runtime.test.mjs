@@ -7,12 +7,11 @@ import {PassThrough} from 'node:stream';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {startBridge} from '../src/host/bridge-runtime.js';
-import {resolveTestPython} from './fixtures/python-path.mjs';
 
-const python=resolveTestPython();
+const python=(process.env.YUYU_TEST_PYTHON || 'python');
 const config={
   version:1,mode:'test-private',accountId:'fixture-account',generation:'epoch-a',
-  pythonPath:python,dbRoot:'fixture',accountDirectory:'fixture',keysFile:'fixture',
+  pythonPath:path.resolve(python),dbRoot:'fixture',accountDirectory:'fixture',keysFile:'fixture',
   peers:[{chatType:'private',chatId:'friend',displayName:'fixture',alias:'fixture',focusPolicy:'background-only'}]
 };
 

@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
+import { createNativeContext } from '../src/adapters/coopanion/native-context.js';
+import { WechatMemoryBoundary } from '../src/adapters/wechat/memory-boundary.js';
+import { TextDispatcher } from '../src/harness/text-dispatcher.js';
+import { Ledger } from '../src/delivery/ledger.js';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -18,6 +22,31 @@ test('按北京时间等到设定时刻，补写限制在最近七个自然日',
   assert.equal(diaryDates(writeTime).at(-1), '2026-11-12');
   assert.equal(diaryDates(writeTime - 1).at(-1), '2026-11-12');
   assert.equal(diaryDates(writeTime, '22:50')[0], '2026-11-17');
+});
+
+test('回读只取北京时间最近三天已就绪日记，来源异常和撤回整篇跳过', t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const revoked = new Set();
+  const diary = new Diary({ store: { db, policy: { sourceIsRevoked: id => revoked.has(id) } } });
+  const wx = 'wxdb:' + 'a'.repeat(64), image = 'wxdb:' + 'b'.repeat(64);
+  diary.save('2026-11-19', 'private', 'ready', { title: '当天', body: '挺放松的。后面这句不回读。',
+    sources: [{ id: wx }, { id: image, kind: 'image' }, { id: 'coopanion:desktop' }] });
+  diary.save('2026-11-18', 'private', 'ready', { title: '昨天', body: '一段话'.repeat(90), sources: [{ id: 'work:summary' }] });
+  diary.save('2026-11-17', 'private', 'ready', { title: '格式坏了', body: '这篇应该跳过。', sources: {} });
+  diary.save('2026-11-16', 'private', 'ready', { title: '太早', body: '这篇应该跳过。' });
+  diary.save('2026-11-20', 'private', 'ready', { title: '未来', body: '这篇应该跳过。' });
+  diary.save('2026-11-18', 'public', 'ready', { title: '公开本', body: '这篇应该跳过。' });
+  const result = diary.recentRecall({ now: writeTime, maxChars: 105 });
+  assert.deepEqual(result.dates, ['2026-11-19','2026-11-18']);
+  assert.deepEqual(result.sourceIds, [wx]);
+  assert.ok(result.text.length <= 105);
+  assert.match(result.text, /11-19《当天》：挺放松的。/u);
+  assert.doesNotMatch(result.text, /后面这句|格式坏了|太早|未来|公开本/u);
+  revoked.add('coopanion:desktop');
+  db.prepare("UPDATE diary_entries SET sources='bad-json' WHERE date='2026-11-18' AND book='private'").run();
+  assert.deepEqual(diary.recentRecall({ now: writeTime }), { text: '', sourceIds: [], dates: [] });
+  assert.equal(db.prepare("SELECT status FROM diary_entries WHERE date='2026-11-19'").get().status, 'ready');
 });
 
 const config = { accountId:'wx-test', generation:'epoch', memoryEnabled:true, memoryGroupEnabled:true,
@@ -502,11 +531,11 @@ test('openDiary 优先使用羽羽活跃会话模型、不传伪造 sessionId、
             streamCalls++;
             sentRequests.push(request);
             if (mode === 'fallback-succeeds' && request.provider === 'qwen-token-plan-cn') {
-              yield { type: 'finish', reason: { kind: 'error', failure: { code: 'INVALID_REQUEST', message: 'qwen temp reject' } } };
+              yield { type: 'finish', reason: { kind: 'error', failure: { code: 'TRANSPORT', message: 'fetch failed' } } };
               return;
             }
             if (mode === 'all-invalid') {
-              yield { type: 'finish', reason: { kind: 'error', failure: { code: 'INVALID_REQUEST', message: `${request.provider} bad req` } } };
+              yield { type: 'finish', reason: { kind: 'error', failure: { code: 'INVALID_REQUEST', message: `${request.provider} bad req Bearer secret-xyz AIzaFakeKey123456 wxid_secret_user 123456@chatroom “日记引文” C:\\Users\\Alice\\secret.db` } } };
               return;
             }
             if (mode === 'transient') {
@@ -557,7 +586,8 @@ test('openDiary 优先使用羽羽活跃会话模型、不传伪造 sessionId、
   const p1 = book(try1, 'private');
   assert.equal(p1.status, 'retry');
   assert.equal(p1.errorCode, 'model-INVALID_REQUEST');
-  assert.match(p1.errorDetail, /qwen-token-plan-cn\/qwen3\.8-flash.*deepseek-account\/deepseek-flash/);
+  assert.match(p1.errorDetail, /qwen-token-plan-cn\/qwen3\.8-flash/);
+  assert.doesNotMatch(p1.errorDetail,/deepseek-account|secret|AIza|chatroom|日记引文|Alice/);
   assert.equal(p1.attempts, 1);
   assert.equal(p1.retryAt, now + 15 * 60000);
 
@@ -711,4 +741,249 @@ test('当晚写当天模式：白天手动补写得 empty 后，到达计划时�
   now = scheduleTs + 5 * 60000;
   assert.equal(diary.tick(), undefined);
   assert.equal(writeCalls, 1);
+});
+
+test('微信拒发已入队的日记回读：工作摘要删除、关闭群记忆或停止群回应', async t => {
+  const cases=[
+    ['work 删除',({work})=>work.exec('DELETE FROM work_summaries')],
+    ['群记忆停用',({options})=>{options.memoryGroupEnabled=false;}],
+    ['群回应停用',({chats})=>{chats.get('regular@chatroom').replying=false;}],
+  ];
+  for (const [name,invalidate] of cases) await t.test(name,async t=>{
+    const group=conversation({name:'group',chatType:'group',chatId:'regular@chatroom',user:'电影的结尾怎么样？',
+      reply:'镜头停在树梢上，我挺喜欢那个留白。'});
+    let work,ledger;
+    t.after(()=>{work?.close();ledger?.close();});
+    const engine=await fixture(t,archive(group));
+    const workFile=path.join(engine.directory,'work.sqlite');
+    work=new DatabaseSync(workFile);
+    ledger=new Ledger(path.join(engine.directory,'host.sqlite'));
+    work.exec('CREATE TABLE work_summaries(project_key TEXT,session_id TEXT,turn INTEGER,ended_at INTEGER,summary TEXT)');
+    work.prepare('INSERT INTO work_summaries VALUES(?,?,?,?,?)').run('proj','fixture',1,at,JSON.stringify({goal:'整理素材',outcome:'完成整理'}));
+    const chats=fixtureCharts(),options={...config};
+    const controller=new AbortController();
+    t.after(()=>controller.abort());
+    const diary=openDiary({core:engine,ctx:{},signal:controller.signal,workFile,
+      withSources:run=>run((...args)=>diaryScopeAllowed({config:options,chats,identity:engine.identity},...args))});
+    const sources=diary.readSource('private',diary.range(date)).filter(source=>['group','work'].includes(source.scope));
+    assert.deepEqual(sources.map(source=>source.scope).sort(),['group','work']);
+    diary.save(date,'private','ready',{title:'片尾的留白',body:'想到片尾，心里还是很安静。',sources});
+    const boundary=new WechatMemoryBoundary({ledger,policy:engine.policy,accountId:config.accountId,generation:config.generation});
+    let text;
+    const sessions={createInWorkspace:async()=> 'diary-session',final:async()=>({status:'absent'}),
+      submit:async request=>{text=request.text;},repairHistory:async(_id,plan)=>{
+        assert.equal(plan.preserve,true);
+        assert.deepEqual(plan.requests.map(row=>row.safe),[false]);
+        return [];
+      }};
+    const dispatcher=new TextDispatcher({ledger,boundary,sessions,workspace:{id:'fixture'},accountId:config.accountId,
+      generation:config.generation,signal:controller.signal,now:()=>writeTime,peers:config.peers,diary});
+    const event={version:1,eventId:'wxdb:'+'a'.repeat(64),accountId:config.accountId,generation:config.generation,chatType:'private',
+      chatId:'owner',senderId:'owner',kind:'text',sentAt:writeTime,text:'昨晚有什么印象？',
+      sourceCursor:JSON.stringify({shard:'fixture',localId:1})};
+    ledger.receive([event]);
+    await dispatcher.tick();
+    assert.match(text,/片尾的留白/u);
+    const [command]=ledger.enqueue({eventId:event.eventId,sessionId:'diary-session',turnId:'reply',texts:['日记相关回复'],
+      expiresAt:writeTime+60000});
+    const revision=boundary.revision;
+    assert.equal(boundary.canReply(event.eventId),true);
+    invalidate({work,chats,options});
+    assert.equal(boundary.revision,revision);
+    assert.equal(boundary.canReply(event.eventId),false);
+    assert.equal(boundary.sessionCurrent('diary-session'),false);
+    await dispatcher.tick();
+    assert.equal(ledger.status(command).status,'cancelled');
+    assert.equal(boundary.sessionCurrent('diary-session'),true);
+  });
+});
+
+test('桌宠跳过畸形 work 来源，单次日记查询异常也不阻止准备上下文', async t => {
+  const engine=await fixture(t,archive([]));
+  const controller=new AbortController();
+  t.after(()=>controller.abort());
+  const diary=openDiary({core:engine,ctx:{},signal:controller.signal,withSources:run=>run(()=>true)});
+  diary.save(date,'private','ready',{title:'坏工作来源',body:'这篇应该被跳过。',sources:[{id:'work:[坏记录'}]});
+  diary.save('2026-11-17','private','ready',{title:'完好的日记',body:'我还记得那阵雨。'});
+  const identity={accountId:'pet-test',epoch:'pet-epoch',principalId:'person:owner',conversationId:'desktop-private'};
+  const core={...engine,identity:{db:engine.store.journal,coopanion:()=>({chatType:'desktop',chatId:'desktop-private'}),
+    principal:()=>identity.principalId},diary};
+  const native=createNativeContext({core,now:()=>writeTime,currentIdentity:()=>identity,accepting:()=>true,
+    snapshot:()=>({characterId:'yuyu',scene:'desktop-private',personaRevision:'test',styleRevision:'test',policyRevision:core.policy.revision,
+      degraded:false,context:{persona:{text:'合成人设'}}}),memorySources:{checkContext:async()=>true}});
+  const context=await native.prepare({query:''},identity,controller.signal);
+  assert.match(context.memoryText,/完好的日记/u);
+  assert.doesNotMatch(context.memoryText,/坏工作来源/u);
+  t.mock.method(diary,'recentRecall',()=>{throw new Error('模拟日记读取异常');});
+  const empty=await native.prepare({query:''},identity,controller.signal);
+  assert.equal(empty.memoryText,'');
+  await assert.rejects(native.check(context,identity,controller.signal),{code:'core.context-stale'});
+});
+
+test('日记独立模型持久化，传输失败顺序切换两个文本备用，语义错误停止', async t => {
+  const core = await fixture(t,archive([]));
+  const calls = [];
+  let broken = false, fatal;
+  const options = { core, env:{}, listModels: async () => ({providers:[
+    {id:'google-free',models:[{id:'gemini'}]},
+    {id:'dashscope',models:[{id:'text-embedding-v4'},{id:'qwen'}]},
+    {id:'deepseek-account',models:[{id:'flash'}]},
+    {id:'workbuddy',models:[{id:'chat'}]},
+  ]}), ctx:{get: key => key === 'agentDefaultModel' ? {currentSelection:()=>({provider:'google',model:'gemini'})} : {
+    async *stream({provider}) {
+      calls.push(provider);
+      if (fatal) throw Object.assign(new Error(fatal),{code:fatal});
+        if (!broken && provider!=='deepseek-account') throw new TypeError('fetch failed');
+      yield {type:'text-delta',text:broken?'无 JSON':'{"title":"今天","body":"风很轻","used":[1]}'};
+      yield {type:'finish',reason:{kind:'stop'}};
+    },
+  }}};
+  core.store.setMeta('yuyu_diary_model','{"mode":"custom","provider":5}');
+  core.store.setMeta('yuyu_diary_last_session_route',JSON.stringify({provider:'google',model:'gemini'}));
+  const diary=openDiary(options);
+  assert.deepEqual(diary.modelConfig,{mode:'auto'});
+  const route={provider:'google-free',model:'gemini'};
+  assert.deepEqual(diary.setModel({mode:'custom',...route}).effectiveRoute,route);
+  const restored=openDiary(options);
+  assert.deepEqual(restored.routes(),[route]);
+  await assert.rejects(restored.write([]));
+  assert.deepEqual(calls,['google-free']);
+  for (fatal of ['AUTH','QUOTA','401','429']) {
+    calls.length=0;
+    await assert.rejects(restored.write([]));
+    assert.deepEqual(calls,['google-free']);
+  }
+  fatal=null;
+  calls.length=0;
+  assert.equal(restored.setModel({mode:'auto'}).effectiveRoute.provider,'google');
+  assert.equal((await restored.write([])).title,'今天');
+  assert.deepEqual(calls,['google','dashscope','deepseek-account']);
+  assert.ok(restored.view().availableModels.some(m=>m.model==='qwen'));
+  broken=true;
+  await assert.rejects(restored.write([]),{diaryCode:'invalid-json'});
+  assert.equal(calls.length,4);
+  for(fatal of ['AUTH','QUOTA','INVALID_REQUEST']){
+    calls.length=0;
+    await assert.rejects(restored.write([]));
+    assert.deepEqual(calls,['google']);
+  }
+  assert.throws(()=>restored.setModel({mode:'custom',provider:' ',model:'bad'}));
+});
+
+// Build a short-lived, process-local TLS fixture without external tools or a stored private key.
+async function proxyCertificate() {
+  const {generateKeyPairSync, sign, X509Certificate}=await import('node:crypto');
+  const {privateKey,publicKey}=generateKeyPairSync('ec',{namedCurve:'prime256v1'});
+  const der=(tag,...items)=>{
+    const data=Buffer.concat(items);
+    const len=data.length;
+    return Buffer.concat([Buffer.from([tag,...(len<128?[len]:len<256?[129,len]:[130,len>>8,len&255])]),data]);
+  };
+  const seq=(...items)=>der(48,...items);
+  const algorithm=seq(Buffer.from('06082a8648ce3d040302','hex'));
+  const name=seq(der(49,seq(Buffer.from('0603550403','hex'),der(12,Buffer.from('generativelanguage.googleapis.com')))));
+  const validity=seq(...['240101000000Z','490101000000Z'].map(v=>der(23,Buffer.from(v))));
+  const body=seq(Buffer.from([2,1,1]),algorithm,name,validity,name,publicKey.export({type:'spki',format:'der'}));
+  const cert=new X509Certificate(seq(body,algorithm,der(3,Buffer.from([0]),sign('sha256',body,privateKey))));
+  return {cert:cert.toString(),key:privateKey.export({type:'pkcs8',format:'pem'})};
+}
+
+test('google 和 google-free 走本地 CONNECT 隧道，按凭证计量，兼容不支持 thinkingConfig 的模型',async t=>{
+  const http=await import('node:http'), https=await import('node:https'), tls=await import('node:tls');
+  const {writeFile}=await import('node:fs/promises');
+  const core=await fixture(t,archive([]));
+  const credentialsPath=path.join(core.directory,'fixture.yaml');
+  await writeFile(credentialsPath,"GEMINI_API_KEY: 'paid#1' # note\nGEMINI_FREE_API_KEY: \"free\" # note\n");
+  const cert=await proxyCertificate();
+  const authorities=tls.getCACertificates();
+  tls.setDefaultCACertificates([cert.cert]);
+  t.after(()=>tls.setDefaultCACertificates(authorities));
+  const calls=[], tunnels=[], records=[];
+  const endpoint=https.createServer(cert,async(req,res)=>{
+    let raw='';
+    for await(const chunk of req)raw+=chunk;
+    const body=JSON.parse(raw);
+    calls.push({url:req.url,key:req.headers['x-goog-api-key'],body});
+    if(body.generationConfig.thinkingConfig){
+      res.writeHead(400);
+      return res.end(JSON.stringify({error:{message:'unsupported thinkingConfig'}}));
+    }
+    res.end(JSON.stringify({candidates:[{content:{parts:[{thought:true,text:'hidden'},
+      {text:'{"title":"天空","body":"今天是晴天","used":[1]}'}]}}],
+      usageMetadata:{promptTokenCount:9,cachedContentTokenCount:2,candidatesTokenCount:3,thoughtsTokenCount:4,totalTokenCount:16}}));
+  });
+  const proxy=http.createServer();
+  proxy.on('connect',(req,socket)=>{
+    tunnels.push(req.url);
+    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    endpoint.emit('connection',socket);
+  });
+  await new Promise(resolve=>proxy.listen(0,'127.0.0.1',resolve));
+  t.after(()=>proxy.close());
+  const diary=openDiary({core,ctx:{},credentialsPath,env:{},proxyUrl:'http://127.0.0.1:'+proxy.address().port,
+    tokenUsageStore:{record:entry=>records.push(entry)}});
+  for(const provider of ['google','google-free']){
+    diary.setModel({mode:'custom',provider,model:'gemini-test'});
+    const result=await diary.write([{role:'system',content:[{type:'text',text:'规则'}]},
+      {role:'assistant',content:'你好'},{role:'user',content:'日记'}]);
+    assert.deepEqual(result.used,[1]);
+  }
+  assert.deepEqual(tunnels,Array(4).fill('generativelanguage.googleapis.com:443'));
+  assert.deepEqual(calls.map(c=>c.key),['paid#1','paid#1','free','free']);
+  assert.equal(calls[0].url,'/v1beta/models/gemini-test:generateContent');
+  assert.equal(calls[0].body.systemInstruction.parts[0].text,'规则');
+  assert.deepEqual(calls[0].body.contents.map(c=>c.role),['model','user']);
+  assert.deepEqual(records.map(r=>[r.provider,r.bucket]),[['google','background'],['google-free','background']]);
+  assert.deepEqual(records[0].usage,{inputTokens:7,cacheReadTokens:2,outputTokens:7,totalTokens:16});
+});
+
+test('SurfCore 宿主 diaryAdmin 校验模型设置并返回最新视图',async t=>{
+  const {apply}=await import('../src/host/index.js');
+  const {mkdir,writeFile}=await import('node:fs/promises');
+  const home=await mkdtemp(path.join(tmpdir(),'yuyu-model-admin-'));
+  const local=(...parts)=>path.join(home,...parts);
+  const cleanup=[];
+  t.after(async()=>{
+    for(const close of cleanup.reverse())await close();
+    await rm(home,{recursive:true,force:true});
+  });
+  await mkdir(local('yuyu-v3'));
+  await writeFile(local('yuyu-v3','bridge.local.json'), JSON.stringify({
+    version:1,mode:'test-private',paused:true,accountId:'bot',generation:'epoch',pythonPath:'mock',
+    dbRoot:'db',accountDirectory:'test',keysFile:'none',peers:[],memoryEnabled:true,memoryBackend:'surfcore',
+  }));
+  let facade;
+  const provider={version:1,open:({openEngine,legacyDirectory,config})=>
+    openEngine({directory:legacyDirectory,config,index:false,narrative:archive([])})};
+  await apply({dshHomePath:local,workspaceRegistry:{create:async path=>({path,id:'ws'})},
+    effect:fn=>cleanup.push(fn()),provide:(name,value)=>{if(name==='yuyu')facade=value;},
+    get:key=>key==='surfcore.yuyu.memory.v1'?provider:null,on(){}});
+  const route={mode:'custom',provider:'google-free',model:'gemini'};
+  assert.deepEqual(facade.diaryAdmin('model',route).modelConfig,route);
+  assert.throws(()=>facade.diaryAdmin('model',{...route,apiKey:'not-accepted'}));
+  assert.throws(()=>facade.diaryAdmin('model',{...route,provider:4}));
+  assert.deepEqual(facade.diaryAdmin('model',{mode:'auto'}).modelConfig,{mode:'auto'});
+});
+
+test('calendarIndex 与 view().calendar 仅暴露日期与双本状态，绝不泄漏日记正文或标题', async t => {
+  const { store } = await fixture(t);
+  const diary = new Diary({
+    store,
+    readSource: () => [{ id: 'e1', digest: 'd1', text: '今天收拾好手帐', scope: 'public' }],
+    verifySource: () => true,
+    snapshot: () => ({}),
+    now: () => writeTime,
+    async write() {
+      return { title: '私密标题不应进索引', body: '私密正文绝不出现在月历索引里。', used: [1] };
+    },
+  });
+  await diary.run(date, 'public');
+  await diary.run(date, 'private');
+  const view = diary.view(date);
+  assert.ok(Array.isArray(view.calendar));
+  const entry = view.calendar.find(item => item.date === date);
+  assert.deepEqual(entry, { date, publicStatus: 'ready', privateStatus: 'ready' });
+  const serialized = JSON.stringify(view.calendar);
+  assert.doesNotMatch(serialized, /私密标题|私密正文/);
+  assert.equal(diary.calendarIndex(1).length, 1);
 });

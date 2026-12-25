@@ -42,7 +42,8 @@ const outboundTexts = (ledger, eventId) => ledger.db.prepare('SELECT text FROM o
 function settle(ledger, eventId, peer, status, stamp) {
   const row = ledger.claim(accountId, stamp, minute, generation, [`${peer.chatType}:${peer.chatId}`]);
   assert.equal(row?.event_id, eventId);
-  ledger.executing(row.command_id, row.lease_id, stamp);
+  // A retryable failure is reported against the lease before execution authorization.
+  if (status !== 'failed' || !eventId.startsWith('proactive:bili-')) ledger.executing(row.command_id, row.lease_id, stamp);
   const receipt = { commandId: row.command_id, leaseId: row.lease_id, status,
     ...(status === 'confirmed' ? { evidence: { kind: 'observed-self-message', messageId: `fixture-${row.command_id}`,
       observedAt: stamp, accountId, generation, ...label(peer), text: row.text } } : {}) };
@@ -414,7 +415,7 @@ test('dynamics baseline suppresses history and retries only the unavailable opt-
   assert.match(outboundTexts(ledger, `proactive:bili-dynamic:102:${owner.chatId}`).join('\n'), /https:\/\/www\.bilibili\.com\/opus\/102/u);
   assert.deepEqual(outboundTexts(ledger, `proactive:bili-dynamic:102:${group.chatId}`), []);
   destinations = [owner, { ...group, replying: false }];
-  rows.push({ id: '104', text: 'fixture video update', bvid: 'BV0000000002' }, { id: '105', text: 'debug fixture' });
+  rows.push({ id: '104', text: 'fixture video update', bvid: 'BV0000000002' }, { id: '105', text: 'traceback fixture' });
   stamp += 3 * minute;
   assert.equal((await sync.poll()).pendingCount, 1);
   destinations = [owner, group];
@@ -434,7 +435,7 @@ test('share filters blocked, low-score and private videos and reloads the seven-
   const now = () => stamp;
   const { dispatcher: dispatch } = dispatcher(files.ledger, { now, final: () => '<think>fixture hidden</think>fixture recommendation' });
   const biliFeed = { publicVideos: async () => [scored, favorite,
-    { bvid: 'BV0000000013', score: 20, text: 'debug fixture' }, { bvid: 'BV0000000014', score: 20, public: false },
+    { bvid: 'BV0000000013', score: 20, text: 'traceback fixture' }, { bvid: 'BV0000000014', score: 20, public: false },
     { bvid: 'BV0000000015', score: 12, title: 'fixture lower score' }] };
   const build = () => createBiliShare({ ...files, now, biliFeed, config: () => DEFAULT_BILI_BRIDGE,
     dispatch: event => dispatch.dispatchProactive(event) });
@@ -767,6 +768,17 @@ test('host applies proactive settings live and rejects manual sends for a paused
   }
 });
 
+test('提醒气泡未结束为 in-flight，部分确认后过期为 partial', context => {
+  const { ledger } = fixture(context);
+  const event = synthetic('reminder:partial', owner, at, 'owner-reminder');
+  ledger.receiveProactive(event, at);
+  outbox(ledger, event.eventId, ['时间到了', '记得开会'], at + minute);
+  settle(ledger, event.eventId, owner, 'confirmed', at);
+  assert.equal(ledger.proactiveOutcomeStatus(event.eventId), 'in-flight');
+  ledger.recover(at + minute);
+  assert.equal(ledger.proactiveOutcomeStatus(event.eventId), 'partial');
+});
+
 test('proactive owner status avoids quadratic scans and counts multi-bubble confirmed deliveries accurately', async t => {
   const { ledger, dataDir } = fixture(t);
   ledger.receive([inbound('wxdb:regular', owner, at - 60_000, 'fixture inbound')], at - 60_000);
@@ -826,5 +838,204 @@ test('proactive owner status avoids quadratic scans and counts multi-bubble conf
   for (const { sql, detail } of plans) {
     assert.equal(detail.some(line => /CORRELATED SCALAR SUBQUERY|\bSCAN (?:o|outbox|inbox)\b/u.test(line)), false,
       `Expected indexed plan for SQL:\n${sql}\nGot:\n${detail.join('\n')}`);
+  }
+});
+
+test('换主后重发现只问候新主人，冲突、过期回调和旧提醒均被拦截',async t=>{
+  const files=fixture(t);
+  const {ChatRegistry}=await import('../src/delivery/chat-registry.js');
+  const {createOwnerRemindersStore}=await import('../src/harness/owner-reminders.js');
+  const reminders=createOwnerRemindersStore(files.ledger.db);
+  const seed=(...ids)=>new ChatRegistry({...files,seeds:ids.map(chatId=>({...owner,chatId}))});
+  let registry=seed('A');
+  const sent=[], stub={status:()=>({}),poll:async()=>({})};
+  reminders.create({accountId,chatId:'A',text:'回家',inMinutes:10});
+  const out=createProactiveOutreach({...files,now:()=>Date.parse('2026-12-12T08:45:00+08:00'),
+    config:()=>DEFAULT_PROACTIVE,biliConfig:()=>({...DEFAULT_BILI_BRIDGE,enabled:false}),
+    chats:()=>registry.list(),biliDynamics:stub,biliShare:stub,reminders,
+    dispatch:async event=>{sent.push(event);return {accepted:true};}});
+  await out.triggerMorningGreeting();
+  registry=seed('B');
+  registry.upsertDiscovered([{chatType:'private',chatId:'A',displayName:'A'}]);
+  assert.equal(sent[0].canAttempt(),false);
+  assert.equal(reminders.list({accountId,chatId:'A'}).pending.length,0);
+  assert.equal(reminders.list({accountId,chatId:'B'}).pending.length,0);
+  await out.tick();
+  assert.deepEqual(sent.map(e=>e.chatId),['A','B']);
+  registry=seed('A','B');
+  assert.equal(out.status().ownerConflict,true);
+  await out.triggerEveningGreeting();
+  await out.triggerOutreach();
+  assert.equal(sent.length,2);
+});
+
+for (const stage of ['claim','executing','recheck']) test('关闭长期记忆仍校验提醒证据 '+stage,async t=>{
+  const {ledger}=fixture(t), request=await transport(t,ledger,{boundary:null});
+  const source={...inbound('wxdb:origin'),sourceCursor:JSON.stringify({shard:'s',localId:1})};
+  ledger.receive([source]);
+  const event={...synthetic('reminder:test',owner,at,'owner-reminder'),sourceIds:[source.eventId]};
+  ledger.receiveProactive(event);
+  const [commandId]=outbox(ledger,event.eventId);
+  const revoke=()=>ledger.db.prepare("UPDATE inbox SET payload=json_set(payload,'$.kind','revoked') WHERE event_id=?").run(source.eventId);
+  if(stage==='claim')revoke();
+  const {command}=await request('claim');
+  if(stage==='claim')return assert.equal(command,null);
+  assert.equal(command.memorySources[0].sourceEventId,source.eventId);
+  const args={commandId,leaseId:command.leaseId};
+  if(stage==='executing')revoke();
+  const begin=await request('executing',args);
+  if(stage==='executing')return assert.equal(begin.executing,false);
+  assert.equal(begin.executing,true);
+  args.recheck=true;
+  assert.equal((await request('executing',args)).executing,true);
+  revoke();
+  const denied=await request('executing',args);
+  assert.equal(denied.cancelled,true);
+  assert.equal(denied.executing,false);
+  await request('receipts',{receipt:{...args,status:'failed',code:'blocked:authorization-revoked'}});
+  assert.equal(ledger.status(commandId).status,'failed');
+});
+
+test('已执行未证实的系统告警过期后相同 alertKey 不再点击',async t=>{
+  const fx=fixture(t),{ledger}=fx;
+  const outreach=createProactiveOutreach({...fx,now:()=>at,chats:()=>[owner],config:()=>({...DEFAULT_PROACTIVE,systemAlertsEnabled:true}),
+    biliConfig:()=>DEFAULT_BILI_BRIDGE,dispatch:async ({eventId})=>{
+      ledger.receiveProactive({...synthetic('alert',owner,at,'system-alert'),eventId,sourceCursor:eventId});
+      outbox(ledger,eventId);
+      return {accepted:true,eventId};
+    }});
+  const send=()=>outreach.notifyOwnerAlert({alertKey:'once',level:3});
+  const {eventId}=await send();
+  settle(ledger,eventId,owner,'unknown',at);
+  ledger.recover(at+2*day);
+  assert.equal(ledger.db.prepare('SELECT status FROM outbox').get().status,'expired');
+  assert.equal((await send()).unverified,true);
+  for(const table of ['inbox','outbox'])assert.equal(ledger.db.prepare('SELECT count(*) n FROM '+table).get().n,1);
+});
+
+test('主人提醒点击未知过期后仍待核对',t=>{
+  const {ledger}=fixture(t),event=synthetic('reminder:unknown',owner,at,'owner-reminder');
+  ledger.receiveProactive(event);
+  outbox(ledger,event.eventId);
+  settle(ledger,event.eventId,owner,'unknown',at);
+  ledger.recover(at+2*day);
+  assert.equal(ledger.proactiveOutcomeStatus(event.eventId),'unknown');
+});
+
+test('复核租约、回应开关、主动权限与记忆策略时不提前覆盖执行行',async t=>{
+  const {ledger}=fixture(t);
+  let allow=true,replying=true,valid=true,pruned=0;
+  const request=await transport(t,ledger,{registry:{list:()=>[owner],get:()=>({...owner,replying})},canSendProactive:()=>allow,
+    boundary:{canReply:()=>valid,dependencies:()=>[],prune:()=>{pruned++;return [];}}});
+  const event=synthetic('recheck');
+  ledger.receiveProactive(event);
+  const [commandId]=outbox(ledger,event.eventId);
+  const {leaseId}=(await request('claim')).command;
+  await request('executing',{commandId,leaseId});
+  const check=(lease=leaseId)=>request('executing',{commandId,leaseId:lease,recheck:true});
+  assert.equal((await check('wrong')).cancelled,true);
+  replying=false;
+  assert.equal((await check()).reason,'replying-disabled');
+  replying=true;allow=false;
+  assert.equal((await check()).reason,'proactive-disabled');
+  allow=true;valid=false;
+  const before=pruned;
+  assert.equal((await check()).reason,'memory-policy-changed');
+  assert.equal(pruned,before+1);
+  assert.equal(ledger.status(commandId).status,'executing');
+});
+
+test('动态按目标跳过免打扰，不改变预览队列，恢复后不补推', async t => {
+  const { ChatRegistry } = await import('../src/delivery/chat-registry.js');
+  const { ledger, dataDir } = fixture(t);
+  new ChatRegistry({ ledger, ...binding, seeds: [owner, group] });
+  let stamp = at;
+  const rows = [], sent = [];
+  const sync = createBiliDynamics({ ...binding, ledger, dataDir, now: () => stamp, enabled: () => true,
+    config: () => DEFAULT_BILI_BRIDGE, targets: () => [owner, group],
+    biliApi: { fetchMyDynamics: async () => ({ ok: true, items: rows }) },
+    dispatch: async request => { sent.push(request.chatId); return { deliveryStatus: 'confirmed', accepted: true }; } });
+  await sync.poll({ force: true });
+  ledger.receive([inbound('wxdb:quiet', owner, at, '两小时别找我')], at);
+  stamp += minute;
+  rows.push({ id: '22', text: '新动态' });
+  const before = sync.status();
+  assert.deepEqual((await sync.preview()).candidates[0].targets.map(x => x.chatType), ['group']);
+  assert.deepEqual(sync.status(), before);
+  await sync.poll({ force: true });
+  stamp += 121 * minute;
+  await sync.poll({ force: true });
+  assert.deepEqual(sent, [group.chatId]);
+  rows.push({ id: '23', text: '新的话题' });
+  await sync.poll({ force: true });
+  assert.deepEqual(sent, [group.chatId, owner.chatId, group.chatId]);
+});
+
+test('模型生成和异步复核期间新增禁令均阻止主动夹带，普通问候保留', async t => {
+  const { ChatRegistry } = await import('../src/delivery/chat-registry.js');
+  for (const phase of ['model', 'verify']) {
+    const { ledger } = fixture(t);
+    new ChatRegistry({ ledger, ...binding, seeds: [owner] });
+    const ban = () => ledger.receive([inbound('wxdb:ban', owner, at, '别给我推视频了')], at);
+    const fx = dispatcher(ledger, { final: () => { if (phase === 'model') ban(); return '看看这个视频'; } });
+    const result = await fx.dispatcher.dispatchProactive({ ...label(owner), eventId: 'proactive:check', proactiveKind: 'owner-outreach',
+      promptText: '来聊天', verifyBeforeEnqueue: async () => { if (phase === 'verify') ban(); return { ok: true }; } });
+    assert.equal(result.reason, 'channel-ban');
+    assert.deepEqual(outboundTexts(ledger, 'proactive:check'), []);
+    const normal = await fx.dispatcher.dispatchProactive({ ...label(owner), eventId: 'proactive:hello',
+      proactiveKind: 'morning-greeting', directText: '早上好' });
+    assert.equal(normal.accepted, true);
+  }
+});
+
+test('B 站动态和分享在 unknown、partial 和授权后失败时均不另建重试，重启仍去重', async t=>{
+  for(const status of ['unknown','partial','executed-failure']){
+    for(const isShare of [true,false]){
+      const files=fixture(t), {ledger}=files;
+      let stamp=at;
+      const now=()=>stamp, rows=[], sent=[];
+      const dispatch=async e=>{
+        sent.push(e.eventId);
+        ledger.receiveProactive({...synthetic(e.eventId.slice(10),owner,at,e.proactiveKind),sharedBvid:scored.bvid},stamp);
+        outbox(ledger,e.eventId,status==='partial'?['第一条','第二条']:['第一条'],at+minute);
+        return {accepted:true,deliveryStatus:'in-flight'};
+      };
+      const build=()=>isShare?createBiliShare({...files,now,dispatch,config:()=>DEFAULT_BILI_BRIDGE,
+        biliFeed:{publicVideos:async()=>[scored]}}):createBiliDynamics({...files,now,dispatch,config:()=>DEFAULT_BILI_BRIDGE,
+        enabled:()=>true,targets:()=>[owner],biliApi:{fetchMyDynamics:async()=>({ok:true,items:rows})}});
+      const initial=build();
+      if(isShare)await initial.send(owner,bjDateKey(at));
+      else{
+        await initial.poll({force:true});
+        rows.push({id:'201',text:'动态正文',at});
+        await initial.poll({force:true});
+      }
+      assert.equal(sent.length,1);
+      if(status==='executed-failure'){
+        const cmd=ledger.claim(accountId,stamp);
+        ledger.executing(cmd.command_id,cmd.lease_id,stamp);
+        ledger.result({commandId:cmd.command_id,leaseId:cmd.lease_id,status:'failed'},stamp);
+      }else settle(ledger,sent[0],owner,status==='partial'?'confirmed':'unknown',stamp);
+      stamp+=60*minute;
+      ledger.recover(stamp);
+      assert.equal(ledger.proactiveOutcomeStatus(sent[0]),status==='partial'?'partial':'unknown');
+      assert.equal(ledger.proactiveFailureMetrics(accountId,generation,'private',owner.chatId,at).count,0);
+      const restarted=build();
+      if(isShare){
+        for(const date of [bjDateKey(stamp),bjDateKey(stamp+=31*day)]){
+          assert.equal(await restarted.select(owner),null);
+          assert.deepEqual((await restarted.peekCandidates(owner,date)).entries,[]);
+          assert.equal((await restarted.send(owner,date)).skipped,true);
+          assert.equal((await restarted.sendSelected(owner,date,scored.bvid)).skipped,true);
+          assert.equal(restarted.status().sharedCount,0);
+        }
+      }else{
+        for(let i=0;i<3;i++)assert.equal((await restarted.poll({force:true})).pushed,0);
+        const share=createBiliShare({...files,now,dispatch,config:()=>DEFAULT_BILI_BRIDGE,biliFeed:{publicVideos:async()=>[scored]}});
+        assert.equal(await share.select(owner),null);
+      }
+      assert.equal(sent.length,1);
+      assert.equal(ledger.db.prepare("SELECT count(*) n FROM inbox WHERE event_id LIKE '%:retry-%'").get().n,0);
+    }
   }
 });

@@ -14,6 +14,48 @@ import { MemoryStore } from '../src/memory/store.js';
 import { openMemoryEngine } from '../src/memory/engine.js';
 import { GrowthJournal } from '../src/memory/growth.js';
 
+import { MemoryCoordinator } from '../src/memory/coordinator.js';
+import { TextDispatcher } from '../src/harness/text-dispatcher.js';
+import { ChatRegistry } from '../src/delivery/chat-registry.js';
+
+test('私聊轮转首轮保留已核验经历，旧会话不保留召回', async context => {
+  const directory = mkdtempSync(path.join(tmpdir(),'yuyu-rotation-memory-'));
+  const ledger = new Ledger(':memory:');
+  const config = {accountId:'bot',generation:'epoch',peers:[{chatType:'private',chatId:'owner',isMaster:true,replying:true}]};
+  const core = await openMemoryEngine({directory,config,index:false});
+  context.after(async()=>{await core.stop();ledger.close();rmSync(directory,{recursive:true,force:true});});
+  let clock = Date.now(), sessionCount = 0;
+  const event = (localId,text) => ({version:1,eventId:'wxdb:'+String(localId).padStart(64,'0'),accountId:'bot',generation:'epoch',
+    chatType:'private',chatId:'owner',senderId:'owner',sourceCursor:JSON.stringify({shard:'test',localId}),sentAt:clock,kind:'text',text});
+  const old = event(30,'卡布奇诺加牛奶三分糖');
+  ledger.receive([old],clock);
+  ledger.db.prepare("UPDATE inbox SET state='outbox-created' WHERE event_id=?").run(old.eventId);
+  core.store.bind({...old,destination:core.policy.resolveWechat(old)}, {...old,kind:'admitted-message'})
+    .episode(old.text,old.text,{eventIds:[old.eventId]});
+  const submitted = new Map();
+  const sessions = {
+    async createInWorkspace(){return 'session-'+(++sessionCount);},
+    async belongsTo(){return true;},
+    async submit({requestId,sessionId}){submitted.set(requestId,{sessionId,recall:memory.context(sessionId)});},
+    async final(sessionId,requestId){return submitted.has(requestId)?{status:'ready',turnId:requestId,text:'收到第'+submitted.size+'条'}:{status:'absent'};},
+  };
+  const shared = {...config,ledger,sessions,workspace:{id:'ws'},signal:new AbortController().signal,
+    boundary:new WechatMemoryBoundary({...config,ledger,policy:core.policy}),registry:new ChatRegistry({...config,ledger,seeds:config.peers})};
+  const memory = new MemoryCoordinator({...shared,store:core.store,retrieval:core.retrieval});
+  const dispatcher = new TextDispatcher({...shared,memory,now:()=>clock,inboundCoalesceMs:0,crossTalk:{mode:'off'},
+    sessionRotation:{enabled:true,maxTurns:1,maxChars:40000,summaryEvery:1}});
+  for(const [index,text] of ['开场说一段和饮料没有任何关联的文字','卡布奇诺','还记得卡布奇诺吗'].entries()){
+    clock+=5000;
+    ledger.receive([event(index+1,text)],clock);
+    await dispatcher.tick();
+    await dispatcher.tick();
+  }
+  const [,previous,current] = submitted.values();
+  assert.notEqual(current.sessionId,previous.sessionId);
+  assert.match(current.recall,/三分糖/);
+  assert.equal(memory.recalls.has(previous.sessionId),false);
+});
+
 test('挂念回访依赖从旧宿主表幂等补列，同一有效期内已问仅作背景',t=>{
   const root=mkdtempSync(path.join(tmpdir(),'yuyu-thread-boundary-'));
   const ledger=new Ledger(':memory:');
@@ -794,4 +836,68 @@ test('3.3.3 收紧 trustedRecentBridgeChats 或模式 B→A 只重建受影响�
   const engB = await openLegacy();
   assert.equal(engB.policy.revision, revLegacy, '重复冷启动完全幂等');
   await engB.stop();
+});
+
+test('运行中换主立即失效旧会话和待发资格，重复启动不重复变更',async t=>{
+  const directory=mkdtempSync(path.join(tmpdir(),'yuyu-owner-boundary-'));
+  const ledger=new Ledger(':memory:');
+  const binding={accountId:'bot',generation:'same'};
+  const peer=chatId=>({chatType:'private',chatId,isMaster:true});
+  const config={...binding,peers:[peer('A')],memoryEnabled:true};
+  let engine=await openMemoryEngine({directory,config,index:false});
+  t.after(async()=>{await engine.stop();ledger.close();rmSync(directory,{recursive:true,force:true});});
+  const boundary=new WechatMemoryBoundary({...binding,ledger,policy:engine.policy});
+  const eventId='wxdb:old-owner';
+  ledger.receive([{...binding,...peer('A'),eventId,version:1,kind:'text',senderId:'A',text:'你好',sourceCursor:'1',sentAt:1}]);
+  boundary.recordTurn(eventId,boundary.revision);
+  boundary.recordSession('session-A');
+  ledger.enqueue({eventId,sessionId:'session-A',turnId:'old',texts:['旧授权回复'],expiresAt:10000});
+  assert.equal(boundary.canReply(eventId),true);
+  engine.setInvalidationListener(()=>boundary.prune());
+  config.peers=[peer('B')];
+  engine.updateWechatPolicy(config);
+  assert.equal(boundary.canReply(eventId),false);
+  assert.equal(boundary.sessionCurrent('session-A'),false);
+  assert.equal(ledger.claim('bot',2,20,'same'),null);
+  const revision=engine.policy.revision;
+  await engine.stop();
+  engine=await openMemoryEngine({directory,config,index:false});
+  assert.equal(engine.policy.revision,revision);
+  assert.deepEqual(engine.identity.links().filter(l=>l.active).map(l=>l.subjectId),['B']);
+});
+
+test('无入站的群观察撤回后会话需修复，依赖该来源的草稿作废且迟到入站不会复活', async t => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'yuyu-revoke-'));
+  const ledger = new Ledger(':memory:');
+  const config = {accountId:'bot', generation:'epoch'};
+  const core = await openMemoryEngine({directory,config,index:false});
+  t.after(async()=>{await core.stop();ledger.close();rmSync(directory,{recursive:true,force:true});});
+  const transportFile = path.join(directory,'transport.sqlite');
+  const spool = new DatabaseSync(transportFile);
+  const chatId='g@chatroom', shard='test.db', localId=1;
+  const id='wxdb:'+createHash('sha256').update(JSON.stringify(['bot','epoch',chatId,shard,localId])).digest('hex');
+  const common={version:1,...config,chatId,chatType:'group',sentAt:1000};
+  const notice={...common,shard,localId,kind:'revoked',sourceEventId:id,eventId:'revoke:'+id};
+  spool.exec('CREATE TABLE observations(source_id TEXT PRIMARY KEY,payload TEXT)');
+  spool.prepare('INSERT INTO observations VALUES (?,?)').run(id,JSON.stringify({...common,shard,localId,sourceId:id,disposition:'revoked'}));
+  spool.close();
+  const dossiers=core.store.personDossiers;
+  dossiers.saveSynthesis('peer',{summary:'最近的印象',impression:'常来群里聊天',sourceEventIds:[id]});
+  assert.equal(dossiers.get('peer').sourceRevoked,false);
+  const boundary=new WechatMemoryBoundary({...config,ledger,transportFile,policy:core.policy});
+  const anchor={...common,eventId:'wxdb:anchor',sourceCursor:'2',senderId:'peer',kind:'text',text:'在吗'};
+  ledger.receive([anchor]);
+  boundary.recordSession('s',boundary.revision);
+  boundary.recordTurn(anchor.eventId,boundary.revision);
+  boundary.track(anchor.eventId,'s',[id]);
+  const [commandId]=ledger.enqueue({eventId:anchor.eventId,sessionId:'s',turnId:'turn',texts:['我在'],expiresAt:60000});
+  assert.throws(()=>ledger.revokeWechatSource({...notice,sentAt:1},boundary,1001));
+  ledger.revokeWechatSource(notice,boundary,1001);
+  assert.equal(core.policy.sourceIsRevoked(id),true);
+  assert.ok(core.store.dossierRevocationRevision);
+  assert.equal(dossiers.get('peer').sourceRevoked,true);
+  assert.equal(boundary.sessionCurrent('s'),false);
+  assert.equal(boundary.repairPlan('s').requests.find(row=>row.eventId===anchor.eventId).safe,false);
+  assert.equal(ledger.status(commandId).status,'cancelled');
+  assert.equal(ledger.receive([{...anchor,eventId:id}])[0].ignored,true);
 });
