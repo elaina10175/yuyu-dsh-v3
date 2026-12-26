@@ -93,7 +93,7 @@ test('Phase 4 (A21)：全新 DSH profile 在旧 SurfCore 目录缺失时默认 n
   assert.ok(facade, '宿主必须完成注册');
 
   const snap = facade.managementSnapshot();
-  assert.equal(snap.version, '5.0.0');
+  assert.equal(snap.version, '5.0.1');
   assert.equal(snap.memoryEnabled, true);
   assert.equal(facade.memoryEnabled, true);
   assert.equal(facade.growthEnabled, true);

@@ -286,6 +286,7 @@ test('五步诊断按授权、代际和时间筛选，原因与回执只输出�
    .run(status,JSON.stringify({evidence:{code,text:secret}}),key);
  set(a,'failed','blocked:target-mismatch');check('blocked-duplicate');
  set(a,'failed','blocked:source-changed');check('revoked');
+ set(a,'failed','blocked:zero-'+secret);assert.equal(check('failed')[3].code,'blocked:zero-other');
  set(a,'pending','blocked:draft-busy');assert.equal(check('waiting')[3].code,'blocked:draft-busy');
  set(a,'leased');assert.equal(check('waiting')[3].code,'leased');
  set(a,'executing');assert.equal(check('waiting')[3].code,'executing');
@@ -306,7 +307,16 @@ test('诊断跨会话按时间取最近十五条，读取不修改账本',t=>{
  assert.equal(traces[1].chatName,'测试群b');
 });
 
-for(const [code,summary] of [['target-mismatch','重名'],['draft-busy','草稿'],['zero-gbk-unsupported','GBK']]){
+for(const [code,summary] of [
+  ['target-mismatch','重名或目标不符，已拦截发送'],
+  ['source-changed','发送前原消息撤回或来源失效，已拦截'],
+  ['draft-busy','输入框有草稿，已拦截发送'],
+  ['zero-gbk-unsupported','零剪贴板模式不支持 GBK 以外字符，已拦截发送'],
+  ['zero-chat-mismatch','发送前微信会话状态发生变化，已拦截发送'],
+  ['zero-draft-mismatch','输入框文本校对不符，已拦截发送'],
+  ['zero-uipi-denied','微信权限高于桥接进程（UIPI），无法后台发送'],
+  ['expired','发送租约已超时过期，已取消发送'],
+]){
   test('回执顶层原因码直接生成受限摘要 '+code,t=>{
     const l=fixture(t);
     l.receive([event('wxdb:abcd')]);
@@ -316,16 +326,40 @@ for(const [code,summary] of [['target-mismatch','重名'],['draft-busy','草稿'
     l.executing(receipt.commandId,receipt.leaseId,101);
     l.result(receipt,102);
     assert.equal(l.result(receipt,103).duplicate,true);
+    assert.equal(JSON.parse(l.status(row.command_id).result).code,receipt.code);
     const [trace]=l.recentTraces('account-a','epoch-a',[{chatId:'chat-a',chatType:'group'}]);
     if(code==='target-mismatch')assert.equal(trace.category,'blocked-duplicate');
     assert.equal(trace.steps[3].code,receipt.code);
-    assert.ok(trace.steps[3].summary.includes(summary));
+    assert.equal(trace.steps[3].summary,summary);
+    assert.equal(trace.summary,summary);
   });
 }
 
+test('旧版失败和不支持回执允许补带诊断码重放，仍拒绝状态、证据和已有原因码冲突',t=>{
+  const l=fixture(t);
+  for(const status of ['failed','unsupported']){
+    l.receive([event(status)]);
+    l.enqueue(reply(status));
+    const row=l.claim('account-a',100,1000,'epoch-a');
+    l.executing(row.command_id,row.lease_id,101);
+    const receipt={commandId:row.command_id,leaseId:row.lease_id,status};
+    l.result(receipt,102);
+    const legacy=`{"evidence":null,"status":"${status}"}`;
+    assert.equal(l.status(row.command_id).result,legacy);
+    const replay={...receipt,code:'blocked:zero-chat-mismatch'};
+    assert.deepEqual(l.result(replay,103),{duplicate:true});
+    assert.equal(l.status(row.command_id).result,legacy);
+    assert.throws(()=>l.result({...replay,status:status==='failed'?'unsupported':'failed'}),/结果状态冲突/);
+    assert.throws(()=>l.result({...replay,evidence:{kind:'changed-memory-source'}}),/结果状态冲突/);
+    l.db.prepare('UPDATE outbox SET result=? WHERE command_id=?')
+      .run(JSON.stringify({status,evidence:null,code:'blocked:expired'}),row.command_id);
+    assert.throws(()=>l.result(replay),/结果状态冲突/);
+  }
+});
+
 test('不支持回执保留固定原因码，敏感或未知原因不落账',t=>{
   const l=fixture(t);
-  for(const code of ['blocked:zero-gbk-unsupported','token:secret','blocked:wxid-secret','Bearer fake','a'.repeat(65)]){
+  for(const code of ['blocked:zero-gbk-unsupported','blocked:zero-wxid-secret','token:secret','blocked:wxid-secret','Bearer fake','a'.repeat(65)]){
     const id='case-'+code.length+'-'+code[0];
     l.receive([event(id)]);
     l.enqueue(reply(id));

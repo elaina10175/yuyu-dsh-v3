@@ -1,10 +1,10 @@
 {
   "name": "@yvyv/dsh-plugin-yuyu",
-  "version": "5.0.0",
+  "version": "5.0.1",
   "private": true,
   "license": "MIT",
   "type": "module",
-  "description": "羽羽（Yuyu）v5.0.0 开箱即用跨端 AI 伴侣 DSH 原生插件：原生统一记忆与可选多模型向量混合召回、统一模型中心（支持 DSH 多模态直连识图）、微信 3 步一键接入向导（解耦 wechatauto-replica）、自定义名字/称呼/10 槽位立绘、可插拔扩展宿主 v2（内置 B 站 / Coopanion 桌宠 / 杀戮尖塔扩展）与零焦点可靠投递架构。",
+  "description": "羽羽（Yuyu）v5.0.1 开箱即用跨端 AI 伴侣 DSH 原生插件：兼容微信 4.1.x–4.2.2+ 新版重绘界面、原生统一记忆与可选多模型向量混合召回、统一模型中心（支持 DSH 多模态直连识图）、微信 3 步一键接入向导（解耦 wechatauto-replica）、自定义名字/称呼/10 槽位立绘、可插拔扩展宿主 v2（内置 B 站 / Coopanion 桌宠 / 杀戮尖塔扩展）与零焦点可靠投递架构。",
   "engines": {
     "node": ">=24.0.0",
     "dsh": ">=0.3.0-rc.5 <0.4.0-0"

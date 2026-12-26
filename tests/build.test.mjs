@@ -58,9 +58,9 @@ test('指纹随内容变化，且忽略 __pycache__ 与非 Python 文件',()=>{
   }finally{rmSync(root,{recursive:true,force:true});}
 });
 
-test('5.0.0 候选包与锁文件根版本一致',()=>{
+test('5.0.1 候选包与锁文件根版本一致',()=>{
   const read=file=>JSON.parse(readFileSync(new URL('../'+file,import.meta.url),'utf8'));
   const lock=read('package-lock.json');
   assert.ok(!read('package.json').files.some(entry=>entry.startsWith('docs/core-migration')));
-  assert.deepEqual([read('package.json').version,lock.version,lock.packages[''].version],Array(3).fill('5.0.0'));
+  assert.deepEqual([read('package.json').version,lock.version,lock.packages[''].version],Array(3).fill('5.0.1'));
 });

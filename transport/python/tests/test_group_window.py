@@ -74,6 +74,15 @@ class GroupWindowTests(unittest.TestCase):
         with self.assertRaises(UIBlocked):
             ui.verify_group_window(object(), peer)
 
+    def test_zero_focus_chat_only_fills_missing_engine_chat(self):
+        ui, peer = self.ui(None, "测试群(7)", [], regular=True)
+        ui.verify_group_window(object(), peer, current_chat="测试群")
+        with self.assertRaises(UIBlocked):
+            ui.verify_group_window(object(), peer)
+        ui.engine.chat = "另一个群"
+        with self.assertRaises(UIBlocked):
+            ui.verify_group_window(object(), peer, current_chat="测试群")
+
 
 if __name__ == "__main__":
     unittest.main()

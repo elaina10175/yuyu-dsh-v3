@@ -284,7 +284,7 @@ class WindowsUI:
         except Exception:
             pass
 
-    def verify_group_window(self, root, peer):
+    def verify_group_window(self, root, peer, *, current_chat=None):
         expected = peer['displayName']
         count = peer.get('verifiedGroupMemberCount')
         normalize = lambda text: "".join((text or "").split())
@@ -298,7 +298,7 @@ class WindowsUI:
                 normalize(titles[0].Name) == normalize(expected)
                 or (normalize(titles[0].Name).startswith(normalize(expected))
                     and normalize(titles[0].Name)[len(normalize(expected)):].startswith("(")))
-        current = self.engine.current_chat()
+        current = self.engine.current_chat() or current_chat
         if peer.get('proactiveOrigin') is True:
             current_ok = norm_chat_name(current) == norm_chat_name(expected)
         else:
@@ -508,7 +508,7 @@ class ZeroFocusUI(WindowsUI):
             raise UIBlocked('WeChat UIA tree unavailable')
         # 锚点核对沿用原口径：常规群允许 anchor 已滚出视口（hits==0 放行），
         # 但 hits>1 说明刷屏歧义，拒发。
-        self.verify_group_window(root, peer)
+        self.verify_group_window(root, peer, current_chat=info.get('chat'))
         if info.get('value') is not None and not zero['_is_blank'](info['value']):
             raise UIBlocked('draft is not known empty')
         self.prepared = (root.NativeWindowHandle, root.ProcessId, peer.copy())

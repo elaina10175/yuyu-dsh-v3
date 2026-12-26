@@ -8,7 +8,7 @@ v3 原先走「UIA SetFocus → SendKeys('{Enter}')」并强制把微信切到�
 按 `docs/微信消息后台发送.md` 实现，三条腿全部走窗口消息：
 
     物化  SPI_SETSCREENREADER（让 Qt 把 UIA 树长出来）
-    读    UIA FindAll(Descendants)，认 AutomationId=chat_input_field / Name=发送
+    读    UIA FindAll(Descendants)，认聊天输入框 / Name=发送
     写    PostMessage WM_SETFOCUS → GBK 字节逐个 WM_CHAR → PostMessage 点发送
 
 仅在点击意外激活微信且微信仍在前台时尝试归还原前台。
@@ -28,6 +28,7 @@ v3 原先走「UIA SetFocus → SendKeys('{Enter}')」并强制把微信切到�
 """
 
 import ctypes
+import os
 import re
 import threading
 import time
@@ -64,12 +65,13 @@ WM_LBUTTONUP = 0x0202
 
 SPI_GETSCREENREADER = 0x0046
 SPI_SETSCREENREADER = 0x0047
-SPIF_UPDATEINIFILE = 0x01
 
 ERROR_ACCESS_DENIED = 5
 
 #: 文档 §4.2 控件标识
 CHAT_INPUT_AID = "chat_input_field"
+CHAT_INPUT_AIDS = (CHAT_INPUT_AID, "input_field_")
+CHAT_INPUT_CLASSES = ("mmui::ChatInputField", "mmui::RedesignChatInputField")
 SEND_BUTTON_NAME = "发送"
 SESSION_LIST_AIDS = ("session_list",)
 
@@ -199,7 +201,7 @@ class _ScreenReader:
             cls._prev = int(prev.value)
             try:
                 user32.SystemParametersInfoW(
-                    SPI_SETSCREENREADER, 0, ctypes.c_void_p(1), SPIF_UPDATEINIFILE
+                    SPI_SETSCREENREADER, 1, None, 0
                 )
             except Exception:
                 pass
@@ -212,8 +214,7 @@ class _ScreenReader:
                 return
             try:
                 user32.SystemParametersInfoW(
-                    SPI_SETSCREENREADER, 0, ctypes.c_void_p(cls._prev),
-                    SPIF_UPDATEINIFILE
+                    SPI_SETSCREENREADER, cls._prev, None, 0
                 )
             except Exception:
                 pass
@@ -243,7 +244,10 @@ def find_hwnd():
     return 0
 
 
-def _gate_pulse(hwnd):
+_GATE_RVAS = {}
+
+
+def _gate_pulse(hwnd, expected_pid=None):
     """把 wechatauto 的 accessibility gate 字节写成 0→1，强制 Qt 重新评估。
 
     为什么要自己写、不用 `wechatauto.accessibility.wake()`：
@@ -266,13 +270,20 @@ def _gate_pulse(hwnd):
     handle = None
     try:
         pid = G._pid_from_hwnd(hwnd)
-        if not pid:
+        if not pid or (expected_pid is not None and pid != expected_pid):
             return False
         mod = G._weixin_dll_module(pid)
         if not mod:
             return False
-        base, _size, dll = mod
-        cands = G._qaccessible_candidate_rvas(dll)[:4]
+        base, size, dll = mod
+        try:
+            mtime_ns = os.stat(dll).st_mtime_ns
+        except OSError:
+            mtime_ns = 0
+        key = (dll, size, mtime_ns)
+        if key not in _GATE_RVAS:
+            _GATE_RVAS[key] = G._qaccessible_candidate_rvas(dll)[:4]
+        cands = _GATE_RVAS[key]
         if not cands:
             return False
         handle = kernel32.OpenProcess(access, False, pid)
@@ -281,7 +292,7 @@ def _gate_pulse(hwnd):
         for rva in cands:
             addr = int(base) + int(rva)
             cur = G._read_process_byte(handle, addr)
-            if cur is None:
+            if cur not in (0, 1):
                 continue
             if cur == 1:
                 G._write_process_byte(handle, addr, 0)
@@ -296,6 +307,25 @@ def _gate_pulse(hwnd):
                 kernel32.CloseHandle(handle)
         except Exception:
             pass
+
+
+def _read_ui_live(hwnd, log=None, *, expected_pid=None, deadline=None, return_recovered=False):
+    """微信 4.2.2 在 WM_SETFOCUS 后可能收起控件树，只在树塌缩时重新物化。"""
+    info = read_ui(hwnd)
+    if (info.get("edit") is not None or len(info.get("nodes") or ()) >= MIN_NODES
+            or (deadline is not None and time.monotonic() >= deadline)
+            or not _gate_pulse(hwnd, expected_pid=expected_pid)):
+        return (info, False) if return_recovered else info
+    for _ in range(6):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        time.sleep(0.2 if deadline is None else min(0.2, max(0.0, deadline - time.monotonic())))
+        info = read_ui(hwnd)
+        if info.get("edit") is not None or len(info.get("nodes") or ()) >= MIN_NODES:
+            if log:
+                log("后台通道：控件树塌缩后已重新物化（%d 个节点）" % len(info.get("nodes") or ()))
+            break
+    return (info, True) if return_recovered else info
 
 
 def _tree_ok(info, want_edit=False):
@@ -558,42 +588,55 @@ def _ambiguous(info, aliases):
     return sum(norm_chat_name(row) in keys for row, _ in info.get("rows", ())) > 1
 
 
-def _same_input(hwnd, initial, current, *, clearing=False):
+def _same_input_reason(hwnd, initial, current, *, clearing=False):
     """UIA 每次枚举都可能创建新包装对象，按底层元素比较。"""
     chat = initial.get("chat")
-    if not chat or current.get("chat") != chat or _ambiguous(current, chat):
-        return False
+    if not chat:
+        return "chat-name-changed"
     old, new = initial.get("edit"), current.get("edit")
-    if old is None or new is None or current.get("value") is None:
-        return False
+    if old is None or new is None:
+        return "edit-missing"
+    if current.get("chat") != chat:
+        return "chat-name-changed"
+    if _ambiguous(current, chat):
+        return "chat-name-ambiguous"
+    if current.get("value") is None:
+        return "value-unreadable"
     try:
         root = current.get("ctrl")
         if current.get("hwnd", hwnd) != hwnd or (root is not None and root.NativeWindowHandle != hwnd):
-            return False
+            return "hwnd-mismatch"
         if initial.get("ctrl") is not None and (root is None or root.ProcessId != initial["ctrl"].ProcessId):
-            return False
+            return "pid-mismatch"
         if old is new:
-            return True
+            return None
         if hasattr(old, "Element") and hasattr(new, "Element"):
             from uiautomation.uiautomation import _AutomationClient
-            return bool(_AutomationClient.instance().IUIAutomation.CompareElements(old.Element, new.Element))
+            same = _AutomationClient.instance().IUIAutomation.CompareElements(old.Element, new.Element)
+            return None if same else "element-changed"
         # 无控件接口时只能靠可读正文确认发送，不能据此删除。
-        return not clearing and not hasattr(old, "Element") and not hasattr(new, "Element")
+        if clearing or hasattr(old, "Element") or hasattr(new, "Element"):
+            return "no-element-interface"
+        return None
     except Exception:
-        return False
+        return "compare-error"
 
 
-def _clear_input(hwnd, initial, expected):
+def _same_input(hwnd, initial, current, *, clearing=False):
+    return _same_input_reason(hwnd, initial, current, clearing=clearing) is None
+
+
+def _clear_input(hwnd, initial, expected, log=None):
     """只清原控件中仍属于本次输入的正文。禁止对当前焦点全选删除。"""
     try:
         pattern = initial["edit"].GetValuePattern()
-        current = read_ui(hwnd)
+        current = _read_ui_live(hwnd, log=log)
         if not _same_input(hwnd, initial, current, clearing=True) or current["value"] != expected:
             return None
         if current.get("ctrl") is not None and pattern.Value != expected:
             return None
         pattern.SetValue("")
-        after = read_ui(hwnd)
+        after = _read_ui_live(hwnd, log=log)
         if _same_input(hwnd, initial, after, clearing=True):
             return after["value"]
     except Exception:
@@ -610,12 +653,12 @@ def probe_char_mode(hwnd, sample="羽", log=None, *, initial=None):
         if not _is_blank(initial.get("value")):
             return None
         for mode in ("utf16", "gbk"):
-            ready = read_ui(hwnd)
+            ready = _read_ui_live(hwnd, log=log)
             if not _same_input(hwnd, initial, ready) or not _is_blank(ready["value"]):
                 return None
             sender.type_text(sample, char_gap=0.05, mode=mode)
             time.sleep(0.45)
-            current = read_ui(hwnd)
+            current = _read_ui_live(hwnd, log=log)
             if not _same_input(hwnd, initial, current):
                 return None
             value = current["value"]
@@ -626,10 +669,10 @@ def probe_char_mode(hwnd, sample="羽", log=None, *, initial=None):
                     low = bytes(unit & 255 for unit in encode_utf16(sample))
                     signatures = {low.decode("gbk", "replace"), low.decode("latin1"),
                                   sample.encode("utf-16-le").decode("gbk", "replace")}
-                    if value in signatures and _is_blank(_clear_input(hwnd, initial, value)):
+                    if value in signatures and _is_blank(_clear_input(hwnd, initial, value, log=log)):
                         continue
                 return None
-            if _is_blank(_clear_input(hwnd, initial, value)):
+            if _is_blank(_clear_input(hwnd, initial, value, log=log)):
                 log("后台通道：实测打字编码 = %s" % mode)
                 return mode
             return None
@@ -817,6 +860,17 @@ def _aid_hit(aid, candidates):
     return False
 
 
+def _is_chat_input(ctrl):
+    ct = (getattr(ctrl, "ControlTypeName", "") or "").strip()
+    if ct and ct != "EditControl":
+        return False
+    # 只认路径末段，避免命中输入框下的 qt_scrollarea_viewport。
+    aid = (getattr(ctrl, "AutomationId", "") or "").strip().lower()
+    if any(aid == key or aid.endswith("." + key) for key in CHAT_INPUT_AIDS):
+        return True
+    return (getattr(ctrl, "ClassName", "") or "").strip() in CHAT_INPUT_CLASSES
+
+
 def read_ui(hwnd):
     """读控件：输入框（含当前会话名）、发送按钮中心点、会话列表行。
 
@@ -840,7 +894,7 @@ def read_ui(hwnd):
 
     for c in nodes:
         try:
-            if _aid_hit(getattr(c, "AutomationId", ""), (CHAT_INPUT_AID,)):
+            if _is_chat_input(c):
                 info["edit"] = c
                 break
         except Exception:
@@ -1193,9 +1247,8 @@ def send(text, chat=None, hwnd=0, log=None, char_gap=0.025,
             # 硬闸：点开的那一行必须真是目标会话。以前只校验「点中的行名 == 当前会话」，
             # 名字只是「包含」关系（群A / 群A2）也会放行 —— 正文就发到别的群了。
             if chat:
-                ok_same, cur_chat = _chat_is_target(info.get("chat"), chat, exact=exact_chat)
-                log("后台通道：核对 目标=%r 当前=%r → %s"
-                    % (chat, cur_chat, "通过" if ok_same else "不是目标，拒绝发送"))
+                ok_same, _ = _chat_is_target(info.get("chat"), chat, exact=exact_chat)
+                log("后台通道：目标核对%s" % ("通过" if ok_same else "未通过，拒绝发送"))
                 if not ok_same:
                     return False, "chat_mismatch"
             if info["value"] is None:
@@ -1204,7 +1257,26 @@ def send(text, chat=None, hwnd=0, log=None, char_gap=0.025,
                 return False, "input_not_empty"
 
             initial = info
-            if not _same_input(hwnd, initial, info):
+
+            def read_typing_ui():
+                return _read_ui_live(hwnd, log=log, expected_pid=expected_pid, deadline=deadline_typing)
+
+            def checked_input(current, *, clearing=False, retry=False):
+                nonlocal recovered
+                diff = _same_input_reason(hwnd, initial, current, clearing=clearing)
+                if retry and (diff in ("edit-missing", "value-unreadable", "compare-error")
+                              or (diff == "chat-name-changed" and not current.get("chat"))):
+                    recovered = True
+                    time.sleep(0.15)
+                    current = read_typing_ui()
+                    diff = _same_input_reason(hwnd, initial, current, clearing=clearing)
+                if diff:
+                    log("后台通道：会话核对未通过（%s）" % diff)
+                    mark("sameInputFail:" + diff)
+                    return None
+                return current
+
+            if checked_input(info) is None:
                 return False, "chat_mismatch"
             if expected_pid is not None and info.get("ctrl") is not None and info["ctrl"].ProcessId != expected_pid:
                 return False, "window_changed"
@@ -1229,7 +1301,7 @@ def send(text, chat=None, hwnd=0, log=None, char_gap=0.025,
                 except UnicodeError:
                     return False, "gbk_unsupported"
             info = read_ui(hwnd)
-            if not _same_input(hwnd, initial, info):
+            if checked_input(info) is None:
                 return False, "chat_mismatch"
             if not _is_blank(info["value"]):
                 return False, "input_not_empty"
@@ -1252,16 +1324,22 @@ def send(text, chat=None, hwnd=0, log=None, char_gap=0.025,
 
             abort_reason = None
 
+            def typing_error():
+                if deadline_typing is not None and time.monotonic() >= deadline_typing:
+                    return "blocked:expired"
+                return authorization_error() if authorization_error else None
+
             def check_continue():
                 nonlocal abort_reason
-                abort_reason = authorization_error() if authorization_error else None
+                abort_reason = typing_error()
                 if not abort_reason:
-                    if deadline_typing is not None and time.monotonic() >= deadline_typing:
-                        abort_reason = "blocked:expired"
-                    elif not user32.IsWindow(hwnd):
+                    if not user32.IsWindow(hwnd):
                         abort_reason = "window_changed"
-                    elif not _same_input(hwnd, initial, read_ui(hwnd), clearing=True):
-                        abort_reason = "chat_mismatch"
+                    else:
+                        current = read_typing_ui()
+                        abort_reason = typing_error()
+                        if not abort_reason and checked_input(current, clearing=True) is None:
+                            abort_reason = "chat_mismatch"
                 return abort_reason
 
             mark('typingStarted')
@@ -1277,37 +1355,46 @@ def send(text, chat=None, hwnd=0, log=None, char_gap=0.025,
             if skipped and not strip_unencodable:
                 return False, "gbk_unsupported"
             if skipped:
-                log("后台通道：GBK 编不了 %d 个字符，已跳过：%s"
-                    % (len(skipped), "".join(skipped)[:20]))
+                log("后台通道：GBK 编不了 %d 个字符，已跳过" % len(skipped))
 
             time.sleep(0.35)
             expected = encode_gbk(text)[0].decode("gbk") if skipped else text
-            info = read_ui(hwnd)
-            if not _same_input(hwnd, initial, info):
+            info = checked_input(read_typing_ui(), retry=True)
+            if info is None:
                 return False, "chat_mismatch"
             draft = info["value"]
             if not _draft_matches(draft, expected):
                 _MODE_CONFIRMED = None
                 if (mode == "gbk" and draft == expected.encode("gbk").decode("latin-1")
                         or mode == "utf16" and _is_own_residual(draft, expected)):
-                    _clear_input(hwnd, initial, draft)
+                    _clear_input(hwnd, initial, draft, log=log)
                 return False, "draft_mismatch"
             mark('draftVerified')
 
             # 数据库核对期间窗口、草稿和按钮位置都可能改变。
-            reason = before_click() if before_click else None
-            if reason:
-                _clear_input(hwnd, initial, draft)
-                return False, reason
-            current = read_ui(hwnd)
-            if not _same_input(hwnd, initial, current):
-                return False, "chat_mismatch"
-            if current["value"] != draft:
-                return False, "draft_mismatch"
+            for recheck in (False, True):
+                reason = before_click() if before_click else None
+                if reason:
+                    if reason != "chat_mismatch":
+                        _clear_input(hwnd, initial, draft, log=log)
+                    return False, reason
+                if recheck:
+                    current = checked_input(read_ui(hwnd))
+                else:
+                    current, recovered = _read_ui_live(hwnd, log=log, expected_pid=expected_pid,
+                                                       deadline=deadline_typing, return_recovered=True)
+                    current = checked_input(current, retry=True)
+                if current is None:
+                    return False, "chat_mismatch"
+                if current["value"] != draft:
+                    return False, "draft_mismatch"
+                if not (before_click and recovered):
+                    break
             xy = current.get("send_xy")
             reason = authorization_error() if authorization_error else None
             if reason or xy is None:
-                _clear_input(hwnd, initial, draft)
+                if reason != "chat_mismatch":
+                    _clear_input(hwnd, initial, draft, log=log)
                 return False, reason or "no_send_button"
 
             click_started = True
@@ -1322,13 +1409,13 @@ def send(text, chat=None, hwnd=0, log=None, char_gap=0.025,
                 return True, partial
             deadline = time.time() + 2.0
             while time.time() < deadline:
-                current = read_ui(hwnd)
-                if not _same_input(hwnd, initial, current):
+                current = _read_ui_live(hwnd, log=log, expected_pid=expected_pid)
+                if checked_input(current) is None:
                     return True, "sent_unverified"
                 if _is_blank(current["value"]):
                     time.sleep(0.1)
-                    again = read_ui(hwnd)
-                    if not _same_input(hwnd, initial, again):
+                    again = _read_ui_live(hwnd, log=log, expected_pid=expected_pid)
+                    if checked_input(again) is None:
                         return True, "sent_unverified"
                     if again["value"] == draft:
                         return False, "residue_left"

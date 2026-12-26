@@ -76,6 +76,30 @@ export function safeDisplayName(value,...ids) {
   return name;
 }
 
+const sendBlockSummaries={
+  'zero-chat-mismatch':'发送前微信会话状态发生变化，已拦截发送',
+  'zero-draft-mismatch':'输入框文本校对不符，已拦截发送',
+  'zero-encoding-unverified':'微信打字编码探测未通过，已拦截发送',
+  'zero-no-send-button':'未找到微信发送按钮，已拦截发送',
+  'zero-no-input-field':'微信控件树未就绪或未找到输入框，已拦截发送',
+  'zero-input-not-empty':'输入框已有草稿，已拦截发送',
+  'zero-input-unreadable':'无法读取微信输入框，已拦截发送',
+  'zero-tree-not-ready':'微信控件树未就绪或未找到输入框，已拦截发送',
+  'zero-uipi-denied':'微信权限高于桥接进程（UIPI），无法后台发送',
+  'zero-window-changed':'微信窗口已变化，已拦截发送',
+  'zero-pre-click-error':'点击发送前发生异常，已中止发送',
+  'zero-empty-after-sanitize':'过滤不支持表情后无正文，已跳过发送',
+  'zero-chat-not-found':'未在微信会话列表中找到目标，已拦截发送',
+  'zero-need-switch':'需要切换微信会话，已拦截后台发送',
+  'zero-no-window':'未找到微信窗口，无法后台发送',
+  'zero-minimized':'微信窗口已最小化，无法后台发送',
+  expired:'发送租约已超时过期，已取消发送',
+  'host-unavailable':'宿主不可用，已取消发送',
+  'source-unavailable':'无法核对原消息，已拦截发送',
+  'authorization-revoked':'发送授权已撤销，已取消发送',
+  'pre-send':'发送前检查失败，已拦截发送',
+};
+
 function traceFor(row,chat,bubbles,{runtimeState,ownerConflict,workerHealth}) {
   const {state,reason,chatType,at}=row;
   const group=chatType==='group';
@@ -133,7 +157,9 @@ function traceFor(row,chat,bubbles,{runtimeState,ownerConflict,workerHealth}) {
       return finish('paused',scope.summary);
     }
   }
-  const sendBlock=has('target-mismatch','duplicate-name','draft-busy')||
+  const blockCode=Object.keys(sendBlockSummaries).find(code=>codes.has(code))||
+    ([...codes].some(code=>code.startsWith('zero-'))?'zero-other':null);
+  const sendBlock=blockCode||has('target-mismatch','duplicate-name','draft-busy')||
     (reason?.startsWith('blocked:')&&has(...changed));
   if(!bubbles.length&&sendBlock)model=step('model','unknown','unknown','模型处理结果未知');
   if(!bubbles.length&&!sendBlock){
@@ -171,11 +197,14 @@ function traceFor(row,chat,bubbles,{runtimeState,ownerConflict,workerHealth}) {
     send=step('send','warn','blocked:source-changed','发送前原消息撤回或来源失效，已拦截');
     category='revoked';
   }else if(has('zero-gbk-unsupported')){
-      send=step('send','warn','blocked:zero-gbk-unsupported','零剪贴板模式不支持 GBK 以外字符，已拦截发送');
-      category='failed';
-    }else if(has('draft-busy')){
+    send=step('send','warn','blocked:zero-gbk-unsupported','零剪贴板模式不支持 GBK 以外字符，已拦截发送');
+    category='failed';
+  }else if(has('draft-busy')){
     send=step('send','warn','blocked:draft-busy','输入框有草稿，已拦截发送');
     if(!waiting)category='failed';
+  }else if(blockCode){
+    send=step('send','warn','blocked:'+blockCode,sendBlockSummaries[blockCode]??'微信后台发送受阻，已拦截发送');
+    category='failed';
   }else if(conflict)category='paused';
   else if(bubbles.some(b=>['failed','cancelled','expired','unsupported'].includes(b.status))){
     send=step('send','err','failed','发送失败、取消或已过期，具体原因未知');
@@ -826,14 +855,24 @@ export class Ledger {
   result({commandId,leaseId,status,code,evidence},now=Date.now(),onConfirmed=null,sourceRevoked=null) {
     if(!['confirmed','failed','unknown','unsupported'].includes(status))throw new TypeError('结果状态无效');
     const allowed=['failed','unsupported'].includes(status)&&typeof code==='string'&&/^[a-z0-9:-]{1,64}$/u.test(code)&&
-      /^(?:blocked:)?(?:target-mismatch|duplicate-name|draft-busy|zero-gbk-unsupported|authorization-revoked|expired|pre-send|host-unavailable|source-unavailable|proactive-cancelled|(?:memory-|group-)?source-changed|changed-memory-source)$/u.test(code);
+      /^(?:blocked:)?(?:target-mismatch|duplicate-name|draft-busy|zero-(?:gbk-unsupported|chat-mismatch|draft-mismatch|encoding-unverified|no-send-button|no-input-field|input-not-empty|input-unreadable|tree-not-ready|uipi-denied|window-changed|pre-click-error|empty-after-sanitize|chat-not-found|need-switch|no-window|minimized)|authorization-revoked|expired|pre-send|host-unavailable|source-unavailable|proactive-cancelled|(?:memory-|group-)?source-changed|changed-memory-source)$/u.test(code);
     const receipt={status,...(allowed?{code}:{}),evidence:evidence??null};
     const encoded=JSON.stringify(canonical(receipt));
     return this.tx(()=>{
       const row=this.db.prepare('SELECT * FROM outbox WHERE command_id=?').get(commandId);
       if(!row||row.lease_id!==leaseId)throw new Error('回执租约不匹配');
-      if(row.result===encoded||(status==='failed'&&row.status==='failed'&&
-        JSON.stringify(canonical({...JSON.parse(row.result),failedAt:undefined}))===encoded))return {duplicate:true};
+      if(row.result===encoded)return {duplicate:true};
+      if(row.status===status&&['failed','unsupported'].includes(status)){
+        let prev;
+        try{prev={...JSON.parse(row.result),failedAt:undefined};}
+        catch{throw new Error('结果状态冲突');}
+        // 旧版回执未保存诊断码，仅在比较时补齐。
+        if(allowed&&prev.code===undefined){
+          prev.code=code;
+          prev.evidence??=null;
+        }
+        if(JSON.stringify(canonical(prev))===encoded)return {duplicate:true};
+      }
       // unknown 后允许同一执行租约补报已确认结果；不允许模型或其他租约覆盖。
       // expired 也不该是死胡同：dev.41 的过期放行会让「其实已经发出去」的命令被判 expired，
       // 之后核对出真实证据时必须能改回 confirmed，否则审计记录会永远说「没发」。
