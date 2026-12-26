@@ -37,6 +37,8 @@ const pad2 = value => String(value).padStart(2, '0');
 const isDirectGroupMessage = event => directlyCalled(event) || event.directed === true || Boolean(event.patKind) || event.kind === 'pat';
 
 const REMINDER_MODEL_TIMEOUT_MS = 30_000;
+const PREPARATION_BACKOFF_MS = [5_000, 15_000, 30_000];
+const INBOUND_PAGE_SIZE = 100;
 
 async function generateReminder(generate, signal, remaining) {
   if (remaining <= 0) return { status: 'timeout' };
@@ -225,6 +227,7 @@ export class TextDispatcher {
     this.closure = normalizeClosureConfig(closure ?? {});
     this.turnGuard = createTurnGuard(turnGuard ?? {});
     this.pendingReopens = new Map();
+    this.preparationFailures = new Map();
     this.groupWaitedMessages = new Map();
 
     this.groupAdmission = deferGroupContext
@@ -2954,12 +2957,13 @@ export class TextDispatcher {
           AND ${inboundOriginSql}
           AND json_extract(payload,'$.accountId')=? AND json_extract(payload,'$.generation')=?
       ) SELECT rid,event_id,payload,state,received_at,group_deferred,chat_position FROM queued
-        ORDER BY chat_position,priority,rid LIMIT 100`).all(JSON.stringify(masterIds), this.accountId, this.generation);
+        ORDER BY chat_position,priority,rid LIMIT ?`).all(JSON.stringify(masterIds), this.accountId, this.generation, INBOUND_PAGE_SIZE);
       const rank = row => this.inboundCoalesceMs > 0 && row.chat_position > 1 ? 3 : this.#queueRank(row);
       const ordered = rows.sort((a, b) => rank(a) - rank(b));
       const seen = new Set();
       const touched = new Map();
       const deferredChats = new Set();
+      const absent = this.preparationFailures.size ? new Set(this.preparationFailures.keys()) : null;
 
       for (const queued of ordered) {
         this.signal.throwIfAborted();
@@ -2967,7 +2971,18 @@ export class TextDispatcher {
         let event = JSON.parse(row.payload);
         if (event.accountId !== this.accountId || event.generation !== this.generation) continue;
         const bindingKey = key([event.accountId, event.generation, event.chatType, event.chatId]);
+        absent?.delete(bindingKey);
         if (seen.has(bindingKey)) continue;
+        let failure = this.preparationFailures.get(bindingKey);
+        if (failure && failure.eventId !== event.eventId) {
+          this.preparationFailures.delete(bindingKey);
+          failure = undefined;
+        }
+        if (failure && this.now() < failure.retryAfter) {
+          seen.add(bindingKey);
+          inboundDeadline = Math.min(inboundDeadline, failure.retryAfter);
+          continue;
+        }
 
         try {
           if (this.boundary?.sourceRevoked(event.eventId)) { this.fail(event.eventId, 'memory-source-changed', event.chatType); continue; }
@@ -3098,6 +3113,7 @@ export class TextDispatcher {
             this.ledger.db.prepare("UPDATE inbox SET state='ignored' WHERE event_id=?").run(event.eventId);
             if (this.registry && !(group && this.groupAdmission) && (!peer || replying === false)) {
               await this.ensureSession(peer ?? { chatType: event.chatType, chatId: event.chatId, displayName: event.chatName ?? event.chatId, groupMode: null });
+              this.preparationFailures.delete(bindingKey);
             }
             continue;
           }
@@ -3442,6 +3458,7 @@ export class TextDispatcher {
             this.replays.delete(event.chatId);
           }
 
+          this.preparationFailures.delete(bindingKey);
           try {
             if (this.now() >= work.expires_at) { this.fail(event.eventId, 'reply-expired', event.chatType); continue; }
             this.persona?.beginTurn(work.session_id, group ? 'wechat-group' : 'wechat-private', event.eventId, { mode: personaMode });
@@ -3511,10 +3528,27 @@ export class TextDispatcher {
         } catch (error) {
           if (this.signal.aborted) throw error;
           seen.add(bindingKey);
+          const count = (failure?.count ?? 0) + 1;
+          const delayMs = PREPARATION_BACKOFF_MS[count - 1] ?? PREPARATION_BACKOFF_MS.at(-1);
+          const retryAfter = this.now() + delayMs;
+          this.preparationFailures.set(bindingKey, { count, retryAfter, eventId: event.eventId });
+          inboundDeadline = Math.min(inboundDeadline, retryAfter);
           console.error('[yuyu] chat preparation failed', event.eventId, error?.stack ?? error);
         }
       }
 
+      // A full queue page may omit pending chats beyond the SQL limit.
+      if (absent?.size) {
+        if (rows.length === INBOUND_PAGE_SIZE) {
+          const pending = this.ledger.db.prepare(`SELECT DISTINCT json_extract(payload,'$.chatType') AS type,
+            json_extract(payload,'$.chatId') AS id FROM inbox WHERE state IN ('received','processing')
+            AND ${inboundOriginSql} AND json_extract(payload,'$.accountId')=? AND json_extract(payload,'$.generation')=?`);
+          for (const chat of pending.iterate(this.accountId, this.generation)) {
+            absent.delete(key([this.accountId, this.generation, chat.type, chat.id]));
+          }
+        }
+        for (const bindingKey of absent) this.preparationFailures.delete(bindingKey);
+      }
       if (deferredChats.size) {
         const backlog = this.ledger.db.prepare(`SELECT 1 FROM inbox WHERE state='received' AND group_deferred>0
           AND ${inboundOriginSql} AND json_extract(payload,'$.sentAt')>?

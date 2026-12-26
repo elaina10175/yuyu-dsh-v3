@@ -1,6 +1,8 @@
+import {modelCenterAdmin as runModelCenter,saveVisionSecret} from './model-center.js';
 import {redactDiagnostic} from '../text/redact.js';
 import { mkdir,readFile } from 'node:fs/promises';
 import { writeFileDurableAtomic } from './atomic-file.js';
+import {createWechatWizard} from './wechat-wizard.js';
 import {fileURLToPath} from 'node:url';
 import {backupPausedRuntime} from './local-backup.js';
 import path from 'node:path';
@@ -11,8 +13,9 @@ import {backfillYuyuSessions,createTokenUsageStore,recordChatTokenUsage} from '.
 import {ChatRegistry} from '../delivery/chat-registry.js';
 import {Ledger} from '../delivery/ledger.js';
 import {TRIAL_PRESETS,runPersonaTrial} from './persona-trial.js';
+import {resolvePersonaIdentity} from '../agent/persona-store.js';
 import {WORK_MEMORY_NATIVE,whenWorkArchiveIdle} from '../agent/work-archive.js';
-import {createCore,nativePaths,CORE_SERVICE} from '../core/service.js';
+import {createCore,nativePaths,CORE_SERVICE,nativeChatTurn} from '../core/service.js';
 import {createMemoryAdmin} from '../core/memory-admin.js';
 import {backfillReminderSources,createOwnerRemindersStore,manageOwnerReminders,reminderStatus} from '../harness/owner-reminders.js';
 import {withWechatRegistry} from '../adapters/wechat/registry-view.js';
@@ -22,9 +25,9 @@ import {baselineMood,MoodState} from '../harness/mood-state.js';
 import {openPersonDossier} from '../memory/person-dossier.js';
 import {diaryScopeAllowed,openDiary} from '../memory/diary.js';
 import {selfGrowthActions} from '../memory/self-growth.js';
-import {normalizeBiliBridgeConfig,normalizeLocalLlmConfig,normalizeLowPowerConfig,normalizeProactiveConfig,normalizeWebSearchConfig} from './config-schema.js';
-import {createLowPowerManager} from './low-power.js';
-import {createLocalLlmManager} from './local-llm.js';
+import {normalizeBiliBridgeConfig,normalizeLowPowerConfig,normalizeProactiveConfig,normalizeWebSearchConfig} from './config-schema.js';
+import {createLowPowerManager,readLowPowerConfig} from './low-power.js';
+import {createPanelAssets} from './panel-assets.js';
 import {isGeminiSessionRoute,resolveGeminiApiKey,searchWithGemini} from './gemini-search.js';
 import {createBiliFeed} from '../bili/bili-feed.js';
 import {createBiliApi} from '../bili/bili-api.js';
@@ -32,6 +35,7 @@ import {createBiliControl} from '../bili/bili-control.js';
 import {createBiliInterestSync} from '../bili/interest-sync.js';
 import {createIdentityAlign} from '../bili/identity-align.js';
 import {createExtensionHost} from '../extensions/host.js';
+import {installYuyuCuaIsolation} from './dsh-compat.js';
 
 import {createHash,randomUUID} from 'node:crypto';
 
@@ -40,6 +44,7 @@ export const inject = ['dshHomePath','workspaceRegistry','sessionController','ag
 
 // transport 只在存在本地明确私聊配置时启动；配置和账号数据不进插件包。
 export async function apply(ctx,config={}) {
+  installYuyuCuaIsolation(ctx);
   const workspacePath=path.resolve(config.workspacePath??ctx.dshHomePath('yuyu-v3','workspace'));
   await mkdir(workspacePath,{recursive:true});
   const workspace=await ctx.workspaceRegistry.create(workspacePath,'羽羽');
@@ -51,9 +56,13 @@ export async function apply(ctx,config={}) {
     if(expected!==undefined&&expected!==configVersion)throw Object.assign(new Error('配置已由其他操作更新，请刷新后再保存'),{code:'config.version-conflict'});
   };
   const saveConfig=async value=>{
+    if(value.vision?.apiKey!==undefined){
+      await saveVisionSecret(ctx,{baseUrl:value.vision.baseUrl},value.vision.apiKey);
+      delete value.vision.apiKey;
+    }
     const previous=biliBridgeConfig();
     const file=ctx.dshHomePath('yuyu-v3','bridge.local.json');
-    await writeFileDurableAtomic(file,JSON.stringify(value,null,2),{mode:0o600});
+    await writeFileDurableAtomic(file,JSON.stringify(value,null,2),{mode:0o600,ownerOnly:true});
     configured=value;
     configVersion=bumpVersion.get().version;
     const next=biliBridgeConfig();
@@ -89,7 +98,14 @@ export async function apply(ctx,config={}) {
     return core.persona;
   }
   const {persona}=core;
-  if(core.selfGrowth)core.selfGrowth.enabled=()=>configured?.memoryEnabled===true&&configured?.memoryGrowthEnabled!==false;
+  function personaIdentity(id){
+    let style;
+    try{style=persona.styleFor(id);}catch{} // 迁移中或发布损坏时管理页仍可用。
+    return resolvePersonaIdentity(style);
+  }
+  const memoryEnabled=()=>configured?configured.memoryEnabled===true:Boolean(core.store);
+  const growthEnabled=()=>memoryEnabled()&&configured?.memoryGrowthEnabled!==false;
+  if(core.selfGrowth)core.selfGrowth.enabled=growthEnabled;
   core.setInvalidationListener(()=>{
     desktop?.invalidate();
     if(running())runtime.invalidateMemory();
@@ -124,7 +140,9 @@ export async function apply(ctx,config={}) {
     return biliControl.execute(action,opts,meta);
   }
   const proactiveConfig=()=>normalizeProactiveConfig(configured?.proactive);
-  const lowPowerConfig=()=>normalizeLowPowerConfig(configured?.lowPower);
+  const lowPowerFile=ctx.dshHomePath('yuyu-v3','low-power.config.json');
+  let standaloneLowPower=configured?.lowPower?undefined:await readLowPowerConfig(lowPowerFile);
+  const lowPowerConfig=()=>normalizeLowPowerConfig(configured?.lowPower??standaloneLowPower);
   const lowPower=createLowPowerManager({
     // 宿主集成测试不能探测、切换真实显示器或注册全局唤醒键。
     platform:process.env.NODE_TEST_CONTEXT?'test':process.platform,
@@ -133,11 +151,7 @@ export async function apply(ctx,config={}) {
     getPythonPath:()=>configured?.pythonPath??null,
     logger:ctx.logger,
   });
-  const localLlmConfig=()=>normalizeLocalLlmConfig(configured?.localLlm);
-  const localLlm=createLocalLlmManager({
-    getConfig:localLlmConfig,
-    logger:ctx.logger,
-  });
+  const panelAssets=createPanelAssets({customDir:ctx.dshHomePath('yuyu-v3','assets')});
   const biliApi=createBiliApi({configPath:biliConfigPath,
     credentialsPath:biliCredentialsPath,signal:stopped.signal});
   const biliFeed=createBiliFeed({
@@ -161,7 +175,6 @@ export async function apply(ctx,config={}) {
   });
   const biliSnapshot=()=>({...biliFeed.status(),interests:syncStatus('interests'),alignments:syncStatus('alignments'),control:biliControl.status()});
   await lowPower.init().catch(()=>{});
-  void localLlm.init().catch(()=>{});
   const ledger=new Ledger(path.join(dataDir,'host.sqlite'));
   ledger.db.exec('CREATE TABLE IF NOT EXISTS host_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL)');
   const bumpVersion=ledger.db.prepare(`INSERT INTO host_meta VALUES ('config_version','1')
@@ -259,6 +272,7 @@ export async function apply(ctx,config={}) {
   const extensionLlmRunner=ctx?.get?.('llm')?(async req=>{
     try{
       const result=await streamDshText(ctx,{
+        provider:req?.provider,model:req?.model,
         system:req?.system??'',
         userText:req?.userText??req?.prompt??'',
         maxTokens:req?.maxTokens??320,
@@ -288,6 +302,32 @@ export async function apply(ctx,config={}) {
       return [persona?.local?.core,persona?.local?.tone].map(v=>String(v??'').trim()).filter(Boolean).join('\n\n');
     }catch{return '';}
   };
+  async function startDesktop(){
+    if(desktop)return;
+    const getWechatConfig=()=>configured;
+    desktopError=undefined;
+    try{
+      desktop=await openDesktop(ctx,workspace,core,{
+        dataDir,configDir:ctx.dshHomePath('yuyu-v3'),wechatState:()=>runtime?.state??(configured?'stopped':'disabled'),
+        getWechatConfig,verifyWechatSources:createWechatSourceVerifier({getConfig:getWechatConfig,env:workerEnvironment()}),
+      });
+    }catch{desktopError='桌宠 Core 接口启动失败。请检查本机登记、凭据和数据目录，再重新加载扩展。';}
+  }
+  async function stopDesktop(){
+    const adapter=desktop;
+    desktop=desktopError=undefined;
+    await adapter?.close();
+  }
+  function getDesktopStatus(){
+    if(!extensionHost?.isActive('coopanion'))return {state:'disabled',enabled:false};
+    if(desktopError)return {state:'error',enabled:true,error:desktopError};
+    return desktop?{...desktop.status(),enabled:true}:{state:'waiting',enabled:true,registered:false};
+  }
+  function controlDesktop(action){
+    if(!desktop)throw new Error(desktopError??'尚未登记桌宠适配器');
+    desktop.setPaused(action==='pauseDesktop');
+    return desktop.status();
+  }
   extensionHost=createExtensionHost({
     builtinDir:fileURLToPath(new URL('../../extensions/',import.meta.url)),
     userDir:paths.extensionsDir,
@@ -306,6 +346,7 @@ export async function apply(ctx,config={}) {
     getPublicPersona,
     dshHome:typeof ctx.dshHomePath==='function'?ctx.dshHomePath():'',
     controlBili,
+    startDesktop,stopDesktop,getDesktopStatus,controlDesktop,
     isOwnerControlAllowed:()=>{
       const c=effectiveBiliBridgeConfig();
       return c.enabled&&c.ownerControlEnabled;
@@ -523,9 +564,26 @@ export async function apply(ctx,config={}) {
       ?reminderStatus(ledger,reminders,{accountId:configured.accountId,chatId:owner.chatId})
       :{pending:[],recent:[]}};
   };
+  const nativeTurns=new Map();
+  const bindingBySession=ledger.db.prepare('SELECT 1 FROM conversation_bindings WHERE session_id=?');
+  function isWechatBoundSession(id){
+    return Boolean(id&&(runtime?.sessionKind(id)||bindingBySession.get(id)));
+  }
+  const canUseNativeMemory=id=>core.store&&!archiveBlocked()&&!isWechatBoundSession(id);
   let tokenUsageWarned=false;
   ctx.on?.('session/event',(session,event)=>{
     if(stopped.signal.aborted||backupInProgress)return;
+    if(session?.id){
+      if(event.type==='turn/end'||event.type==='agent-preset/selected')nativeTurns.delete(session.id);
+      if(event.type==='user/message'&&canUseNativeMemory(session.id)){
+        nativeTurns.delete(session.id);
+        let preset;
+        try{preset=readOptionalService(ctx,'sessionProjections')?.stateOf?.(session,'agentPreset');}catch{}
+        preset??=session.ownEvents?.()?.findLast(e=>e.type==='agent-preset/selected')?.data?.agentPreset??session.header?.agentPreset;
+        if(preset==='yuyu-v3'&&event.data?.source?.kind==='user'&&Array.isArray(event.data.content))
+          nativeTurns.set(session.id,nativeChatTurn(core.store,session,event));
+      }
+    }
     try{recordChatTokenUsage(ctx,tokenUsageStore,session,event);}catch(error){
       if(!tokenUsageWarned){tokenUsageWarned=true;ctx.logger?.warn?.('[yuyu] recordChatTokenUsage failed: '+redactDiagnostic(error?.message??error));}
     }
@@ -540,25 +598,70 @@ export async function apply(ctx,config={}) {
     offExtState?.();
     await extensionHost.dispose().catch(()=>{});
     await Promise.all([biliFeed.idle(),boundedWait(Promise.allSettled([interestSync.idle(),identityAlign.idle()])),
-      biliControl.idle(),lowPower.dispose().catch(()=>{}),localLlm.dispose().catch(()=>{})]);
+      biliControl.idle(),lowPower.dispose().catch(()=>{})]);
     await personDossier?.idle();
     await (diary?.idle?.()??diary?.running?.promise)?.catch?.(()=>{});
     await controls.catch(()=>{});
-    try{await desktop?.close();}finally{
+    try{await stopDesktop();}finally{
       try{await runtime?.stop();}finally{
         try{await whenWorkArchiveIdle(core.native?workMemory:undefined);await workStore?.idle();await core.stop();}finally{ledger.close();}
       }
     }
   },'羽羽 Core lifecycle');
+  async function configureBridge(bridge,values){
+    const next=applyCapabilityConfig(bridge,values);
+    const peersChanged=JSON.stringify(configured?.peers)!==JSON.stringify(next.peers);
+    await saveConfig(next);
+    const liveOnly=!peersChanged&&Object.keys(values).every(key=>['webSearch','biliBridge','proactive','lowPower'].includes(key));
+    if(!liveOnly){
+      try{core.updateWechatPolicy(next);seedOwner(next);}
+      catch(error){await runtime?.stop();throw error;}
+    }
+    const restarted=!liveOnly&&Boolean(runtime&&!['stopped','worker-stopped','worker-start-failed','worker-start-timeout','disabled'].includes(runtime.state));
+    if(restarted){
+      await runtime.stop();
+      runtime=undefined;
+      stopped.signal.throwIfAborted();
+      if(!next.paused)runtime=await boot(next);
+    }
+    if(values.lowPower!==undefined)await lowPower.onConfigUpdated().catch(()=>{});
+    const sync=queueExports();
+    return {restarted,sync};
+  }
+  const wizard=createWechatWizard({
+    home:ctx.dshHomePath('yuyu-v3'),signal:stopped.signal,getConfig:()=>configured,saveConfig,
+    bridgeState:()=>runtime?.state??(configured?'stopped':'disabled'),
+    async restart(next){
+      await runtime?.stop();
+      runtime=undefined;
+      core.updateWechatPolicy(next);
+      seedOwner(next);
+      stopped.signal.throwIfAborted();
+      if(!next.paused)runtime=await boot(next);
+      queueExports();
+    },
+  });
   const service=Object.freeze({
+    wechatWizard(values,upload){
+      stopped.signal.throwIfAborted();
+      if(!['applyConfig','importKeys','extractKeys'].includes(values?.op))return wizard(values,upload);
+      controls=controls.catch(()=>{}).then(()=>{
+        stopped.signal.throwIfAborted();
+        if(backupInProgress||core.blocked)throw Error('羽羽正在备份或等待迁移，请稍后重试');
+        checkVersion(values.expectedConfigVersion);
+        return wizard(values);
+      });
+      return controls;
+    },
     workspaceId:workspace.id,workspacePath:workspace.path,
     get delivery(){return runtime?.state??(configured?.paused?'stopped':'disabled');},
-    get memoryEnabled(){return configured?.memoryEnabled===true;},
-    get growthEnabled(){return configured?.memoryEnabled===true&&configured?.memoryGrowthEnabled!==false;},
-    get growthToolsEnabled(){return configured?.memoryEnabled===true&&configured?.memoryGrowthEnabled!==false&&configured?.memoryGrowthToolsEnabled===true;},
+    get memoryEnabled(){return memoryEnabled();},
+    get growthEnabled(){return growthEnabled();},
+    get growthToolsEnabled(){return growthEnabled()&&configured?.memoryGrowthToolsEnabled===true;},
     // 工具结果裁剪：默认关；阈值固定在 preset 里，宿主只给开关。
     get toolPruneEnabled(){return configured?.toolPrune?.enabled===true;},
     sessionKind(id){return runtime?.sessionKind(id)??'private';},
+    isWechatSession:isWechatBoundSession,
     webSearchConfig,
     webSearchStats(){return {...webSearchStats};},
     recordWebSearchStats(delta){
@@ -638,11 +741,7 @@ export async function apply(ctx,config={}) {
       stopped.signal.throwIfAborted();
       return lowPower.admin(op,values);
     },
-    localLlmAdmin(op,values){
-      if(op==='status')return localLlm.admin('status',values);
-      stopped.signal.throwIfAborted();
-      return localLlm.admin(op,values);
-    },
+    panelAssets,
     proactiveAdmin(op,values){
       if(op==='status')return proactiveStatus();
       if(op.startsWith('preview')&&(backupInProgress||stopped.signal.aborted||configured?.paused||!runtime)){
@@ -656,7 +755,10 @@ export async function apply(ctx,config={}) {
       if(stopped.signal.aborted||configured?.paused||!runtime)throw new Error('微信运行时暂停或未就绪');
       return runtime.proactiveAdmin(op,values);
     },
-    memoryContext(id){return runtime?.memoryContext(id)??'';},
+    memoryContext(id){
+      if(canUseNativeMemory(id))return nativeTurns.get(id)?.context()??'';
+      return runtime?.memoryContext(id)??'';
+    },
     extensionContext(id){return extensionHost.getSessionContext(id);},
     prepareExtensionContext(sessionId,opts){return extensionHost.prepareSessionContext(sessionId,opts);},
     clearExtensionContext(sessionId){extensionHost.clearSessionContext(sessionId);},
@@ -706,7 +808,12 @@ export async function apply(ctx,config={}) {
     growthContext(id){return runtime?.growthContext(id)??'';},
     growthForSession(id){if(!runtime)throw new Error('微信运行时未启用');return runtime.growthForSession(id);},
     groupRelation(id,input,call){return running()?runtime.groupRelation(id,input,call):undefined;},
-    memoryForSession(id){if(!runtime)throw new Error('微信运行时未启用');return runtime.memoryForSession(id);},
+    memoryForSession(id){
+      if(canUseNativeMemory(id)){
+        if(nativeTurns.has(id))return nativeTurns.get(id);
+      }else if(runtime)return runtime.memoryForSession(id);
+      throw new Error('当前没有可用的可信记忆轮次');
+    },
     personaText(id){return requirePersona().textFor(id);},
     personaStyle(id){return requirePersona().styleFor(id);},
     personaStatus(){return persona.status();},
@@ -758,18 +865,41 @@ export async function apply(ctx,config={}) {
       const capabilities=effectiveScopes
         ?{...bridge.capabilities,memorySharing:{...bridge.capabilities.memorySharing,effectiveScopes}}
         :bridge.capabilities;
-      return{version,...bridge,configVersion,hostSessionId,capabilities:{webSearch:webSearchConfig(),biliBridge:biliBridgeConfig(),proactive:proactiveConfig(),lowPower:lowPowerConfig(),localLlm:localLlmConfig(),...capabilities},
+      return{version,...bridge,configVersion,hostSessionId,capabilities:{webSearch:webSearchConfig(),biliBridge:biliBridgeConfig(),proactive:proactiveConfig(),...capabilities,lowPower:lowPowerConfig()},
         webSearch:{stats:{...webSearchStats}},tokenUsage:bridge.tokenUsage??tokenUsageStore.summary({surfcoreDir}),
         lowPower:lowPower.snapshot(),
-        localLlm:localLlm.snapshot(),
+        panelAssets:panelAssets.list(),
         bili:biliSnapshot(),nativeBili:extensionHost?.getService('bilibili.runtime')?.fullStatus?.()??null,proactive:proactiveStatus(),memoryEnabled:Boolean(core.store),
         growthEnabled:core.selfGrowth?.enabled()===true,growthToolsEnabled:service.growthToolsEnabled,persona:personaSummary,
+        personaIdentity:personaIdentity(),
         migration:{state:core.migrationState,memoryBackend:core.memoryBackend},
-        core:{...core.status(),adapters:{wechat:bridge.state,coopanion:desktop?.status()??{state:desktopError?'error':'disabled',error:desktopError}}},
+        coopanionActive:Boolean(extensionHost?.isActive?.('coopanion')),
+        core:{...core.status(),adapters:{wechat:bridge.state,coopanion:getDesktopStatus()}},
         extensions:extensionHost.snapshot(),
         memory:core.store&&!backupInProgress?{...bridge.memory,...manage('memoryAdmin','diagnostics')}:null};
     },
     searchMemory(query,options){return manage('searchMemory',query,options);},
+    modelCenterAdmin(op,values={},signal){
+      const run=async()=>{
+        stopped.signal.throwIfAborted();
+        signal?.throwIfAborted();
+        if(op==='saveEmbedding')return service.embeddingAdmin({...values,op:'saveConfig'});
+        if(backupInProgress)throw Error('正在备份羽羽数据，请稍后重试');
+        checkVersion(values.expectedConfigVersion);
+        const bridge=await readBridgeConfig(ctx.dshHomePath('yuyu-v3','bridge.local.json'));
+        const before=configVersion;
+        const result=await runModelCenter(op,values,signal?AbortSignal.any([signal,stopped.signal]):stopped.signal,{
+          ctx,core,bridge,configVersion,bridgeSnapshot,configure:configureBridge,
+          biliActive:()=>extensionHost.isActive('bilibili'),biliFile:path.join(biliExtDataDir,'bili.config.json'),
+        });
+        if(op==='snapshot'||op==='testVision')return result;
+        if(configVersion===before)configVersion=bumpVersion.get().version;
+        return {...result,configVersion};
+      };
+      if(op==='snapshot'||op==='testVision')return run();
+      controls=controls.catch(()=>{}).then(run);
+      return controls;
+    },
     embeddingAdmin(values){
       if(backupInProgress||!core.native||!core.embeddingAdmin)throw Error('原生向量服务不可用');
       return core.embeddingAdmin(values);
@@ -820,11 +950,7 @@ export async function apply(ctx,config={}) {
     },
     coreAdmin(action,values={}){
       if(backupInProgress)throw new Error('正在备份羽羽数据，请稍后重试');
-      if(action==='pauseDesktop'||action==='resumeDesktop'){
-        if(!desktop)throw new Error(desktopError??'尚未登记桌宠适配器');
-        desktop.setPaused(action==='pauseDesktop');
-        return desktop.status();
-      }
+      if(action==='pauseDesktop'||action==='resumeDesktop')return controlDesktop(action);
       if(!core.policy)throw new Error('统一记忆未启用');
       if(action==='links')return{items:core.identity.links(),policyRevision:core.policy.revision};
       if(action==='audience')return core.policy.describeAudience(String(values.id??''));
@@ -930,30 +1056,22 @@ export async function apply(ctx,config={}) {
       const pending=controls.catch(()=>{}).then(async()=>{
         stopped.signal.throwIfAborted();
         const bridge=await readBridgeConfig(ctx.dshHomePath('yuyu-v3','bridge.local.json'));
-        if(!bridge)throw new Error('没有已授权的私聊配置');
         if(expectedConfigVersion!==undefined){
           if(!Number.isSafeInteger(expectedConfigVersion))throw new Error('配置版本必须是整数');
-          if(expectedConfigVersion!==configVersion)throw Object.assign(new Error('配置已由其他操作更新，请刷新后再保存'),{code:'config.version-conflict'});
+          checkVersion(expectedConfigVersion);
         }
-        const next=applyCapabilityConfig(bridge,values);
-        const peersChanged=JSON.stringify(configured?.peers)!==JSON.stringify(next.peers);
-        await saveConfig(next);
-        const liveOnly=!peersChanged&&Object.keys(values).every(key=>['webSearch','biliBridge','proactive','lowPower','localLlm'].includes(key));
-        if(!liveOnly){
-          try{core.updateWechatPolicy(next);seedOwner(next);}
-          catch(error){await runtime?.stop();throw error;}
+        if(!bridge){
+          if(!values||Object.keys(values).length!==1||!Object.hasOwn(values,'lowPower'))throw new Error('没有已授权的私聊配置');
+          const patch=values.lowPower;
+          if(!patch||typeof patch!=='object'||Array.isArray(patch))throw new Error('lowPower 必须是对象');
+          const next=normalizeLowPowerConfig({...standaloneLowPower,...patch});
+          await writeFileDurableAtomic(lowPowerFile,JSON.stringify(next,null,2));
+          standaloneLowPower=next;
+          configVersion=bumpVersion.get().version;
+          await lowPower.onConfigUpdated().catch(()=>{});
+          return {restarted:false};
         }
-        const restarted=!liveOnly&&Boolean(runtime&&!['stopped','worker-stopped','worker-start-failed','worker-start-timeout','disabled'].includes(runtime.state));
-        if(restarted){
-          await runtime.stop();
-          runtime=undefined;
-          stopped.signal.throwIfAborted();
-          if(!next.paused)runtime=await boot(next);
-        }
-        if(values.lowPower!==undefined)await lowPower.onConfigUpdated().catch(()=>{});
-        if(values.localLlm!==undefined)await localLlm.onConfigUpdated().catch(()=>{});
-        const sync=queueExports();
-        return {restarted,sync};
+        return configureBridge(bridge,values);
       });
       controls=pending;
       return pending.then(async({restarted,sync})=>{
@@ -991,8 +1109,10 @@ export async function apply(ctx,config={}) {
       });controls=pending;return pending;
     },
     describeSession(id){
-      if(persona.turnScene(id)==='desktop-private')return '当前是羽羽桌宠私聊。可信记忆由宿主提供。回复正文只写对用户说的话。如需表情，在最后另起一行附加 [表情:happy]、[表情:sad] 或 [表情:surprised] 中的一项。';
-      return runtime?.describeSession(id)??null;
+      if(persona.turnScene(id)==='desktop-private')return `当前是${personaIdentity(id).botName}桌宠私聊。可信记忆由宿主提供。回复正文只写对用户说的话。如需表情，在最后另起一行附加 [表情:happy]、[表情:sad] 或 [表情:surprised] 中的一项。`;
+      const description=runtime?.describeSession(id);
+      if(description)return description;
+      return canUseNativeMemory(id)?`当前为${personaIdentity(id).botName} DSH 日常聊天。原生长期记忆已启用，可正常记住、更正、遗忘与回忆对话内容；当前对话不直接外发微信。`:null;
     },
     async createTrial(){
       stopped.signal.throwIfAborted();
@@ -1002,13 +1122,6 @@ export async function apply(ctx,config={}) {
   });
   ctx.provide('yuyu',service);
   ctx.provide(CORE_SERVICE,Object.freeze({protocolVersion:1,status:core.status,snapshot:service.personaSnapshot}));
-  try{
-    const getWechatConfig=()=>configured;
-    desktop=await openDesktop(ctx,workspace,core,{
-      dataDir,configDir:ctx.dshHomePath('yuyu-v3'),wechatState:()=>runtime?.state??(configured?'stopped':'disabled'),
-      getWechatConfig,verifyWechatSources:createWechatSourceVerifier({getConfig:getWechatConfig,env:workerEnvironment()}),
-    });
-  }catch{desktopError='桌宠 Core 接口启动失败。请检查本机登记、凭据和数据目录，再重启 DSH。';}
   const bridgeConfig=configured;
   if(!core.blocked&&bridgeConfig&&!bridgeConfig.paused&&!stopped.signal.aborted)runtime=await boot(bridgeConfig);
   if(diary)diaryTick();

@@ -14,9 +14,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from .adapter import load_db_module, load_media_module
 
-# 数据库里的消息类型是中文名（兼容适配层别名），别按数字类型猜。
+# 数据库里的消息类型是中文名（wechatauto 的 _TYPE_ALIASES），别按数字类型猜。
 MEDIA_TYPES = {"图片": "image", "动画表情": "sticker"}
 MAX_BYTES = 8 * 1024 * 1024
 DEFAULT_KEEP_DAYS = 7
@@ -255,7 +254,7 @@ class ImageFetcher:
         if self._derived_key:
             return self._derived_key
         candidates = [self._key_cache,
-                      Path(tempfile.gettempdir()) / "yuyu_wechat_cache" / self.account / "image_keys.json"]
+                      Path(tempfile.gettempdir()) / "wechatauto_db" / self.account / "image_keys.json"]
         for file in candidates:
             try:
                 saved = json.loads(Path(file).read_text(encoding="utf-8"))
@@ -266,8 +265,9 @@ class ImageFetcher:
             key = saved.get(self.account) or saved.get("imageKey")
             if isinstance(key, str) and len(key) == 16:
                 return key
-        # 可选外部适配器回调：若用户接入了兼容的本地媒体适配器，尝试按账号读取缓存派生密钥；
-        # 绝不调用会阻塞等待人工交互的取钥路径，未配置外部适配器时安全降级返回 None。
+        # 只读快照的构造器刻意跳过数据库取钥，因此 cfg_dword 通常为空。
+        # 单独从当前微信配置派生图片密钥，限定账号并用本地密文验证。
+        # 绝不调用会等待用户点图的 detect_image_key；失败稍后再试。
         db = getattr(self.source, "db", None)
         find_pids = getattr(db, "_find_weixin_pids", None)
         account_id = getattr(self.source, "account_id", None)
@@ -275,37 +275,33 @@ class ImageFetcher:
             return None
         self._derive_again_at = time.monotonic() + 15
         try:
-            db_mod = load_db_module()
-            extract_fn = getattr(db_mod, "extract_master_key_from_cfg", None)
-            if callable(extract_fn):
-                for pid in find_pids():
-                    config = extract_fn(pid)
-                    if not config or config[2] != account_id or not config[1]:
-                        continue
-                    db.cfg_dword = config[1]
-                    derived = self._downloader()._derive_cfg_key()
-                    if derived:
-                        self._derived_key = derived[0]
-                        break
+            from wechatauto.db import extract_master_key_from_cfg
+            for pid in find_pids():
+                config = extract_master_key_from_cfg(pid)
+                if not config or config[2] != account_id or not config[1]:
+                    continue
+                db.cfg_dword = config[1]
+                derived = self._downloader()._derive_cfg_key()
+                if derived:
+                    self._derived_key = derived[0]
+                    break
         except Exception:
             pass
         return self._derived_key
 
     def _downloader(self):
         if self._engine is None:
-            media_mod = load_media_module(required=False)
-            downloader_cls = getattr(media_mod, "MediaDownloader", None)
-            if downloader_cls is None:
-                raise MediaUnavailable("adapter-not-configured")
-            self._engine = downloader_cls(self.source.db, save_dir=str(self.store.directory))
+            from wechatauto.media import MediaDownloader
+            self._engine = MediaDownloader(self.source.db, save_dir=str(self.store.directory))
         return self._engine
 
     def fetch(self, chat_id, local_id, kind, shard=None):
         if kind == "sticker":
-            # 外部图片下载器仅支持 local_type=3（静态/动图图片），动画表情（local_type=47）直接短路避免退避阻塞。
+            # wechatauto.media.MediaDownloader.download_image 仅支持 local_type=3（图片），
+            # 动画表情（local_type=47）必返 None；直接短路避免 4 轮退避共 3.5s 阻塞采集与误报警告。
             raise MediaUnavailable("sticker-unsupported")
-        # 外部适配器通常按「解密缓存库文件名」（message__message_0.db）索引分片，
-        # 而库里的 shard 字段是源路径（message\message_0.db），这里统一做路径分隔符归一化。
+        # wechatauto 的 shard 是「解密缓存库文件名」（message__message_0.db），
+        # 而库里的 shard 字段是源路径（message\message_0.db）；不转换会按分片名找不到行。
         label = shard.replace("\\", "__").replace("/", "__") if isinstance(shard, str) else shard
         key = self.image_key()
         if not key:

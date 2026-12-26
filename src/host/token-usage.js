@@ -255,12 +255,22 @@ export async function backfillYuyuSessions({ store, sessionsDir, now = Date.now(
       if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
       const folder = path.join(directory, entry.name);
       try {
-        const file = path.join(folder, 'session.v4.jsonl.zstd');
-        const info = await lstat(file).catch(() => null);
-        if (!info) {
+        const folderEntries = await readdir(folder, { withFileTypes: true }).catch(() => []);
+        const sessionFiles = folderEntries
+          .map(item => {
+            if (!item.isFile() || item.isSymbolicLink()) return null;
+            const match = /^session\.v(\d+)\.jsonl\.zstd$/u.exec(item.name);
+            return match ? { name: item.name, version: Number(match[1]) } : null;
+          })
+          .filter(Boolean)
+          .sort((a, b) => b.version - a.version);
+        if (!sessionFiles.length) {
           if (depth > 1) await scan(folder, depth - 1);
           continue;
         }
+        const file = path.join(folder, sessionFiles[0].name);
+        const info = await lstat(file).catch(() => null);
+        if (!info) continue;
         if (!info.isFile() || info.size > maxCompressedBytes || Math.max(info.mtimeMs, (await lstat(folder)).mtimeMs) < cutoff) continue;
         const compressed = await readFile(file);
         if (signal?.aborted) return;

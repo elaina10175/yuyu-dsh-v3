@@ -93,11 +93,13 @@ test('群消息在建立会话前被多次轮询时只记一次人物出现',asy
   dispatcher.ensureSession=async()=>null;
   const message=event('person-dedup');
   ledger.receive([message]);
-  for(let tick=0;tick<4;tick++){
+  for(const elapsed of [0,250,5000,20000]){
+    dispatcher.now=()=>now()+elapsed;
     await dispatcher.tick();
     assert.equal(states(ledger)[message.eventId],'received');
   }
   dispatcher.ensureSession=ensureSession;
+  dispatcher.now=()=>now()+50000;
   await dispatcher.tick();
   errors.mock.restore();
   assert.equal(states(ledger)[message.eventId],'outbox-created');
@@ -716,6 +718,10 @@ test('一个聊天建会话失败不阻断其他聊天，失败聊天可续接',
   assert.equal(states(ledger)['wxdb:other'],'outbox-created');
   assert.equal(states(ledger)['wxdb:broken'],'received');
   dispatcher.regularGroupSessions.createInWorkspace=create;
+  dispatcher.now=()=>now()+4999;
+  await dispatcher.tick();
+  assert.equal(states(ledger)['wxdb:broken'],'received');
+  dispatcher.now=()=>now()+5000;
   await dispatcher.tick();
   assert.equal(states(ledger)['wxdb:broken'],'outbox-created');
 });

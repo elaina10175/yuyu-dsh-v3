@@ -34,6 +34,14 @@ class EvidenceTests(unittest.TestCase):
         self.insert(2)
         proof=self.evidence.find(self.command,baseline)
         self.assertEqual(proof['text'],self.command['text']);self.assertTrue(proof['messageId'].startswith('wxdb:'))
+    def test_only_zero_focus_matches_sanitized_body(self):
+        command = dict(self.command, text='晚🫠安')
+        baseline = self.evidence.baseline(CHAT)
+        self.insert(1, text='晚安')
+        self.assertIsNone(self.evidence.find(command, baseline))
+        proof = self.evidence.find(command, dict(baseline, zeroFocus=True))
+        self.assertEqual(proof['text'], command['text'])
+
     def test_multiline_reply_is_confirmed_after_wechat_folds_newlines(self):
         # 微信把多行正文折叠成一行入库；证据比对必须认得出这是同一句话。
         command = dict(self.command, text='第一句\n第二句')

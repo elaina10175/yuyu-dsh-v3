@@ -124,17 +124,17 @@ class ZeroFocusGroupPathTests(unittest.TestCase):
         """
         zero = _FakeZero()
         ui = self._ui(zero)
-        ui.prepared = (1234, 42, {'chatType': 'private', 'displayName': '示例主人'})
+        ui.prepared = (1234, 42, {'chatType': 'private', 'displayName': '星辰旅人'})
         ui.write('在呢。')
         self.assertEqual(zero.calls, [])          # 不立刻打字
         self.assertEqual(ui.draft, '在呢。')
         ui.commit()
-        self.assertEqual(zero.calls, [('send', '在呢。', '示例主人', 1234)])
+        self.assertEqual(zero.calls, [('send', '在呢。', '星辰旅人', 1234)])
         self.assertIsNone(ui.draft)
 
     def test_prepare_private_never_touches_foreground_or_account_profile(self):
         """`prepare()` 私聊分支不许调 account_profile / _activate / _click_at。"""
-        zero = _FakeZero(chat='示例主人')
+        zero = _FakeZero(chat='星辰旅人')
         ui = self._ui(zero)
         ui.bind = lambda: type('Root', (), {'NativeWindowHandle': 1234, 'ProcessId': 42})()
         touched = []
@@ -149,7 +149,7 @@ class ZeroFocusGroupPathTests(unittest.TestCase):
         ui.engine._activate = forbidden('_activate')
         ui.engine._click_at = forbidden('_click_at')
         ui.prepared = None
-        ui.prepare('wxid_test', {'chatType': 'private', 'displayName': '示例主人'},
+        ui.prepare('wxid_test', {'chatType': 'private', 'displayName': '星辰旅人'},
                    'foreground-allowed')
         self.assertEqual(touched, [])
         self.assertEqual(ui.prepared[0], 1234)
@@ -158,9 +158,9 @@ class ZeroFocusGroupPathTests(unittest.TestCase):
     def test_non_group_prepared_does_not_use_zero_focus(self):
         zero = _FakeZero()
         ui = self._ui(zero)
-        ui.prepared = (1234, 42, {'chatType': 'sticker', 'displayName': '示例主人'})
+        ui.prepared = (1234, 42, {'chatType': 'sticker', 'displayName': '星辰旅人'})
         # 既不是私聊也不是群聊时仍走老路径，不误发。
-        self.assertNotIn(('send', '在呢。', '示例主人', 1234), zero.calls)
+        self.assertNotIn(('send', '在呢。', '星辰旅人', 1234), zero.calls)
 
     def test_prepare_group_switches_chat_through_zero_focus_not_foreground(self):
         zero = _FakeZero(chat='别的群')
@@ -291,11 +291,11 @@ class CharModeProbeTests(unittest.TestCase):
                 state = dict(chat='A', nodes=[1]*30, value='', edit=original, send_xy=(1, 2), rows=[('A', None)])
                 if case == 'duplicate':
                     state['rows'].append(('A（2）', None))
-                after_click = iter(('晚安🌙', '', '晚安🌙'))
+                after_click = iter(('晚安', '', '晚安'))
 
                 def read(*a, **kw):
                     if case == 'retyped' and window.click_screen.called:
-                        state['value'] = next(after_click, '晚安🌙')
+                        state['value'] = next(after_click, '晚安')
                     return state.copy()
                 self._patch('read_ui', read)
                 self._patch('_ensure_tree', read)
@@ -355,6 +355,49 @@ class CharModeProbeTests(unittest.TestCase):
                     clear.assert_not_called()
                 replacement.GetValuePattern.return_value.SetValue.assert_not_called()
                 window._post.assert_not_called()
+
+    def test_utf16_filters_non_bmp_and_posts_pairs_without_gap(self):
+        z = self.z
+        self.assertEqual(z.strip_non_bmp('A🫠中，☀️(≧▽≦)𠀀'), 'A中，☀️(≧▽≦)')
+        events = []
+        sender = z.WeChatSender(123)
+        sender._post = lambda msg, unit, flags: events.append(unit) if msg == z.WM_CHAR else None
+        self._patch('time', Mock(sleep=events.append))
+        units = z.encode_utf16('鲸🫠!')
+        self.assertTrue(sender.type_units(units, char_gap=0.02))
+        self.assertEqual(events, [0.1, units[0], 0.02, units[1], units[2], 0.02, units[3], 0.02])
+
+    def test_utf16_send_sanitizes_and_clears_only_own_residual(self):
+        from contextlib import nullcontext
+        self._patch('_WriteGuard', nullcontext)
+        self._patch('time', Mock())
+        state = dict(chat='A', edit=Mock(), nodes=[1]*30, value='', send_xy=(1, 2))
+        read = lambda *args, **kwargs: state.copy()
+        self._patch('read_ui', read)
+        self._patch('_ensure_tree', read)
+        sender = Mock()
+        self._patch('WeChatSender', lambda _: sender)
+        send = lambda text: self.z.send(text, hwnd=123, char_mode='utf16')
+        self.assertEqual(send(' 🫠\n'), (False, 'empty_after_sanitize'))
+        state.update(value='晚')
+        self.assertEqual(send('晚安'), (False, 'input_not_empty'))
+        sender.type_text.assert_not_called()
+        clear = state['edit'].GetValuePattern.return_value.SetValue
+        clear.assert_not_called()
+        clear.side_effect = lambda value: state.update(value=value)
+        def type_text(text, **kwargs):
+            state.update(value=draft)
+            return True, []
+
+        sender.type_text.side_effect = type_text
+        for draft in ('晚 \r\n呀', '晚安用户', '安晚', '晚晚', '\n'):
+            with self.subTest(draft=draft):
+                state.update(value='')
+                self.assertEqual(send('晚🫠安呀'), (False, 'draft_mismatch'))
+                self.assertEqual(sender.type_text.call_args.args[0], '晚安呀')
+                self.assertEqual(state['value'], '' if draft == '晚 \r\n呀' else draft)
+        clear.assert_called_once_with('')
+        sender.click_screen.assert_not_called()
 
     def test_probe_known_truncation_only(self):
         self._patch('time', Mock())

@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,mkdirSync,writeFileSync,readFileSync,rmSync} from 'node:fs';
+import {existsSync,mkdtempSync,mkdirSync,writeFileSync,readFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {resolve,join} from 'node:path';
 import {createServer} from 'node:http';
 import {CoreTurns} from '../src/core/turns.js';
 import {apply as workAgent} from '../src/agent/work-agent.js';
-import {PersonaStore} from '../src/agent/persona-store.js';
+import {PersonaStore,resolvePersonaIdentity,validateMaterials} from '../src/agent/persona-store.js';
 import {PersonaService} from '../src/agent/persona-service.js';
 import {TRIAL_PRESETS,runPersonaTrial} from '../src/host/persona-trial.js';
 import {apply as host} from '../src/host/index.js';
@@ -18,6 +18,19 @@ function fixture(t) {
   return root;
 }
 const seedDir=resolve('persona');
+test('身份兼容旧配置，名字非空，称呼可留空，长度按 Unicode 字符计算',()=>{
+  assert.deepEqual(resolvePersonaIdentity(),{botName:'羽羽',ownerTitle:'主人'});
+  assert.deepEqual(resolvePersonaIdentity({botName:'  ',ownerTitle:'  '}),{botName:'羽羽',ownerTitle:''});
+  const validate=style=>validateMaterials({core:'正文',tone:'',style,scenes:{}});
+  const name='🐳'.repeat(20);
+  assert.doesNotThrow(()=>validate({botName:' '+name+' ',ownerTitle:''}));
+  assert.throws(()=>validate({botName:'  '}));
+  for(const key of ['botName','ownerTitle']){
+    for(const value of [null,1,name+'鲸','换\n行','制表符\t','\x00']){
+      assert.throws(()=>validate({[key]:value}),new RegExp(key));
+    }
+  }
+});
 test('人设回合冻结与编辑锁独立，保护命名版、回滚、指针损坏回退',t=>{
   const dir=fixture(t),store=new PersonaStore(dir),service=new PersonaService({store,localDir:seedDir});
   service.initialize();
@@ -90,13 +103,34 @@ test('原生宿主管理契约、64 KiB 和 409、桌宠实际回环健康检查
     provide:(key,value)=>services.set(key,value),get:key=>{if(key.startsWith('surfcore'))forbidden.push(key);return services.get(key);},on(){},
     webServer:{register(route){assert.ok(['exact','prefix'].includes(route.kind));routes.set(route.path,route.handler);return ()=>routes.delete(route.path);}}};
   const server=createServer((req,res)=>routes.get(req.url)(req,res));
-  t.after(async()=>{server.close();for(const close of cleanups.reverse())await close?.();rmSync(root,{recursive:true,force:true});});
+  const discoveryFile=join(dir,'discovery.json');
+  t.after(async()=>{
+    server.close();
+    for(const close of cleanups.reverse())await close?.();
+    assert.equal(existsSync(discoveryFile),false);
+    rmSync(root,{recursive:true,force:true});
+  });
   await host(ctx);ctx.yuyu=services.get('yuyu');management(ctx);
   assert.ok(services.has('yuyu.work-memory.v1'));
-  const discovery=JSON.parse(readFileSync(join(dir,'discovery.json')));
+  const ext=(op,actionId)=>ctx.yuyu.extensionsAdmin(op,{id:'coopanion',actionId});
+  const initialStatus=ctx.yuyu.managementSnapshot();
+  assert.equal(initialStatus.coopanionActive,false);
+  assert.deepEqual(initialStatus.core.adapters.coopanion,{state:'disabled',enabled:false});
+  assert.equal(existsSync(discoveryFile),false);
+  assert.equal((await ext('enable')).ok,true);
+  assert.equal((await ext('enable')).already,true);
+  assert.equal(ctx.yuyu.managementSnapshot().coopanionActive,true);
+  assert.equal((await ext('panelData')).panels[0].data.state,'waiting');
+  let discovery=JSON.parse(readFileSync(discoveryFile));
   const health=async()=> (await fetch(discovery.endpoint+'/v1/health',{headers:{authorization:'Bearer '+token}})).json();
   const desktop=ctx.yuyu.personaSnapshot('desktop-private',{mode:'full'});
   assert.equal((await health()).state,'ready');
+  const panel=(await ext('panelData')).panels[0];
+  assert.equal(panel.data.state,'connected');
+  assert.ok(panel.data.lastSeenAt);
+  assert.equal((await ext('action','pauseDesktop')).panel.panels[0].data.state,'paused');
+  assert.equal((await health()).state,'paused');
+  assert.equal((await ext('action','resumeDesktop')).panel.panels[0].data.state,'connected');
   for(const scene of ['wechat-group','wechat-private','wechat-group']){
     const other=ctx.yuyu.personaSnapshot(scene,{mode:'compact'});
     assert.notEqual(other.revision,desktop.revision);
@@ -133,7 +167,7 @@ test('原生宿主管理契约、64 KiB 和 409、桌宠实际回环健康检查
   assert.equal((await post('persona',sample)).status,413);
   const huge=await post('persona',{op:'preview',draft:{core:'羽'.repeat(22000)}});
   assert.equal(huge.status,413);assert.equal(huge.code,'persona.payload-too-large');
-  const draft={...initial.materials,core:'样'.repeat(8000)};
+  const draft={...initial.materials,core:'样'.repeat(8000),style:{...initial.materials.style,botName:' 小蓝 ',ownerTitle:''}};
   const preview=await post('persona',{op:'preview',draft,scene:'wechat-private'});
   assert.equal(preview.chars,6000);assert.equal(preview.truncated,true);
   services.set('llm',{async *stream(){yield {type:'text-delta',text:'模拟回复'};yield {type:'finish',reason:{kind:'stop'}};}});
@@ -170,18 +204,27 @@ test('原生宿主管理契约、64 KiB 和 409、桌宠实际回环健康检查
   const save={op:'save',...draft,expectedEditRevision:initial.editRevision};
   const saved=await post('persona',save);
   assert.equal(saved.status,200);
+  assert.deepEqual((await post('manage',{action:'status'})).personaIdentity,{botName:'小蓝',ownerTitle:''});
+  assert.match(ctx.yuyu.describeSession('daily'),/^当前为小蓝 DSH 日常聊天/);
   assert.equal(invalidations.mock.callCount(),1);
   assert.notEqual((await health()).personaRevision,desktop.revision);
   const stale=await post('persona',save);
   assert.equal(stale.status,409);assert.equal(stale.currentEditRevision,saved.editRevision);
   assert.equal((await light('versions')).versions.length,2);
-  assert.equal((await light('diff',{fromVersion:'v1',toVersion:'v2'})).changes.length,1);
+  assert.deepEqual((await light('diff',{fromVersion:'v1',toVersion:'v2'})).changes.map(c=>c.field),['core','style']);
   assert.equal((await light('snapshot',{label:'过期',expectedEditRevision:initial.editRevision})).status,409);
   assert.equal((await light('snapshot',{label:'第二版',expectedEditRevision:saved.editRevision})).version,'v2');
   assert.equal(invalidations.mock.callCount(),1);
   assert.equal((await light('restore',{version:'v1',expectedEditRevision:saved.editRevision})).version,'v3');
   assert.equal(invalidations.mock.callCount(),2);
   assert.equal((await health()).personaRevision,ctx.yuyu.personaSnapshot('desktop-private').revision);
+  assert.deepEqual(ctx.yuyu.managementSnapshot().personaIdentity,{botName:'小鲸鱼',ownerTitle:'主人'});
+  await ext('disable');
+  assert.equal(existsSync(discoveryFile),false);
+  await assert.rejects(health());
+  assert.deepEqual(ctx.yuyu.managementSnapshot().core.adapters.coopanion,{state:'disabled',enabled:false});
+  await ext('enable');
+  discovery=JSON.parse(readFileSync(discoveryFile));
   writeFileSync(local('yuyu-v3','persona','current.json'),'{');
   const degraded=await health();
   assert.equal(degraded.state,'degraded');

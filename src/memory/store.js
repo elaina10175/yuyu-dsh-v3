@@ -13,7 +13,7 @@ const adminLive=`NOT EXISTS(SELECT 1 FROM revocations.revocations r WHERE r.fact
 const normalized=file=>process.platform==='win32'?path.resolve(file).toLowerCase():path.resolve(file);
 const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const text=value=>{if(typeof value!=='string'||!value.trim()||value.length>8000)throw new TypeError('需要有界非空文字');return value.trim();};
-const scopeOf=s=>{if(!s||!['private','group','desktop'].includes(s.chatType))throw new TypeError('需要可信会话范围');return [text(s.accountId),s.chatType,text(s.chatId)];};
+const scopeOf=s=>{if(!s||!['private','group','desktop','dsh'].includes(s.chatType))throw new TypeError('需要可信会话范围');return [text(s.accountId),s.chatType,text(s.chatId)];};
 const normalizeFact=value=>value.normalize('NFKC').replace(/\s+/gu,' ').trim();
 const fingerprint=(scope,subject,value)=>hash([scope,subject,normalizeFact(value)]);
 const parseIds=value=>{try{const parsed=JSON.parse(value||'[]');return Array.isArray(parsed)?parsed.map(String):[];}catch{return[];}};
@@ -208,7 +208,7 @@ export class MemoryStore {
    const at=store.now(),type=opts.type??'fact',sourceKind=opts.sourceKind??(status==='active'?'explicit':'inference');
    const sourceIds=Array.isArray(opts.sourceEventIds)&&opts.sourceEventIds.length?opts.sourceEventIds:[source.eventId];
    const values={id,scope,subject,text:value,fingerprint:fp,event_id:source.eventId,source_hash:hash(source.text),quote,said_at:source.sentAt,
-    created_at:at,expires_at:null,status,source_key:sourceKey,replaces,type,character_id:store.characterId,platform:principal.chatType==='desktop'?'coopanion':store.platform,
+    created_at:at,expires_at:null,status,source_key:sourceKey,replaces,type,character_id:store.characterId,platform:principal.chatType==='desktop'?'coopanion':principal.chatType==='dsh'?'dsh':store.platform,
     account_id:principal.accountId,chat_type:principal.chatType,chat_id:principal.chatId,source_kind:sourceKind,
     source_event_ids:JSON.stringify(sourceIds),occurred_at:Number.isSafeInteger(opts.occurredAt)?opts.occurredAt:source.sentAt,
     valid_from:at,valid_to:null,revoked_at:null,content_hash:fp,embedding_space:null,index_version:0,

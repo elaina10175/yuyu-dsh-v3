@@ -117,7 +117,10 @@ export function createBiliPublicBoundary({ storage, getPublicPersona = null, dra
       instruction || '请用自然、简洁的公开口吻写一句回复（不超过 120 字）。不适合回复时只输出 [SKIP]。',
     ].join('\n\n');
 
+    const cfg = storage.readSettings();
+    const { provider, model } = cfg?.draftModel ?? {};
     const res = await draftText({
+      ...(provider && model ? { provider, model } : {}),
       system,
       userText: userPrompt,
       maxTokens: 320,
@@ -129,7 +132,6 @@ export function createBiliPublicBoundary({ storage, getPublicPersona = null, dra
     if (!raw || /^\[SKIP\]$/iu.test(raw)) {
       return { ok: true, skipped: true, reason: 'model-skip', text: '' };
     }
-    const cfg = storage.readSettings();
     const verdict = validatePublicDraft(raw, { ownerName: cfg?.owner?.name ?? '' });
     if (!verdict.ok) {
       return { ok: false, blocked: true, reason: verdict.reason, error: `公开发言稿未通过公开边界检查（${verdict.reason}）` };

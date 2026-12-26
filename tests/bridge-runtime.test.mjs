@@ -8,7 +8,7 @@ import {mkdtemp,rm,readFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {startBridge,validateBridgeConfig,workerEnvironment} from '../src/host/bridge-runtime.js';
-const config={version:1,mode:'test-private',accountId:'fixture-account',generation:'epoch-a',pythonPath:(process.env.YUYU_TEST_PYTHON || 'python'),dbRoot:'fixture',accountDirectory:'fixture',keysFile:'fixture',peers:[{chatType:'private',chatId:'friend',displayName:'fixture',alias:'fixture',focusPolicy:'background-only'}]};
+const config={version:1,mode:'test-private',accountId:'fixture-account',generation:'epoch-a',pythonPath:path.resolve('../whale-girl-3.4.6-full/runtime/python/python.exe'),dbRoot:'fixture',accountDirectory:'fixture',keysFile:'fixture',peers:[{chatType:'private',chatId:'friend',displayName:'fixture',alias:'fixture',focusPolicy:'background-only'}]};
 test('运行时接受多个私聊与自动发现，但拒绝无账号和非法聊天',()=>{
   assert.equal(validateBridgeConfig(config),config);
   // dev.63：一个聊天一个会话。多条私聊与 0 条（纯自动发现）都合法。

@@ -50,6 +50,24 @@
     memoryJars:'/api/yuyu/assets/memory-jars.webp',
     avatar:'/api/yuyu/assets/avatar.webp',
   };
+  const assetUrl=(data,key)=>data?.panelAssets?.urls?.[key]??ASSET_URL[key]??'';
+  const assetOnError=key=>e=>{
+    const el=e?.currentTarget,fb=ASSET_URL[key];
+    if(el&&fb&&el.dataset.yuyuFallback!=='1'){el.dataset.yuyuFallback='1';el.src=fb;}
+  };
+  const originOfUrl=u=>{try{return new URL(String(u||'').trim()).origin;}catch{return '';}};
+  const botNameOf=data=>String(data?.personaIdentity?.botName??'').trim()||'羽羽';
+  const ownerTitleOf=data=>data?.personaIdentity?.ownerTitle!==undefined?String(data.personaIdentity.ownerTitle).trim():'主人';
+  const hasCoopanionExt=data=>{
+    if(data?.coopanionActive===true)return true;
+    if(data?.coopanionActive===false)return false;
+    const items=Array.isArray(data?.extensions?.items)?data.extensions.items:null;
+    if(items){
+      const item=items.find(it=>it&&it.id==='coopanion');
+      if(item)return item.active===true;
+    }
+    return true;
+  };
 
   const SPRITE_LABELS=[
     ['happy','比心 · 开心'],

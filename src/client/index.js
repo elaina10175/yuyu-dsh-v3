@@ -57,6 +57,24 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
     memoryJars:'/api/yuyu/assets/memory-jars.webp',
     avatar:'/api/yuyu/assets/avatar.webp',
   };
+  const assetUrl=(data,key)=>data?.panelAssets?.urls?.[key]??ASSET_URL[key]??'';
+  const assetOnError=key=>e=>{
+    const el=e?.currentTarget,fb=ASSET_URL[key];
+    if(el&&fb&&el.dataset.yuyuFallback!=='1'){el.dataset.yuyuFallback='1';el.src=fb;}
+  };
+  const originOfUrl=u=>{try{return new URL(String(u||'').trim()).origin;}catch{return '';}};
+  const botNameOf=data=>String(data?.personaIdentity?.botName??'').trim()||'羽羽';
+  const ownerTitleOf=data=>data?.personaIdentity?.ownerTitle!==undefined?String(data.personaIdentity.ownerTitle).trim():'主人';
+  const hasCoopanionExt=data=>{
+    if(data?.coopanionActive===true)return true;
+    if(data?.coopanionActive===false)return false;
+    const items=Array.isArray(data?.extensions?.items)?data.extensions.items:null;
+    if(items){
+      const item=items.find(it=>it&&it.id==='coopanion');
+      if(item)return item.active===true;
+    }
+    return true;
+  };
 
   const SPRITE_LABELS=[
     ['happy','比心 · 开心'],
@@ -602,7 +620,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
     ...items.map(([id,label,iconName])=>h('button',{key:id,type:'button',className:'yuyu-seg-btn','aria-pressed':active===id,onClick:()=>onChange(id)},
       iconName?h(Icon,{name:iconName,size:13}):null,label)));
 
-  const HeroStage=({data,headTone,headTag,verChip,sub,topBtn,calmMode,busy,onLowPowerToggle,onLocalLlmToggle,onOpenGallery})=>{
+  const HeroStage=({data,headTone,headTag,verChip,sub,topBtn,calmMode,busy,onLowPowerToggle,onOpenGallery})=>{
     const [spriteOverride,setSpriteOverride]=React.useState(null);
     const stageRef=React.useRef(null);
     const sheenRef=React.useRef(null);
@@ -612,8 +630,6 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
     const moodDetail=mood?.reason?` · ${mood.reason}`:(mood?.hint?` · ${mood.hint}`:'');
     const lp=data?.lowPower;
     const lpOn=Boolean(lp?.active||lp?.virtualScreenActive||lp?.blackoutRunning);
-    const llm=data?.localLlm;
-    const llmOn=llm?.running===true;
 
     const handleMove=e=>{
       if(calmMode||!stageRef.current)return;
@@ -644,7 +660,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
         h('div',{className:'yuyu-hero-aura','aria-hidden':'true'}),
         h('div',{ref:sheenRef,className:'yuyu-hero-sheen','aria-hidden':'true'}),
         h('div',{className:'yuyu-hero-left'},
-          h('div',{className:'yuyu-head-title'},h('h1',null,'羽羽'),headTag,verChip),
+          h('div',{className:'yuyu-head-title'},h('h1',null,botNameOf(data)),headTag,verChip),
           h('button',{type:'button',className:'yuyu-mood-bubble',onClick:cycleSprite,title:'当前心境来自后端 mood-state；点击可切换预览 5 套高清立绘差分'},
             h('span',{className:'yuyu-mood-spark','aria-hidden':'true'},'✦'),
             h('span',{className:'yuyu-mood-name'},moodLabel),
@@ -654,8 +670,6 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
             topBtn,
             lp&&lp.supported!==false?h('button',{type:'button',className:'yuyu-qcap','data-on':lpOn?'true':'false',disabled:busy==='lowPower',onClick:onLowPowerToggle},
               h('span',{className:'yuyu-qcap-dot'}),lpOn?(lp.virtualScreenActive?'低功耗 · 虚拟屏熄屏':'低功耗 · 静谧挂机'):'低功耗 · 满血中'):null,
-            llm?h('button',{type:'button',className:'yuyu-qcap','data-on':llmOn?'true':'false',disabled:busy==='localLlm'||(!llmOn&&(llm.filesReady?.serverBin===false||llm.filesReady?.modelPath===false)),onClick:onLocalLlmToggle},
-              h('span',{className:'yuyu-qcap-dot'}),llmOn?(llm.managed?(llm.gpu?.vramUsedMiB?`本地模型 · ${(llm.gpu.vramUsedMiB/1024).toFixed(1)} GiB`:'本地模型 · 运行中'):'本地模型 · 外部运行'):'本地模型 · 未启动'):null,
             h('button',{type:'button',className:'yuyu-btn','data-size':'sm',onClick:()=>onOpenGallery?.('sheet')},
               h(Icon,{name:'image',size:13}),'设定画廊')),
           h('div',{className:'yuyu-sprite-pills',role:'group','aria-label':'切换立绘差分'},
@@ -664,11 +678,11 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
         h('div',{className:'yuyu-hero-portrait',onClick:()=>onOpenGallery?.('lineup'),title:'点击查看高清设定三视图与 5 套立绘差分'},
           h('div',{className:'yuyu-portrait-ring','aria-hidden':'true'}),
           h('div',{className:'yuyu-whale-float','aria-hidden':'true'},h(Icon,{name:'whale',size:18})),
-          h('img',{className:'yuyu-portrait-img',src:ASSET_URL[spriteKey],alt:'羽羽'}),
+          h('img',{className:'yuyu-portrait-img',src:assetUrl(data,spriteKey),alt:botNameOf(data),onError:assetOnError(spriteKey)}),
           h('span',{className:'yuyu-sheet-hint'},'✦ 设定图鉴'))));
   };
 
-  const GalleryModal=({initialTab,onClose})=>{
+  const GalleryModal=({data,initialTab,onClose})=>{
     const [viewKey,setViewKey]=React.useState(initialTab||'sheet');
     if(!initialTab)return null;
     const items=[
@@ -690,9 +704,9 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
             viewKey==='lineup'
               ?h('div',{className:'yuyu-lineup'},
                   ...SPRITE_LABELS.map(([k,lbl])=>h('div',{key:k,className:'yuyu-lineup-cell'},
-                    h('img',{src:ASSET_URL[k],alt:lbl}),
+                    h('img',{src:assetUrl(data,k),alt:lbl,onError:assetOnError(k)}),
                     h('span',{className:'yuyu-muted',style:{fontSize:11}},lbl))))
-              :h('img',{className:'yuyu-gallery-img',src:ASSET_URL[viewKey],alt:current[2]})),
+              :h('img',{className:'yuyu-gallery-img',src:assetUrl(data,viewKey),alt:current[2],onError:assetOnError(viewKey)})),
           h('div',{className:'yuyu-row',style:{marginTop:10}},
             ...items.map(([k,label])=>h('button',{key:k,type:'button',className:'yuyu-pill','aria-pressed':viewKey===k,onClick:()=>setViewKey(k)},label))))));
   };
@@ -774,7 +788,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
     const summaryParts=[
       `电源：${schemeName}`,
       active?(lp.presetSummary||'已降频省电'):`目标档位：${lp.presetLabel||'均衡省电'}`,
-      virtualOn?'实体双屏已彻底断电 · 连按 3 次 Esc 或 Ctrl+Alt+空格 唤醒':(lp.config?.lowerRefreshRate!==false?`挂机降 ${lp.config?.targetRefreshHz??60}Hz`:'刷新率不变'),
+      virtualOn?'实体显示器已断电 · 连按 3 次 Esc 或 Ctrl+Alt+空格 唤醒':(lp.config?.lowerRefreshRate!==false?`挂机降 ${lp.config?.targetRefreshHz??60}Hz`:'刷新率不变'),
       lp.config?.restoreOnExit!==false?'退出 DSH 自动恢复满血':'手动保持开关',
     ];
     return h('section',{className:'yuyu-card yuyu-lp-bar','data-active':(active||virtualOn)?'true':'false'},
@@ -798,8 +812,8 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
             h(Icon,{name:'power',size:14}),acting?'正在切换…':((active||virtualOn)?'恢复满血模式':'开启低功耗')):null,
           supported&&vddReady?h('button',{className:'yuyu-btn','data-primary':!virtualOn&&active,type:'button',disabled:acting,
             onClick:()=>onLowPowerAction?.(virtualOn?'stopVirtualScreen':'startVirtualScreen',virtualOn?{}:{enableLowPower:true,testSeconds:0}),
-            title:'只启用 1080p@60Hz 虚拟屏并彻底断开两块实体屏；连按 3 次 Esc 或按 Ctrl+Alt+空格 / Ctrl+Alt+F12 秒恢复'},
-            h(Icon,{name:'monitor',size:14}),virtualOn?'恢复实体双屏':'低功耗 + 虚拟屏真熄屏'):null,
+            title:'只启用 1080p@60Hz 虚拟屏并断开实体显示器；连按 3 次 Esc 或按 Ctrl+Alt+空格 / Ctrl+Alt+F12 / Ctrl+Alt+W 秒恢复'},
+            h(Icon,{name:'monitor',size:14}),virtualOn?'恢复实体显示器':'低功耗 + 虚拟屏真熄屏'):null,
           supported?h('button',{className:'yuyu-btn',type:'button',disabled:acting,
             onClick:()=>onLowPowerAction?.(blackout?'stopBlackout':'startBlackout',blackout?{}:{enableLowPower:true,withVirtualScreen:false}),
             title:'仅启用纯黑遮罩与降频省电，绝不切换虚拟屏'},
@@ -815,7 +829,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
       restoreFailed?h('div',{className:'yuyu-alert yuyu-banner',role:'alert',style:{marginTop:8,marginBottom:0,justifyContent:'space-between'}},
         h('span',{className:'yuyu-row',style:{gap:8}},
           h(Icon,{name:'alert',size:14}),
-          h('span',null,'实体屏恢复失败：已保留原双屏布局与唤醒热键。',lp.lastError?`（${lp.lastError}）`:'')),
+          h('span',null,'实体显示器恢复失败：已保留原显示布局与唤醒热键（也可按 Win+P 切回实体屏）。',lp.lastError?`（${lp.lastError}）`:'')),
         supported?h('button',{className:'yuyu-btn','data-size':'sm','data-tone':'danger',type:'button',disabled:acting,
           onClick:()=>onLowPowerAction?.('forceRestore')},
           h(Icon,{name:'reset',size:13}),'重试恢复实体屏'):null):null,
@@ -875,7 +889,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
         restoreFailed?h(Tag,{tone:'err'},'恢复实体屏失败'):null,
         blackout?h(Tag,{tone:'info'},'黑屏遮罩中'):null)},
       h('div',{className:'yuyu-moon-strip'},
-        h('img',{src:ASSET_URL.moon,alt:'深夜挂机意境'}),
+        h('img',{src:assetUrl(data,'moon'),alt:'深夜挂机意境',onError:assetOnError('moon')}),
         h('div',{className:'yuyu-moon-strip-cap'},
           h('strong',{style:{fontSize:14}},'夜间低功耗 · 虚拟屏真熄屏守护'),
           h('span',{style:{fontSize:11.5,opacity:.9}},'开启后界面自动切入静谧省电模式并切换抱小鲸鱼立绘；连按 3 次 Esc 或 Ctrl+Alt+空格 秒唤醒'))),
@@ -894,7 +908,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
         restoreFailed?h('div',{className:'yuyu-alert yuyu-banner',role:'alert',style:{marginTop:8,marginBottom:0,justifyContent:'space-between'}},
           h('span',{className:'yuyu-row',style:{gap:8}},
             h(Icon,{name:'alert',size:14}),
-            h('span',null,'实体屏恢复失败：已保留原双屏布局与唤醒热键。',lp?.lastError?`（${lp.lastError}）`:'')),
+            h('span',null,'实体显示器恢复失败：已保留原显示布局与唤醒热键（也可按 Win+P 切回实体屏）。',lp?.lastError?`（${lp.lastError}）`:'')),
           supported?h('button',{className:'yuyu-btn','data-size':'sm','data-tone':'danger',type:'button',disabled:acting||saving,
             onClick:()=>onLowPowerAction?.('forceRestore')},
             h(Icon,{name:'reset',size:13}),'重试恢复实体屏'):null):null,
@@ -906,10 +920,10 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
             h(Icon,{name:'power',size:14}),acting?'正在切换…':((active||virtualOn)?'恢复满血模式':'开启低功耗')):null,
           supported&&vddReady?h('button',{className:'yuyu-btn',type:'button',disabled:acting||saving,
             onClick:()=>onLowPowerAction?.(virtualOn?'stopVirtualScreen':'startVirtualScreen',virtualOn?{}:{enableLowPower:true,testSeconds:0})},
-            h(Icon,{name:'monitor',size:14}),virtualOn?'恢复实体双屏':'低功耗 + 虚拟屏真熄屏'):null,
+            h(Icon,{name:'monitor',size:14}),virtualOn?'恢复实体显示器':'低功耗 + 虚拟屏真熄屏'):null,
           supported&&vddReady&&!virtualOn?h('button',{className:'yuyu-btn',type:'button',disabled:acting||saving,
             onClick:()=>onLowPowerAction?.('startVirtualScreen',{enableLowPower:true,testSeconds:15}),
-            title:'安全试用 15 秒：自动熄灭两块实体屏，15 秒后自动亮屏恢复，也可随时连按 3 次 Esc 或 Ctrl+Alt+空格 提前唤醒'},
+            title:'安全试用 15 秒：自动熄灭实体显示器，15 秒后自动亮屏恢复，也可随时连按 3 次 Esc 或 Ctrl+Alt+空格 提前唤醒'},
             h(Icon,{name:'shield',size:14}),'15 秒安全试用真熄屏'):null,
           supported&&vddExtraShown?h('button',{className:'yuyu-btn',type:'button',disabled:acting||saving,
             onClick:()=>onLowPowerAction?.('hideVirtualDisplay')},
@@ -923,7 +937,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
             h(Icon,{name:'refresh',size:14}),'刷新检测'):null,
           supported?h('button',{className:'yuyu-btn','data-tone':'danger',type:'button',disabled:acting||saving,
             onClick:()=>onLowPowerAction?.('forceRestore')},
-            h(Icon,{name:'reset',size:14}),'强制恢复满血与双屏'):null)),
+            h(Icon,{name:'reset',size:14}),'强制恢复满血与实体显示器'):null)),
       h('form',{onSubmit:async e=>{
         e.preventDefault();
         const ok=await onSaveLowPower?.({
@@ -936,7 +950,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
           withBlackout:form.withBlackout,
           blackoutDimInternal:form.blackoutDimInternal,
           restoreOnBlackoutExit:form.restoreOnBlackoutExit,
-          withVirtualScreen:form.withVirtualScreen,
+          withVirtualScreen:vddReady?form.withVirtualScreen:false,
           restoreOnVirtualExit:form.restoreOnVirtualExit,
           restoreOnExit:form.restoreOnExit,
         },baseVerRef.current);
@@ -964,13 +978,31 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
             h(NumField,{label:'目标刷新率',min:30,max:144,value:form.targetRefreshHz,onChange:v=>patch({targetRefreshHz:v}),unit:'Hz'}),
             h(NumField,{label:'调暗目标亮度',min:0,max:100,value:form.targetBrightness,onChange:v=>patch({targetBrightness:v}),unit:'%'}))),
         h('div',{className:'yuyu-subcard',style:{marginBottom:12}},
-          h('div',{className:'yuyu-subcard-title'},h(Icon,{name:'monitor',size:14}),'虚拟屏真熄屏（开盖通风 · 两块实体屏彻底断电）'),
-          h('p',{className:'yuyu-muted',style:{margin:'0 0 8px'}},'开启后系统只运行 1080p@60Hz 虚拟屏，笔记本内屏彻底熄灭断背光、外接屏自动待机，无需合盖。4 重防呆保险：随时连按 3 次 Esc 或按 Ctrl+Alt+空格 / Ctrl+Alt+F12 / Ctrl+Alt+W 秒唤醒、支持 15 秒安全试用、退出 DSH 必恢复、也可手机 UU 远程或 Win+P 兜底。'),
+          h('div',{className:'yuyu-row',style:{justifyContent:'space-between',flexWrap:'wrap',gap:6,marginBottom:6}},
+            h('div',{className:'yuyu-subcard-title',style:{marginBottom:0}},h(Icon,{name:'monitor',size:14}),'虚拟屏真熄屏（可选扩展 · 实体显示器彻底断电挂机）'),
+            h(Tag,{tone:vddReady?'ok':'warn'},vddReady?'开源 VDD 驱动已就绪':'未安装虚拟屏驱动（可选）')),
+          h('p',{className:'yuyu-muted',style:{margin:'0 0 8px'}},'开启后系统只运行 1080p@60Hz 虚拟显示器，笔记本内屏彻底熄灭断背光、外接实体显示器自动待机，无需合盖。不安装此驱动完全不影响羽羽聊天、微信回复、常规低功耗降频与黑屏遮罩。'),
+          !vddReady?h('div',{className:'yuyu-banner',style:{margin:'0 0 10px',flexDirection:'column',alignItems:'flex-start',gap:8,background:'rgba(59,130,246,0.06)',borderColor:'rgba(59,130,246,0.28)'}},
+            h('div',{style:{fontSize:12.5}},'如需体验虚拟屏真熄屏，请先前往 GitHub 官方仓库下载并安装第三方开源驱动 ',h('strong',null,'Virtual Display Driver（MTT VDD）'),'（安装需 Windows 管理员确认），安装完成后点击下方重新检测即可自动启用：'),
+            h('div',{className:'yuyu-row',style:{flexWrap:'wrap',gap:8}},
+              h('a',{href:'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases',target:'_blank',rel:'noopener noreferrer',className:'yuyu-btn','data-size':'sm','data-primary':true,style:{textDecoration:'none'}},
+                h(Icon,{name:'download',size:13}),'前往下载 Virtual Display Driver（GitHub 官方）'),
+              supported?h('button',{type:'button',className:'yuyu-btn','data-size':'sm',disabled:acting||saving,
+                onClick:()=>onLowPowerAction?.('status',{probe:true})},
+                h(Icon,{name:'refresh',size:13}),'我已安装，重新检测'):null)):null,
+          h('div',{className:'yuyu-warn yuyu-banner',style:{margin:'0 0 10px',flexDirection:'column',alignItems:'flex-start',gap:5,fontSize:12}},
+            h('strong',{style:{fontSize:12.5}},'⚠️ 切回实体显示器的方法（使用前务必先记牢）'),
+            h('div',null,'1. 羽羽内置秒唤醒热键：随时连续按 ',h('strong',null,'3 次 Esc'),'，或按 ',h('strong',null,'Ctrl + Alt + 空格'),' / ',h('strong',null,'Ctrl + Alt + F12'),' / ',h('strong',null,'Ctrl + Alt + W'),' 立即切回实体显示器；'),
+            h('div',null,'2. 首次强烈建议先点上方 ',h('strong',null,'「15 秒安全试用真熄屏」'),'：到期自动亮屏恢复，确认本机显卡和显示器兼容后再长期开启；'),
+            h('div',null,'3. Windows 原生盲操兜底：若程序异常退出导致未自动亮屏，请按 ',h('strong',null,'Win + P'),' → 按方向键上下切换投影模式并按 ',h('strong',null,'Enter'),'（或按 ',h('strong',null,'Win + Ctrl + Shift + B'),' 重置显卡驱动）；'),
+            h('div',null,'4. 终极兜底：通过手机远程桌面切回显示器，或直接重启电脑（重启后自动恢复实体显示器输出）。'),
+            h('div',{className:'yuyu-muted',style:{marginTop:2,fontSize:11.5}},
+              '免责声明：Virtual Display Driver（MTT VDD）为第三方开源 Windows 显示驱动，不属于羽羽本体，需由您自行前往官方仓库下载并授权安装。修改系统显示拓扑可能因不同显卡驱动、笔记本双显卡切换或外接显示器兼容性差异导致短暂黑屏、分辨率变化或桌面图标重排；请务必在保存好当前工作并熟记上述切回实体显示器方法后谨慎启用，因安装第三方驱动或切换显示拓扑引发的异常风险由使用者自行承担。')),
           h('div',{className:'yuyu-setting-list'},
-            h(SwitchRow,{checked:form.withVirtualScreen,onChange:v=>patch({withVirtualScreen:v,...(v?{withBlackout:false}:{})}),
-              label:'点击「开启低功耗」时自动切到虚拟屏真熄屏',hint:'开启后无需再叠黑屏遮罩；日常切回后虚拟屏会自动断开隐形'}),
-            h(SwitchRow,{checked:form.restoreOnVirtualExit,onChange:v=>patch({restoreOnVirtualExit:v}),
-              label:'按热键唤醒实体双屏时同步恢复满血模式',hint:'连按 3 次 Esc 或按 Ctrl+Alt+空格 亮屏后直接恢复原电源方案与高刷'}))),
+            h(SwitchRow,{checked:vddReady&&form.withVirtualScreen,disabled:!vddReady||acting||saving,onChange:v=>patch({withVirtualScreen:v,...(v?{withBlackout:false}:{})}),
+              label:'点击「开启低功耗」时自动切到虚拟屏真熄屏',hint:vddReady?'开启后无需再叠黑屏遮罩；日常切回后虚拟屏会自动断开隐形':(form.withVirtualScreen?'未检测到 VDD 驱动：点击下方保存将自动清除原有虚拟屏联动，不影响普通低功耗模式':'请先安装 Virtual Display Driver 并点击「我已安装，重新检测」后再启用')}),
+            h(SwitchRow,{checked:form.restoreOnVirtualExit,disabled:!vddReady||acting||saving,onChange:v=>patch({restoreOnVirtualExit:v}),
+              label:'按热键唤醒实体显示器时同步恢复满血模式',hint:'连按 3 次 Esc 或按 Ctrl+Alt+空格 亮屏后直接恢复原电源方案与高刷'}))),
         h('div',{className:'yuyu-subcard'},
           h('div',{className:'yuyu-subcard-title'},h(Icon,{name:'moon',size:14}),'与黑屏遮罩联动（备用）'),
           h('div',{className:'yuyu-setting-list'},
@@ -984,210 +1016,6 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
           h('button',{className:'yuyu-btn','data-primary':true,type:'submit',disabled:acting||saving},
             h(Icon,{name:'check',size:14}),saving?'正在保存…':'保存低功耗设置'),
           h('span',{className:'yuyu-muted'},'保存不会重启微信连接；若当前已开启低功耗，新参数会立即生效。'))));
-  };
-
-  const LOCAL_LLM_SLEEP_PRESETS=[
-    {sec:0,label:'不休眠'},
-    {sec:300,label:'5 分钟'},
-    {sec:600,label:'10 分钟（推荐）'},
-    {sec:1800,label:'30 分钟'},
-  ];
-
-  const fmtSleepIdle=sec=>{
-    const n=Number(sec)||0;
-    if(n<=0)return '不自动休眠';
-    if(n%60===0)return `${n/60} 分钟闲置休眠`;
-    return `${n} 秒闲置休眠`;
-  };
-
-  const LocalLlmFormFields=({cfg,configVersion,busy,saving,onSaveLocalLlm,compact=false})=>{
-    const [draftRaw,setDraft]=React.useState(null);
-    const baseVerRef=React.useRef(null);
-    const defaults={
-      enabled:cfg?.enabled===true,
-      autoStopOnExit:cfg?.autoStopOnExit!==false,
-      serverBin:cfg?.serverBin??'D:\\yuyu-train\\tools\\llama-cpp\\llama-server.exe',
-      modelPath:cfg?.modelPath??'D:\\yuyu-train\\outputs\\yuyu-qwen3-8b-v1-Q5_K_M.gguf',
-      alias:cfg?.alias??'yuyu-qwen3-8b',
-      host:cfg?.host??'127.0.0.1',
-      port:cfg?.port??8080,
-      ctxSize:cfg?.ctxSize??32768,
-      gpuLayers:cfg?.gpuLayers??99,
-      kvCacheTypeK:cfg?.kvCacheTypeK??'q8_0',
-      kvCacheTypeV:cfg?.kvCacheTypeV??'q8_0',
-      sleepIdleSeconds:cfg?.sleepIdleSeconds??600,
-      reasoningOff:cfg?.reasoningOff!==false,
-    };
-    const draft=draftRaw&&typeof draftRaw==='object'?draftRaw:null;
-    const form=draft??defaults;
-    const patch=next=>{
-      if(baseVerRef.current===null&&Number.isSafeInteger(configVersion))baseVerRef.current=configVersion;
-      setDraft({...form,...next});
-    };
-    return h('form',{onSubmit:async e=>{
-      e.preventDefault();
-      const ok=await onSaveLocalLlm?.({
-        enabled:form.enabled,
-        autoStopOnExit:form.autoStopOnExit,
-        serverBin:String(form.serverBin??'').trim(),
-        modelPath:String(form.modelPath??'').trim(),
-        alias:String(form.alias??'').trim(),
-        host:String(form.host??'127.0.0.1').trim(),
-        port:Number(form.port),
-        ctxSize:Number(form.ctxSize),
-        gpuLayers:Number(form.gpuLayers),
-        kvCacheTypeK:form.kvCacheTypeK,
-        kvCacheTypeV:form.kvCacheTypeV,
-        sleepIdleSeconds:Number(form.sleepIdleSeconds),
-        reasoningOff:form.reasoningOff,
-      },baseVerRef.current);
-      if(ok){baseVerRef.current=null;setDraft(null);}
-    }},
-      h('div',{className:'yuyu-setting-list',style:{marginBottom:10}},
-        h(SwitchRow,{checked:form.enabled,disabled:busy||saving,onChange:v=>patch({enabled:v}),
-          label:'随 DSH 启动自动拉起本地模型',hint:'打开 DSH 时自动后台无窗启动本地羽羽推理服务（不弹黑窗）'}),
-        h(SwitchRow,{checked:form.autoStopOnExit,disabled:busy||saving,onChange:v=>patch({autoStopOnExit:v}),
-          label:'退出 DSH 时自动停止本地模型',hint:'关闭 DSH 时释放显存；若服务由外部窗口手动启动则不会误杀'}),
-        h(SwitchRow,{checked:form.reasoningOff,disabled:busy||saving,onChange:v=>patch({reasoningOff:v}),
-          label:'默认关闭思考模式（--reasoning off）',hint:'与羽羽微调格式保持一致，避免输出思考过程或拖慢回复'})),
-      h('div',{className:'yuyu-row',style:{gap:6,marginBottom:10,flexWrap:'wrap'}},
-        h('span',{className:'yuyu-muted',style:{fontSize:12}},'闲置自动休眠卸载显存：'),
-        ...LOCAL_LLM_SLEEP_PRESETS.map(p=>h('button',{
-          key:p.sec,type:'button',className:'yuyu-pill','aria-pressed':Number(form.sleepIdleSeconds)===p.sec,
-          disabled:busy||saving,onClick:()=>patch({sleepIdleSeconds:p.sec}),
-        },p.label))),
-      h('div',{className:'yuyu-num-grid',style:{marginBottom:10}},
-        h(NumField,{label:'闲置休眠秒数（0 为关闭）',min:0,max:86400,value:form.sleepIdleSeconds,onChange:v=>patch({sleepIdleSeconds:v}),unit:'秒'}),
-        h(NumField,{label:'上下文窗口（ctx）',min:4096,max:131072,value:form.ctxSize,onChange:v=>patch({ctxSize:v}),unit:'tok'}),
-        h(NumField,{label:'监听端口',min:1024,max:65535,value:form.port,onChange:v=>patch({port:v}),unit:''}),
-        h(NumField,{label:'GPU 卸载层数（-ngl）',min:0,max:999,value:form.gpuLayers,onChange:v=>patch({gpuLayers:v}),unit:'层'})),
-      !compact?h('div',{className:'yuyu-grid-2',style:{gap:10,marginBottom:10}},
-        h('label',{className:'yuyu-field'},
-          h('span',{className:'yuyu-field-label'},'K 缓存量化（--cache-type-k）'),
-          h('select',{className:'yuyu-input',value:form.kvCacheTypeK,disabled:busy||saving,onChange:e=>patch({kvCacheTypeK:e.target.value})},
-            h('option',{value:'q8_0'},'q8_0（推荐·均衡）'),
-            h('option',{value:'q4_0'},'q4_0（更省显存）'),
-            h('option',{value:'f16'},'f16（无损·占显存）'))),
-        h('label',{className:'yuyu-field'},
-          h('span',{className:'yuyu-field-label'},'V 缓存量化（--cache-type-v）'),
-          h('select',{className:'yuyu-input',value:form.kvCacheTypeV,disabled:busy||saving,onChange:e=>patch({kvCacheTypeV:e.target.value})},
-            h('option',{value:'q8_0'},'q8_0（推荐·均衡）'),
-            h('option',{value:'q4_0'},'q4_0（省 ~600MB 显存）'),
-            h('option',{value:'f16'},'f16（无损·占显存）')))):null,
-      h('div',{style:{display:'grid',gap:8,marginBottom:10}},
-        h('label',{className:'yuyu-field'},
-          h('span',{className:'yuyu-field-label'},'模型别名（需与 cordis.patch.yml 的 model id 一致）'),
-          h('input',{className:'yuyu-input',type:'text',value:form.alias,disabled:busy||saving,onChange:e=>patch({alias:e.target.value})})),
-        h('label',{className:'yuyu-field'},
-          h('span',{className:'yuyu-field-label'},'llama-server.exe 路径'),
-          h('input',{className:'yuyu-input',type:'text',value:form.serverBin,disabled:busy||saving,onChange:e=>patch({serverBin:e.target.value})})),
-        h('label',{className:'yuyu-field'},
-          h('span',{className:'yuyu-field-label'},'GGUF 模型文件路径'),
-          h('input',{className:'yuyu-input',type:'text',value:form.modelPath,disabled:busy||saving,onChange:e=>patch({modelPath:e.target.value})}))),
-      h('div',{className:'yuyu-form-footer'},
-        h('button',{className:'yuyu-btn','data-primary':true,type:'submit',disabled:busy||saving},
-          h(Icon,{name:'check',size:14}),saving?'正在保存…':'保存本地模型设置'),
-        h('span',{className:'yuyu-muted'},'保存不会重启微信连接；若本地服务正在运行，点「重启本地模型」即可应用新参数。')));
-  };
-
-  const LocalLlmQuickCard=({data,busy,onLocalLlmAction,onSaveLocalLlm,onOpenSettings})=>{
-    const llm=data?.localLlm;
-    if(!llm)return null;
-    const cfg=data?.capabilities?.localLlm??llm.config??{};
-    const running=llm.running===true;
-    const managed=llm.managed===true;
-    const ext=llm.externalRunning===true;
-    const dirty=llm.configDirty===true;
-    const acting=busy==='localLlm';
-    const saving=busy==='localLlmConfig';
-    const filesOk=llm.filesReady?.serverBin!==false&&llm.filesReady?.modelPath!==false;
-    const statusText=managed?'运行中（羽羽托管）':(ext?'运行中（外部进程）':(filesOk?'未启动':'路径缺失'));
-    const statusTone=running?'ok':(filesOk?'idle':'warn');
-    const activeAddr=(llm.baseUrl||`http://${cfg.host||'127.0.0.1'}:${cfg.port??8080}/v1`).replace(/^https?:\/\//,'').replace(/\/v1$/,'');
-    const pendingAddr=llm.pendingBaseUrl?llm.pendingBaseUrl.replace(/^https?:\/\//,'').replace(/\/v1$/,''):null;
-    const summaryParts=[
-      `模型：${cfg.alias||'yuyu-qwen3-8b'}`,
-      `生效地址：${activeAddr}`,
-      ...(dirty&&pendingAddr&&pendingAddr!==activeAddr?[`待重启新地址：${pendingAddr}`]:[]),
-      `上下文：${Number(cfg.ctxSize??32768).toLocaleString()}`,
-      fmtSleepIdle(cfg.sleepIdleSeconds??600),
-      cfg.enabled?'随 DSH 自启：开':'随 DSH 自启：关',
-    ];
-    const gpu=llm.gpu;
-    return h('section',{className:'yuyu-card yuyu-lp-bar','data-active':running?'true':'false'},
-      h('div',{className:'yuyu-lp-head'},
-        h('div',{className:'yuyu-lp-meta'},
-          h('span',{className:'yuyu-icon-tile'},h(Icon,{name:'core',size:16})),
-          h('div',{style:{minWidth:0}},
-            h('div',{className:'yuyu-row',style:{gap:7}},
-              h('h2',{style:{margin:0,fontSize:14.5,fontWeight:650}},'本地羽羽模型'),
-              h(Tag,{tone:statusTone},statusText),
-              dirty?h(Tag,{tone:'warn'},'配置已改 · 待重启生效'):null,
-              Number(cfg.sleepIdleSeconds)>0?h(Tag,{tone:'info'},fmtSleepIdle(cfg.sleepIdleSeconds)):null),
-            h('p',{className:'yuyu-muted',style:{margin:'3px 0 0'}},summaryParts.join(' · ')))),
-        h('div',{className:'yuyu-lp-ops'},
-          !running?h('button',{className:'yuyu-btn','data-primary':true,type:'button',disabled:acting||saving||!filesOk,
-            onClick:()=>onLocalLlmAction?.('start')},
-            h(Icon,{name:'play',size:14}),acting?'正在启动…':'启动本地模型'):null,
-          managed?h('button',{className:'yuyu-btn','data-primary':dirty,type:'button',disabled:acting||saving,
-            onClick:()=>onLocalLlmAction?.('restart')},
-            h(Icon,{name:'refresh',size:14}),acting?'正在重启…':'重启本地模型'):null,
-          managed?h('button',{className:'yuyu-btn','data-tone':'danger',type:'button',disabled:acting||saving,
-            onClick:()=>onLocalLlmAction?.('stop')},
-            h(Icon,{name:'pause',size:14}),'停止释放显存'):null,
-          h('button',{className:'yuyu-btn','data-size':'sm',type:'button',disabled:acting||saving,
-            onClick:()=>onLocalLlmAction?.('status',{probe:true})},
-            h(Icon,{name:'activity',size:13}),'刷新显存/状态'),
-          onOpenSettings?h('button',{className:'yuyu-btn','data-size':'sm',type:'button',onClick:onOpenSettings},
-            h(Icon,{name:'settings',size:13}),'全部设置'):null)),
-      ext?h('p',{className:'yuyu-muted',style:{margin:'8px 0 0',fontSize:12}},'检测到端口已有外部 llama-server 在运行；关闭外部黑窗后可点击「启动本地模型」改由羽羽主页一键托管。'):null,
-      llm.lastError?h('div',{className:'yuyu-warn yuyu-banner',role:'status',style:{marginTop:8,marginBottom:0}},
-        h(Icon,{name:'alert',size:14}),h('span',null,llm.lastError)):null,
-      h('details',{className:'yuyu-disclosure',style:{marginTop:10,marginBottom:0}},
-        h('summary',null,
-          h('span',{className:'yuyu-row'},h(Icon,{name:'settings',size:14}),'启动、显存与闲置休眠参数（随 DSH 自启 / GPU 指标 / 模型路径）'),
-          h(Icon,{name:'chevron',size:14,className:'yuyu-disclosure-chev'})),
-        h('div',{className:'yuyu-disclosure-body'},
-          gpu?h('div',{className:'yuyu-lp-displays',style:{marginBottom:10,marginTop:10}},
-            h('span',{className:'yuyu-chip'},`GPU ${gpu.tempC??'—'}°C · ${gpu.powerW??'—'}W · ${gpu.pstate||'—'}`),
-            h('span',{className:'yuyu-chip'},`显存 ${gpu.vramUsedMiB??'—'} / ${gpu.vramTotalMiB??'—'} MiB`)):null,
-          h(LocalLlmFormFields,{cfg,configVersion:data?.configVersion,busy:acting,saving,onSaveLocalLlm,compact:false}))));
-  };
-
-  const LocalLlmSettingsCard=({data,busy,onLocalLlmAction,onSaveLocalLlm})=>{
-    const llm=data?.localLlm;
-    const cfg=data?.capabilities?.localLlm??llm?.config??null;
-    if(!llm&&!cfg)return null;
-    const running=llm?.running===true;
-    const managed=llm?.managed===true;
-    const acting=busy==='localLlm';
-    const saving=busy==='localLlmConfig';
-    return h(Card,{title:'本地羽羽模型服务（llama-server）',icon:'core',
-      right:h('div',{className:'yuyu-row'},
-        h(Tag,{tone:running?'ok':'idle'},managed?'羽羽托管运行中':(running?'外部运行中':'未启动')),
-        llm?.configDirty?h(Tag,{tone:'warn'},'待重启生效'):null)},
-      h('div',{className:'yuyu-subcard',style:{marginBottom:12,marginTop:0}},
-        h('div',{className:'yuyu-subcard-title'},h(Icon,{name:'activity',size:14}),'服务状态与控制'),
-        h(KV,{items:[
-          ['生效接口地址',llm?.baseUrl??`http://${cfg?.host??'127.0.0.1'}:${cfg?.port??8080}/v1`],
-          llm?.configDirty?['待重启新配置',llm?.pendingBaseUrl&&llm.pendingBaseUrl!==llm?.baseUrl?`${llm.pendingBaseUrl}（重启本地模型后生效）`:'服务程序或启动参数已修改，请重启本地模型']:null,
-          ['健康状态',llm?.health??'offline'],
-          llm?.pid?['进程 PID',String(llm.pid)]:null,
-          llm?.startedAt?['启动于',fmtTime(llm.startedAt)]:null,
-          llm?.gpu?['GPU 实时',`${llm.gpu.tempC??'—'}°C · ${llm.gpu.powerW??'—'}W · 显存 ${llm.gpu.vramUsedMiB}/${llm.gpu.vramTotalMiB} MiB (${llm.gpu.pstate||'—'})`]:null,
-        ]}),
-        llm?.lastError?h('div',{className:'yuyu-warn yuyu-banner',role:'status',style:{marginTop:8,marginBottom:0}},
-          h(Icon,{name:'alert',size:14}),h('span',null,llm.lastError)):null,
-        h('div',{className:'yuyu-row',style:{marginTop:10}},
-          !running?h('button',{className:'yuyu-btn','data-primary':true,type:'button',disabled:acting||saving,onClick:()=>onLocalLlmAction?.('start')},
-            h(Icon,{name:'play',size:14}),acting?'正在启动…':'启动本地模型'):null,
-          managed?h('button',{className:'yuyu-btn',type:'button',disabled:acting||saving,onClick:()=>onLocalLlmAction?.('restart')},
-            h(Icon,{name:'refresh',size:14}),'重启本地模型'):null,
-          managed?h('button',{className:'yuyu-btn','data-tone':'danger',type:'button',disabled:acting||saving,onClick:()=>onLocalLlmAction?.('stop')},
-            h(Icon,{name:'pause',size:14}),'停止释放显存'):null,
-          h('button',{className:'yuyu-btn',type:'button',disabled:acting||saving,onClick:()=>onLocalLlmAction?.('status',{probe:true})},
-            h(Icon,{name:'refresh',size:14}),'刷新检测'))),
-      h(LocalLlmFormFields,{cfg,configVersion:data?.configVersion,busy:acting,saving,onSaveLocalLlm,compact:false}));
   };
 
   // ================================ 04-overview.js ================================
@@ -1222,7 +1050,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
     const primaryModelPeer=replyingPeers.find(p=>p.modelSelection?.model)??peers.find(p=>p.modelSelection?.model)??null;
     const chatModelLabel=primaryModelPeer?.modelSelection?.model
       ?`${primaryModelPeer.modelSelection.provider?`${primaryModelPeer.modelSelection.provider} / `:''}${primaryModelPeer.modelSelection.model}${primaryModelPeer.modelSelection.reasoningEffort?` · ${primaryModelPeer.modelSelection.reasoningEffort}`:''}`
-      :(data?.localLlm?.running?(data.localLlm.config?.alias||'本地羽羽模型'):'跟随 DSH 默认模型');
+      :'跟随 DSH 默认模型';
     const biliRetryPending=Boolean(data?.bili?.interests?.retryPending||data?.bili?.alignments?.retryPending);
 
     const readinessAnswer=(()=>{
@@ -1243,11 +1071,14 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
     const recoveryActions=[];
     if(failedStart)recoveryActions.push(h('button',{key:'retry-conn',className:'yuyu-btn','data-primary':true,type:'button',disabled:!!props.busy,onClick:()=>props.onAction('resume')},h(Icon,{name:'reset',size:13}),'重试恢复连接'));
     else if(paused||(state==='disabled'&&!unconfigured))recoveryActions.push(h('button',{key:'resume-wx',className:'yuyu-btn','data-primary':true,type:'button',disabled:!!props.busy,onClick:()=>props.onAction('resume')},h(Icon,{name:'play',size:13}),'恢复微信'));
-    if(unconfigured)recoveryActions.push(h('button',{key:'go-setup',className:'yuyu-btn','data-primary':true,type:'button',onClick:()=>props.onOpenSettings?.()},h(Icon,{name:'settings',size:13}),'前往完成配置'));
+    if(unconfigured)recoveryActions.push(h('button',{key:'go-setup',className:'yuyu-btn','data-primary':true,type:'button',onClick:()=>(props.onOpenWechatWizard||props.onOpenSettings)?.()},h(Icon,{name:'wechat',size:13}),'前往完成配置（微信一键接入向导）'));
+    if(props.onOpenModelCenter)recoveryActions.push(h('button',{key:'go-models',className:'yuyu-btn',type:'button',onClick:()=>props.onOpenModelCenter?.()},h(Icon,{name:'sparkle',size:13}),'模型中心'));
     if(ownerConflict||state==='chat-unavailable'||(health?.chatsFailing??0)>0)recoveryActions.push(h('button',{key:'go-sess',className:'yuyu-btn',type:'button',onClick:()=>props.onOpenSessions?.()},h(Icon,{name:'sessions',size:13}),ownerConflict?'核对主人绑定':'查看会话状态'));
     if(biliRetryPending)recoveryActions.push(h('button',{key:'retry-bili',className:'yuyu-btn',type:'button',disabled:!!props.busy,onClick:()=>props.onRetryBiliSync?.()},h(Icon,{name:'refresh',size:13}),'重试 B 站同步'));
 
-    const readinessCard=h(Card,{title:'羽羽现在能不能回消息',icon:'wechat',
+    const botName=botNameOf(data);
+    const showCoopanion=hasCoopanionExt(data);
+    const readinessCard=h(Card,{title:`${botName}现在能不能回消息`,icon:'wechat',
       right:h('div',{className:'yuyu-row'},h(Tag,{tone:readinessAnswer.tone},readinessAnswer.label),...recoveryActions)},
       h('p',{className:'yuyu-muted',style:{margin:0}},readinessAnswer.detail),
       biliRetryPending?h('div',{className:'yuyu-warn yuyu-banner',role:'status',style:{marginTop:8,marginBottom:0}},
@@ -1320,24 +1151,24 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
         health?.worker?.alive?h(Tag,{tone:'info'},'PID ',health.worker.pid??'—'):null),
       readLine,failLine,storageWarnLine,chatFailLine,recoveredLine,errorLine);
 
-    const desktop=data?.core?.adapters?.coopanion;
+    const desktop=showCoopanion?data?.core?.adapters?.coopanion:null;
     const desktopLabel={connected:'已连接',waiting:'等待连接',paused:'已暂停',disabled:'未配置',error:'启动失败'}[desktop?.state];
-    const coreAction=['paused','connected','waiting'].includes(desktop?.state)
+    const coreAction=showCoopanion&&['paused','connected','waiting'].includes(desktop?.state)
       ?h('button',{className:'yuyu-btn','data-size':'sm',disabled:!!props.busy,
           onClick:()=>props.onAction(desktop.state==='paused'?'resumeDesktop':'pauseDesktop')},
           h(Icon,{name:desktop.state==='paused'?'play':'pause',size:13}),
           desktop.state==='paused'?'恢复桌宠':'暂停桌宠')
       :null;
-    const coreCard=data?.core?h(Card,{title:'羽羽 Core',icon:'core',right:coreAction},
+    const coreCard=data?.core?h(Card,{title:`${botName} Core`,icon:'core',right:coreAction},
       h(KV,{items:[
         ['Core',data.core.state==='ready'?'运行中':data.core.state==='blocked'?'等待迁移/受阻':'正在停止'],
         ['人设版本',data.persona?.currentVersion??data.persona?.last?.revision??data.persona?.remote?.revision??(data.persona?.editRevision!=null?`rev-${data.persona.editRevision}`:'待加载')],
         ['共享策略',data.core.policyRevision],
         ['记忆索引',data.core.indexer?.running?'运行中，待处理 '+(data.core.indexer.pending??'—'):'未启用'],
-        ['桌宠',desktopLabel??'未配置'],
-        desktop?.lastSeenAt?['桌宠最近连接',fmtTime(desktop.lastSeenAt)]:null
+        showCoopanion?['桌宠',desktopLabel??'未配置']:null,
+        showCoopanion&&desktop?.lastSeenAt?['桌宠最近连接',fmtTime(desktop.lastSeenAt)]:null
       ]}),
-      desktop?.error?h('div',{className:'yuyu-alert yuyu-banner',role:'alert',style:{marginTop:10,marginBottom:0}},h(Icon,{name:'alert',size:15}),desktop.error):null):null;
+      showCoopanion&&desktop?.error?h('div',{className:'yuyu-alert yuyu-banner',role:'alert',style:{marginTop:10,marginBottom:0}},h(Icon,{name:'alert',size:15}),desktop.error):null):null;
 
     const t=data?.telemetry;
     const tok=data?.tokenUsage??null;
@@ -1515,7 +1346,6 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
         h('div',null,stateCard,traceCard,activityCard),
         h('div',null,tokenDetailCard,coreCard?coreCard:null,backlogCard)),
       h(LowPowerQuickCard,{data,busy:props.lowPowerBusy,onLowPowerAction:props.onLowPowerAction,onOpenSettings:props.onOpenLowPowerSettings}),
-      h(LocalLlmQuickCard,{data,busy:props.localLlmBusy,onLocalLlmAction:props.onLocalLlmAction,onSaveLocalLlm:props.onSaveLocalLlm,onOpenSettings:props.onOpenLocalLlmSettings}),
       scopeCard,
       h('details',{className:'yuyu-disclosure yuyu-ov-diag'},
         h('summary',null,
@@ -1888,7 +1718,9 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
       const bridgeOn=bridgeChats.has(p.chatId);
       const bridgeBtn=h('button',{className:'yuyu-btn','data-size':'sm','data-primary':bridgeOn,disabled:busy==='memorySharing'||!sharing,
         onClick:()=>props.onToggleTrustedRecentBridge?.(p,!bridgeOn),
-        title:'仅当主人在该信任群亲自说话时，才轻带主人私聊/桌宠近期非敏感动态（群友说话 0 注入）'},
+        title:hasCoopanionExt(data)
+          ?'仅当主人在该信任群亲自说话时，才轻带主人私聊/桌宠近期非敏感动态（群友说话 0 注入）'
+          :'仅当主人在该信任群亲自说话时，才轻带主人私聊近期非敏感动态（群友说话 0 注入）'},
         bridgeOn?'关闭近期桥接':'主人近期桥接');
       return [mainBtn,bridgeBtn];
     };
@@ -2104,7 +1936,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
 
   // ================================ 06-memory.js ================================
   // ---------------------------------------------------------------- 分区 3：记忆（双栏人物档案 + 方案 A 记忆星砂瓶 + 检索 + 群用语 + 置顶）
-  const MemoryCardControls=()=>{
+  const MemoryCardControls=({showDesktop=true}={})=>{
     const [platformRaw,setPlatform]=React.useState('wechat');
     const [tierRaw,setTier]=React.useState('all');
     const [queryRaw,setQuery]=React.useState('');
@@ -2112,7 +1944,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
     const [busy,setBusy]=React.useState(false);
     const [error,setError]=React.useState('');
     const querySeq=React.useRef(0);
-    const platform=platformRaw==='pet'?'pet':'wechat';
+    const platform=showDesktop&&platformRaw==='pet'?'pet':'wechat';
     const tier=['hot','archived'].includes(tierRaw)?tierRaw:'all';
     const query=typeof queryRaw==='string'?queryRaw:'';
     const items=Array.isArray(itemsRaw)?itemsRaw:null;
@@ -2133,7 +1965,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
       h('form',{className:'yuyu-row',onSubmit:event=>{event.preventDefault();void act();}},
         h('select',{className:'yuyu-input','aria-label':'记忆来源',disabled:Boolean(busy),value:platform,onChange:event=>{
           ++querySeq.current;setPlatform(event.target.value);setItems(null);setError('');
-        }},h('option',{value:'wechat'},'微信'),h('option',{value:'pet'},'桌宠')),
+        }},h('option',{value:'wechat'},'微信'),showDesktop?h('option',{value:'pet'},'桌宠'):null),
         h('select',{className:'yuyu-input','aria-label':'热冷层级',disabled:Boolean(busy),value:tier,onChange:event=>{
           ++querySeq.current;setTier(event.target.value);setItems(null);setError('');
         }},h('option',{value:'all'},'全部层级'),h('option',{value:'hot'},'热层（日常可见）'),h('option',{value:'archived'},'冷层（全量归档）')),
@@ -2530,7 +2362,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
               h('div',{style:{fontSize:12.5}},c.preview)))):null):null));
   };
 
-  const PersonCards=({onOpenGallery})=>{
+  const PersonCards=({data,onOpenGallery})=>{
     const [peopleRaw,setPeople]=React.useState([]);
     const [scopesRaw,setScopes]=React.useState([]);
     const [filterRaw,setFilter]=React.useState('');
@@ -2625,7 +2457,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
     const mergeCandidates=sortedPeople.filter(p=>p.uid&&p.uid!==selectedUid&&!p.isOwner);
     const selectedScopeObj=scopeOptions.find(s=>s.scope===draftScope)
       ??scopeOptions.find(s=>s.chatType==='private'&&s.chatId===selectedUid)??scopeOptions[0]??null;
-    const canShareIn=scope=>Boolean(detailReady&&detail.isOwner&&scope?.chatType==='private'&&scope.isMaster!==false);
+    const canShareIn=scope=>Boolean(hasCoopanionExt(data)&&detailReady&&detail.isOwner&&scope?.chatType==='private'&&scope.isMaster!==false);
     const canShareOwner=canShareIn(selectedScopeObj);
     const importScopeFor=note=>scopeOptions.find(s=>s.scope===importScopeMap[note.id]?.scope)??selectedScopeObj;
     const canSubmit=detailReady&&!busy;
@@ -2954,7 +2786,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
                   h('div',{className:'yuyu-muted',style:{fontSize:11.5,marginTop:1}},metaParts.length?metaParts.join(' · '):'暂无有效档案')));
             })):null,
           h('div',{className:'yuyu-mem-postcard',onClick:()=>onOpenGallery?.('memoryJars'),title:'点击在高清画廊查看大图'},
-            h('img',{src:ASSET_URL.memoryJars,alt:'羽羽的记忆星砂玻璃瓶'}),
+            h('img',{src:assetUrl(data,'memoryJars'),alt:'羽羽的记忆星砂玻璃瓶',onError:assetOnError('memoryJars')}),
             h('div',{className:'yuyu-mem-postcard-cap'},
               h('strong',{style:{color:'var(--yuyu-plum)',display:'block',marginBottom:2}},'记忆星砂瓶 · 分会话隔离'),
               '熟悉感与公开印象跨群自然延续，私聊秘密与专属称呼仍锁在私聊瓶中。'))),
@@ -3022,7 +2854,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
                                 h('div',{style:{fontWeight:650,color:'var(--yuyu-plum)',marginBottom:6,fontSize:14}},dossier.summary),
                                 h('div',{className:'yuyu-quote-box',style:{marginTop:0,fontSize:13,lineHeight:1.75}},dossier.impression),
                                 dossier.privateImpression?h('div',{style:{marginTop:8,padding:'8px 11px',borderRadius:9,background:'var(--yuyu-blush)',borderLeft:'3px solid var(--yuyu-berry)',fontSize:12.5,lineHeight:1.6}},
-                                  h('strong',{style:{color:'var(--yuyu-plum)',display:'block',marginBottom:2}},detail.isOwner?'主人私聊 / 桌宠专属印象（绝不进群）':'旧版私聊印象（重新整理后将统一归并）'),
+                                  h('strong',{style:{color:'var(--yuyu-plum)',display:'block',marginBottom:2}},detail.isOwner?(hasCoopanionExt(data)?'主人私聊 / 桌宠专属印象（绝不进群）':'主人私聊专属印象（绝不进群）'):'旧版私聊印象（重新整理后将统一归并）'),
                                   dossier.privateImpression):null,
                                 dossier.updatedAt?h('div',{className:'yuyu-muted',style:{fontSize:11.5,marginTop:6}},`最近整理：${fmtTime(dossier.updatedAt)} · 来源依据 ${(dossier.sourceEventIds?.length??0)+(dossier.privateSourceEventIds?.length??0)} 条`):null)
                             :h('p',{className:'yuyu-muted',style:{margin:'0 0 6px'}},dossierInvalidated?'当前无有效活印象，请点击「立即整理」重新生成。':(dossier?.lastError?`上次整理未成功：${dossier.lastError}`:'还没有为 TA 生成羽羽的活印象。可点「立即整理」或顶部「首批冷启动整理」。')),
@@ -3243,7 +3075,8 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
     const editMem=editRaw&&typeof editRaw==='object'?editRaw:null;
     const memBusy=typeof memBusyRaw==='string'?memBusyRaw:'';
     const memFeedback=typeof memFeedbackRaw==='string'?memFeedbackRaw:'';
-    const scopeMode=['private','group','desktop','all'].includes(scopeModeRaw)?scopeModeRaw:'private';
+    const showDesktop=hasCoopanionExt(data);
+    const scopeMode=['private','group',...(showDesktop?['desktop']:[]),'all'].includes(scopeModeRaw)?scopeModeRaw:'private';
     const groupMemory=data?.dispatcher?.groupMemory??data?.capabilities?.groupMemory??null;
     const ownerConflict=data?.ownerConflict===true||data?.proactive?.ownerConflict===true;
     const scopeText=data?.memoryEnabled
@@ -3316,7 +3149,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
         onChange:e=>{setScopeMode(e.target.value);props.onClearItems?.();}},
         h('option',{value:'private'},'仅已授权私聊（默认）'),
         groupMemory?.enabled?h('option',{value:'group'},'已开启记忆的群聊'):null,
-        h('option',{value:'desktop'},'桌宠记忆'),
+        showDesktop?h('option',{value:'desktop'},'桌宠记忆'):null,
         h('option',{value:'all'},'全部已授权来源')),
       h('div',{className:'yuyu-search'},
         h(Icon,{name:'search',size:14,className:'yuyu-search-ico'}),
@@ -3362,7 +3195,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
           ['pins','置顶与旧档','pin'],
         ],
       }):null,
-      data?.memoryEnabled&&sub==='people'?h(PersonCards,{onOpenGallery:props.onOpenGallery}):null,
+      data?.memoryEnabled&&sub==='people'?h(PersonCards,{data,onOpenGallery:props.onOpenGallery}):null,
       data?.memoryEnabled&&sub==='vector'?h(VectorAndDebugPanel,{data}):null,
       (sub==='search'||!data?.memoryEnabled)?h('div',null,
         data?.memoryEnabled?h(Card,{title:'当前可见范围',icon:'shield'},
@@ -3376,7 +3209,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
         guideCard):null,
       data?.memoryEnabled&&sub==='lexicon'?h(GroupLexiconCard,{enabled:Boolean(groupMemory?.enabled)}):null,
       data?.memoryEnabled&&sub==='pins'?h('div',null,
-        h(MemoryCardControls),
+        h(MemoryCardControls,{showDesktop}),
         migration?h('div',{className:'yuyu-grid-2'},migration,guideCard):guideCard):null);
   };
 
@@ -3602,7 +3435,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
         h('p',{className:'yuyu-muted',style:{margin:0}},'她不会用成长记事改写姓名、主人身份或权限规则；私聊记事也不会出现在群里。')));
   };
 
-  const Diary=({onOpenGallery})=>{
+  const Diary=({data,onOpenGallery})=>{
     const [dateRaw,setDate]=React.useState('');
     const [bookRaw,setBook]=React.useState('public');
     const [view,setView]=React.useState(null);
@@ -3762,15 +3595,15 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
 
     return h('div',null,
       h('div',{className:'yuyu-diary-banner','data-book':book,onClick:()=>onOpenGallery?.(book==='private'?'moon':'diary'),title:'点击查看高清原画'},
-        h('img',{className:'yuyu-db-pub',src:ASSET_URL.diary,alt:'午后窗边写手帐'}),
-        h('img',{className:'yuyu-db-prv',src:ASSET_URL.moon,alt:'满月白花海'}),
+        h('img',{className:'yuyu-db-pub',src:assetUrl(data,'diary'),alt:'午后窗边写手帐',onError:assetOnError('diary')}),
+        h('img',{className:'yuyu-db-prv',src:assetUrl(data,'moon'),alt:'满月白花海',onError:assetOnError('moon')}),
         h('div',{className:'yuyu-diary-banner-ov'},
           h('h2',{className:'yuyu-diary-banner-title'},book==='private'?'满月白花海 · 私密本夜话':'午后窗边的手帐本 · 公开本'),
-          h('span',{className:'yuyu-muted'},book==='private'?'含主人私聊与全部允许来源，仅供本机翻阅':'桌宠与公开群聊记事 · 切换「私密本」进入满月夜话画幅'))),
+          h('span',{className:'yuyu-muted'},book==='private'?'含主人私聊与全部允许来源，仅供本机翻阅':(hasCoopanionExt(data)?'桌宠与公开群聊记事 · 切换「私密本」进入满月夜话画幅':'公开群聊与日常记事 · 切换「私密本」进入满月夜话画幅')))),
       h('div',{className:curMonthStr?'yuyu-diary-layout':undefined},
         renderCalendar(),
         h('div',null,
-          h(Card,{title:'羽羽的日记',icon:'diary',
+          h(Card,{title:`${botNameOf(data)}的日记`,icon:'diary',
             right:h('div',{className:'yuyu-row'},
               !curMonthStr?h('input',{type:'date',className:'yuyu-input','aria-label':'日记日期',value:activeDate,max:view?.latest,disabled:!!busy,onChange:e=>pickDate(e.target.value)}):null,
               readyDates.length>1?h('button',{type:'button',className:'yuyu-btn','data-size':'sm',disabled:!!busy||readyIdx<=0,onClick:()=>{if(readyIdx>0)pickDate(readyDates[readyIdx-1]);}},'← 上一篇'):null,
@@ -3812,7 +3645,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
                 h('button',{type:'button',className:'yuyu-btn','data-primary':true,'data-size':'sm',disabled:!!busy,onClick:()=>act('copyConfirm')},h(Icon,{name:'check',size:13}),busy==='copyConfirm'?'复制中…':'确认复制'),
                 h('button',{type:'button',className:'yuyu-btn','data-size':'sm',disabled:!!busy,onClick:()=>setCopyPreview(null)},'取消'))):null,
             h('p',{className:'yuyu-muted',style:{margin:'8px 0 0'}},book==='public'
-              ?'公开本使用桌宠与公开群聊原始记忆，不再自动脱敏（仅过滤密码口令与明确不记入日记的话）；点「复制公开本」分享前请先预览确认。'
+              ?'公开本使用'+(hasCoopanionExt(data)?'桌宠与公开群聊':'公开群聊与日常')+'原始记忆，不再自动脱敏（仅过滤密码口令与明确不记入日记的话）；点「复制公开本」分享前请先预览确认。'
               :'私密本使用全部允许来源的原始记忆（含敏感记忆与主人私聊，仅过滤密码口令与明确不记入日记的话），仅供本机翻阅。'),
             view?.retryableDates?.length?h('div',{style:{marginTop:14}},
               h('p',{className:'yuyu-muted',style:{margin:'0 0 6px'}},'最近待补写 / 重试记录：'),
@@ -3884,7 +3717,126 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
     {id:'bili-public',scene:'wechat-group',label:'B 站公开评论互动',input:'这期视频的转场是怎么想出来的？'},
   ];
 
-  const PersonaStudio=({data})=>{
+  const PANEL_ASSET_GROUPS=[
+    {
+      title:'头像与 5 套情绪立绘',
+      slots:[
+        ['avatar','avatar','面板头像','用于侧栏与人物展示'],
+        ['happy','happy','开心立绘','日常好心情 / 欢迎态'],
+        ['proud','proud','得意立绘','自信吐槽 / 得意态'],
+        ['shy','shy','害羞立绘','被夸 / 别扭态'],
+        ['sleepy','sleepy','犯困立绘','低功耗挂机 / 深夜态'],
+        ['pout','pout','傲娇立绘','嘴硬 / 闹别扭态'],
+      ],
+    },
+    {
+      title:'4 张场景插画',
+      slots:[
+        ['sheet','sheet','设定三视图','设定画廊主图'],
+        ['diary','diary','公开日记横幅','午后手帐公开本插画'],
+        ['moon','moon','深夜与私密横幅','低功耗与私密日记插画'],
+        ['memory-jars','memoryJars','记忆星砂瓶','记忆页右侧明信片插画'],
+      ],
+    },
+  ];
+
+  const PanelAssetsCard=({data,onRefresh})=>{
+    const [assetsState,setAssetsState]=React.useState(null);
+    const [busySlot,setBusySlot]=React.useState('');
+    const [notice,setNotice]=React.useState('');
+    const [err,setErr]=React.useState('');
+
+    const items=Array.isArray(assetsState?.items)?assetsState.items:(Array.isArray(data?.panelAssets?.items)?data.panelAssets.items:[]);
+    const bySlot=new Map(items.map(it=>[it.slot,it]));
+    const customCount=items.filter(it=>it.customized).length;
+
+    const uploadAsset=async(slot,file)=>{
+      if(!file)return;
+      setBusySlot(slot);setErr('');setNotice('');
+      try{
+        if(file.size>8*1024*1024)throw new Error('图片大小不能超过 8 MiB');
+        if(typeof createImageBitmap==='function'){
+          try{
+            const bmp=await createImageBitmap(file);
+            bmp?.close?.();
+          }catch{
+            throw new Error('图片文件已损坏或无法解码，请更换有效的 PNG / JPG / WebP / GIF 图片');
+          }
+        }
+        const res=await fetch('/api/yuyu/asset-upload',{
+          method:'POST',
+          headers:{
+            'content-type':'application/octet-stream',
+            'x-yuyu-management':'1',
+            'x-yuyu-asset-slot':slot,
+          },
+          body:file,
+        });
+        const value=await res.json();
+        if(!res.ok||value?.ok===false)throw new Error(value?.error||'上传图片失败');
+        setAssetsState(value);
+        try{window?.dispatchEvent?.(new CustomEvent('yuyu-panel-assets-updated',{detail:value}));}catch{}
+        setNotice(`已替换「${slot}」图片，立即生效（无需重启 DSH）。`);
+        await onRefresh?.();
+      }catch(e){
+        setErr(e?.message||'上传图片失败');
+      }finally{
+        setBusySlot('');
+      }
+    };
+
+    const resetAsset=async slot=>{
+      setBusySlot(slot||'__all__');setErr('');setNotice('');
+      try{
+        const res=await call('panelAssets',{values:slot?{op:'reset',slot}:{op:'resetAll'}});
+        setAssetsState(res);
+        try{window?.dispatchEvent?.(new CustomEvent('yuyu-panel-assets-updated',{detail:res}));}catch{}
+        setNotice(slot?`已恢复「${slot}」为默认图片。`:'已全部恢复为默认图片。');
+        await onRefresh?.();
+      }catch(e){
+        setErr(e?.message||'恢复默认图片失败');
+      }finally{
+        setBusySlot('');
+      }
+    };
+
+    return h(Card,{title:'立绘与面板插画自定义（支持 PNG / JPG / WebP / GIF）',icon:'image',
+      right:h('div',{className:'yuyu-row'},
+        h(Tag,{tone:customCount>0?'ok':'idle'},customCount>0?`已自定义 ${customCount} / 10`:'全部默认'),
+        customCount>0?h('button',{type:'button',className:'yuyu-btn','data-size':'sm',disabled:!!busySlot,onClick:()=>void resetAsset(null)},
+          h(Icon,{name:'reset',size:12}),busySlot==='__all__'?'恢复中…':'全部恢复默认'):null)},
+      h('p',{className:'yuyu-muted',style:{margin:'0 0 10px'}},
+        '自定义图片保存在本机 ~/.dsh/yuyu-v3/assets/ 目录（单张 ≤ 8 MiB），升级插件不会丢失，替换后立即刷新全站立绘与插画。'),
+      notice?h('div',{className:'yuyu-banner',role:'status',style:{margin:'0 0 10px',background:'rgba(56,142,108,0.1)',borderColor:'rgba(56,142,108,0.35)'}},
+        h(Icon,{name:'check',size:14}),h('span',null,notice)):null,
+      err?h('div',{className:'yuyu-alert yuyu-banner',role:'alert',style:{margin:'0 0 10px'}},
+        h(Icon,{name:'alert',size:14}),h('span',null,err)):null,
+      ...PANEL_ASSET_GROUPS.map(group=>h('div',{key:group.title,style:{marginBottom:12}},
+        h('div',{style:{fontSize:12.5,fontWeight:600,marginBottom:8,color:'var(--yuyu-plum)'}},group.title),
+        h('div',{style:{display:'grid',gridTemplateColumns:'repeat(auto-fill,minmax(175px,1fr))',gap:10}},
+          ...group.slots.map(([slot,urlKey,label,hint])=>{
+            const info=bySlot.get(slot);
+            const src=info?.url??assetUrl(data,urlKey);
+            const isCustom=info?.customized===true;
+            const isBusy=busySlot===slot||busySlot==='__all__';
+            return h('div',{key:slot,className:'yuyu-subcard',style:{display:'flex',flexDirection:'column',gap:6,padding:10}},
+              h('div',{style:{height:96,borderRadius:8,overflow:'hidden',background:'rgba(0,0,0,0.04)',display:'flex',alignItems:'center',justifyContent:'center'}},
+                h('img',{src,alt:label,onError:assetOnError(urlKey),style:{maxWidth:'100%',maxHeight:'100%',objectFit:'contain'}})),
+              h('div',{className:'yuyu-row',style:{justifyContent:'space-between',gap:4}},
+                h('strong',{style:{fontSize:12.5}},label),
+                h(Tag,{tone:isCustom?'ok':'idle'},isCustom?'自定义':'默认')),
+              h('div',{className:'yuyu-muted',style:{fontSize:11}},hint),
+              h('div',{className:'yuyu-row',style:{gap:6,marginTop:'auto'}},
+                h('label',{className:'yuyu-btn','data-size':'sm',style:{cursor:isBusy?'wait':'pointer',flex:'1 1 auto',justifyContent:'center'}},
+                  h(Icon,{name:'download',size:12}),isBusy?'处理中…':'替换图片',
+                  h('input',{type:'file',accept:'image/png,image/jpeg,image/webp,image/gif',style:{display:'none'},disabled:!!busySlot,
+                    onChange:e=>{const f=e.target.files?.[0];e.target.value='';void uploadAsset(slot,f);}})),
+                isCustom?h('button',{type:'button',className:'yuyu-btn','data-size':'sm',disabled:!!busySlot,onClick:()=>void resetAsset(slot),title:'恢复默认图片'},
+                  h(Icon,{name:'reset',size:12}),'还原'):null));
+          })))));
+  };
+
+  const PersonaStudio=({data,onRefresh})=>{
     const [loaded,setLoaded]=React.useState(null);
     const [draft,setDraft]=React.useState(null);
     const [styleText,setStyleText]=React.useState('{}');
@@ -4072,6 +4024,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
         }:prev);
         setNotice(`已发布新版本 ${res.version}（修订 ${String(res.editRevision||'').slice(0,8)}），下一轮对话立即生效。`);
         await loadAll({keepDraft:false,silentError:true});
+        await onRefresh?.();
       }catch(err){
         if(!mountedRef.current||seq!==loadSeq.current||signal.aborted)return;
         handleConflictError(err,'发布');
@@ -4154,18 +4107,31 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
         setLoaded(prev=>prev?{...prev,currentVersion:res.version??prev.currentVersion,editRevision:res.editRevision??prev.editRevision}:prev);
         setNotice(`已从历史版本 ${version} 恢复并发布为新版本 ${res.version}。`);
         await loadAll({keepDraft:false,silentError:true});
+        await onRefresh?.();
       }catch(err){
         if(!mountedRef.current||seq!==loadSeq.current||signal.aborted)return;
         handleConflictError(err,'回滚');
       }finally{if(mountedRef.current&&seq===loadSeq.current)setBusy('');}
     };
 
+    const showDesktop=hasCoopanionExt(data);
+    const visibleScenes=Object.entries(PERSONA_SCENE_LABELS).filter(([k])=>showDesktop||k!=='desktop-private'||activeField==='scene:desktop-private');
     const fieldTabs=[
       ['core','核心人设',20000],
       ['tone','说话口吻',12000],
       ['style','风格参数',8000],
-      ...Object.entries(PERSONA_SCENE_LABELS).map(([k,label])=>['scene:'+k,label,12000]),
+      ...visibleScenes.map(([k,label])=>['scene:'+k,label,12000]),
     ];
+
+    const parsedStyleForIdentity=parseStyleDraft();
+    const styleObjForIdentity=parsedStyleForIdentity.ok?parsedStyleForIdentity.value:(draft?.style??{});
+    const draftBotName=typeof styleObjForIdentity.botName==='string'?styleObjForIdentity.botName:botNameOf(data);
+    const draftOwnerTitle=typeof styleObjForIdentity.ownerTitle==='string'?styleObjForIdentity.ownerTitle:ownerTitleOf(data);
+    const patchStyleIdentity=(key,val)=>{
+      const base=parsedStyleForIdentity.ok?{...parsedStyleForIdentity.value}:{...(draft?.style??{})};
+      base[key]=val;
+      setStyleText(JSON.stringify(base,null,2));
+    };
 
     const currentFieldVal=activeField==='core'
       ?(draft?.core??'')
@@ -4207,6 +4173,18 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
             h('button',{type:'button',className:'yuyu-btn','data-size':'sm',disabled:Boolean(busy),onClick:()=>loadAll({keepDraft:true})},'同步最新修订号（保留草稿）'),
             h('button',{type:'button',className:'yuyu-btn','data-size':'sm',disabled:Boolean(busy),onClick:()=>loadAll({keepDraft:false})},'放弃草稿载入新版')):null):null,
         notice?h('div',{className:'yuyu-subcard',role:'status',style:{marginBottom:10,borderColor:'rgba(45,138,107,.35)',background:'var(--yuyu-ok-soft)',color:'#1F6B51'}},notice):null,
+        h('div',{className:'yuyu-subcard',style:{marginBottom:10}},
+          h('div',{className:'yuyu-row',style:{flexWrap:'wrap',gap:10}},
+            h('label',{className:'yuyu-num-field',style:{flex:'1 1 200px'}},
+              h('span',null,'机器人名字'),
+              h('input',{className:'yuyu-input','aria-label':'机器人名字',value:draftBotName,maxLength:20,disabled:!draft||busy==='save',
+                placeholder:'如：小鲸鱼 / 羽羽',onChange:e=>patchStyleIdentity('botName',e.target.value)})),
+            h('label',{className:'yuyu-num-field',style:{flex:'1 1 220px'}},
+              h('span',null,'对主人的称呼'),
+              h('input',{className:'yuyu-input','aria-label':'对主人的称呼',value:draftOwnerTitle,maxLength:20,disabled:!draft||busy==='save',
+                placeholder:'如：主人 / 老板（留空则按微信备注称呼）',onChange:e=>patchStyleIdentity('ownerTitle',e.target.value)}))),
+          h('p',{className:'yuyu-muted',style:{margin:'6px 0 0',fontSize:11.5}},
+            '保存在 style.json 中，点击下方「发布新版本」后立即同步更新面板显示与对话称呼（无需重启 DSH）。')),
         h('div',{className:'yuyu-seg',role:'group','aria-label':'人设编辑项',style:{marginBottom:10}},
           ...fieldTabs.map(([key,label])=>h('button',{key,type:'button',className:'yuyu-seg-btn','aria-pressed':activeField===key,onClick:()=>setActiveField(key)},label))),
         h('div',{className:'yuyu-row',style:{justifyContent:'space-between',marginBottom:6}},
@@ -4235,7 +4213,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
           h('p',{className:'yuyu-muted',style:{margin:'0 0 8px'}},'查看任意场景在 6,000 字预算下的实际拼接顺序与截断情况（使用当前编辑草稿）。'),
           h('div',{className:'yuyu-row',style:{marginBottom:10}},
             h('select',{className:'yuyu-input','aria-label':'预览场景',value:previewScene,onChange:e=>setPreviewScene(e.target.value)},
-              ...Object.entries(PERSONA_SCENE_LABELS).map(([k,label])=>h('option',{key:k,value:k},label))),
+              ...visibleScenes.map(([k,label])=>h('option',{key:k,value:k},label))),
             h('select',{className:'yuyu-input','aria-label':'预览模式',value:previewMode,onChange:e=>setPreviewMode(e.target.value)},
               h('option',{value:'full'},'完整模式（full）'),
               h('option',{value:'compact'},'紧凑模式（compact）')),
@@ -4305,10 +4283,11 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
                     trialRes.draft?.route?h('div',{className:'yuyu-muted',style:{marginBottom:6}},trialRes.draft.route.provider,' / ',trialRes.draft.route.model):null,
                     h('p',{style:{margin:0,whiteSpace:'pre-wrap',lineHeight:1.6}},trialRes.draft?.text||'（无输出）'))
                 :null)
-          :null));
+          :null),
+      h(PanelAssetsCard,{data,onRefresh}));
   };
 
-  const JournalHub=({data,defaultSub='diary',onOpenGallery})=>{
+  const JournalHub=({data,defaultSub='diary',onOpenGallery,onRefresh})=>{
     const [subRaw,setSub]=React.useState(defaultSub);
     const sub=subRaw==='growth'?'growth':(subRaw==='persona'?'persona':'diary');
     return h('div',{className:'yuyu-pane'},
@@ -4322,7 +4301,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
           ['persona','人设与快照','feather'],
         ],
       }),
-      sub==='diary'?h(Diary,{onOpenGallery}):(sub==='growth'?h(Growth,{data}):h(PersonaStudio,{data})));
+      sub==='diary'?h(Diary,{data,onOpenGallery}):(sub==='growth'?h(Growth,{data}):h(PersonaStudio,{data,onRefresh})));
   };
 
   // ================================ 08-bili.js ================================
@@ -5260,6 +5239,800 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
             })):null))));
   };
 
+  // ================================ 085-model-center.js ================================
+  // ---------------------------------------------------------------- 分区 6A：统一模型中心（设置首子页）
+  const ModelCenterPanel=({data,onOpenSessions,onJumpSection,onRefresh})=>{
+    const [snap,setSnap]=React.useState(null);
+    const [loading,setLoading]=React.useState(false);
+    const [busyOp,setBusyOp]=React.useState('');
+    const [notice,setNotice]=React.useState('');
+    const [err,setErr]=React.useState('');
+
+    // 识图表单草稿
+    const [vDraft,setVDraft]=React.useState(null);
+    const [vKeyInput,setVKeyInput]=React.useState('');
+    const [vTestRes,setVTestRes]=React.useState(null);
+
+    // 后台 4 项批量套用与单项草稿
+    const [batchRoute,setBatchRoute]=React.useState('auto');
+    const [bgDraft,setBgDraft]=React.useState(null);
+
+    // 向量可选配置草稿
+    const [embDraft,setEmbDraft]=React.useState(null);
+    const [embKeyInput,setEmbKeyInput]=React.useState('');
+
+    // B 站拟稿模型草稿
+    const [biliRoute,setBiliRoute]=React.useState('auto');
+
+    const syncFromSnap=React.useCallback(res=>{
+      if(!res?.slots)return;
+      setSnap(res);
+      const v=res.slots.vision??{};
+      setVDraft({
+        enabled:v.enabled===true,
+        authMode:v.authMode??'dsh-provider',
+        provider:v.provider??'',
+        model:v.model??'',
+        baseUrl:v.baseUrl??'https://dashscope.aliyuncs.com/compatible-mode/v1',
+        compactChars:v.compactChars??120,
+        screenshotChars:v.screenshotChars??600,
+        maxPerTurn:v.maxPerTurn??3,
+        cacheMinutes:v.cacheMinutes??10,
+        timeoutMs:v.timeoutMs??60000,
+      });
+      const bg=res.slots.background??{};
+      setBgDraft({
+        wakeJudge:{
+          judgeMode:bg.wakeJudge?.judgeMode==='rules+model'?'rules+model':'rules',
+          route:bg.wakeJudge?.mode==='custom'?routeKey(bg.wakeJudge.provider,bg.wakeJudge.model):'auto',
+        },
+        groupObserver:{
+          route:bg.groupObserver?.mode==='custom'?routeKey(bg.groupObserver.provider,bg.groupObserver.model):'auto',
+        },
+        personDossier:{
+          route:bg.personDossier?.mode==='custom'?routeKey(bg.personDossier.provider,bg.personDossier.model):'auto',
+        },
+        diary:{
+          route:bg.diary?.mode==='custom'?routeKey(bg.diary.provider,bg.diary.model):'auto',
+        },
+      });
+      const emb=res.slots.embedding??{};
+      const ap=emb.activeProvider??'alibaba';
+      const provObj=emb.providers?.[ap]??{};
+      const locObj=emb.local??{};
+      setEmbDraft({
+        mode:emb.mode??'disabled',
+        activeProvider:ap,
+        endpoint:provObj.endpoint??'',
+        model:provObj.model??'',
+        modelSpace:provObj.modelSpace??'',
+        localEndpoint:locObj.endpoint??'',
+        localModel:locObj.model??'',
+        localModelSpace:locObj.modelSpace??'',
+      });
+      const bd=res.slots.biliDraft??{};
+      setBiliRoute(bd.mode==='custom'&&bd.provider&&bd.model?routeKey(bd.provider,bd.model):'auto');
+    },[]);
+
+    const loadSnapshot=React.useCallback(async signal=>{
+      setLoading(true);setErr('');
+      try{
+        const res=await call('modelCenter',{values:{op:'snapshot'}},signal);
+        if(!signal?.aborted)syncFromSnap(res);
+      }catch(e){
+        if(!signal?.aborted&&e?.name!=='AbortError')setErr(e?.message||'读取模型中心失败');
+      }finally{
+        if(!signal?.aborted)setLoading(false);
+      }
+    },[syncFromSnap]);
+
+    React.useEffect(()=>{
+      const ac=new AbortController();
+      loadSnapshot(ac.signal);
+      return()=>ac.abort();
+    },[loadSnapshot]);
+
+    const runOp=async(op,values,successMsg)=>{
+      setBusyOp(op);setErr('');setNotice('');
+      try{
+        const extra=Number.isSafeInteger(snap?.configVersion)&&op!=='saveEmbedding'&&op!=='testVision'
+          ?{expectedConfigVersion:snap.configVersion}:{};
+        const res=await call('modelCenter',{values:{op,...values},...extra});
+        if(op==='testVision'){
+          setVTestRes(res);
+          return res;
+        }
+        if(op==='saveVision')setVKeyInput('');
+        if(op==='saveEmbedding')setEmbKeyInput('');
+        await loadSnapshot();
+        await onRefresh?.();
+        if(successMsg)setNotice(typeof successMsg==='function'?successMsg(res):successMsg);
+        return res;
+      }catch(e){
+        setErr(e?.message||'模型中心保存失败');
+        return null;
+      }finally{
+        setBusyOp('');
+      }
+    };
+
+    const dshModels=snap?.dshModels??{available:false,defaultRoute:null,providers:[]};
+    const providers=Array.isArray(dshModels.providers)?dshModels.providers:[];
+    const renderModelOptions=(currentKey,autoLabel='跟随 DSH 默认模型（推荐）',{markVision=false}={})=>{
+      const seen=new Set(['auto']);
+      const opts=[h('option',{key:'auto',value:'auto'},autoLabel)];
+      const flat=[];
+      for(const p of providers){
+        for(const m of (p.models??[])){
+          const k=routeKey(p.id,m.id);
+          if(seen.has(k))continue;
+          seen.add(k);
+          flat.push({k,p,m});
+        }
+      }
+      if(markVision){
+        const rank=m=>m.supportsImage===true?0:(m.supportsImage===false?2:1);
+        flat.sort((a,b)=>rank(a.m)-rank(b.m));
+      }
+      for(const {k,p,m} of flat){
+        const suffix=markVision?(m.supportsImage===true?' · 支持识图':(m.supportsImage===false?'（仅文本）':'')):'';
+        opts.push(h('option',{key:k,value:k},`${p.name||p.id} / ${m.name||m.id}${suffix}`));
+      }
+      if(currentKey&&!seen.has(currentKey)){
+        const parsed=parseRouteKey(currentKey);
+        opts.push(h('option',{key:currentKey,value:currentKey},`${parsed.provider?parsed.provider+' / ':''}${parsed.model}（已保存）`));
+      }
+      return opts;
+    };
+
+    const slots=snap?.slots??null;
+    const chatSlot=slots?.chat??null;
+    const visionSlot=slots?.vision??null;
+    const bgSlot=slots?.background??null;
+    const embSlot=slots?.embedding??null;
+    const biliSlot=slots?.biliDraft??null;
+    const hasWechat=snap?.hasWechatConfig===true;
+    const defaultLabel=chatSlot?.agentDefaultModel?.model
+      ?`${chatSlot.agentDefaultModel.provider} / ${chatSlot.agentDefaultModel.model}`
+      :(dshModels.available?'跟随 DSH 当前全局默认':'未检测到 DSH 默认模型（请先在 DSH 设置中配置供应商）');
+    const overrideCount=(chatSlot?.overrides?.private?.length??0)+(chatSlot?.overrides?.group?.length??0);
+
+    const bgMeta=[
+      ['wakeJudge','群聊唤醒裁判',true,'判断群消息是否需要羽羽接话（支持纯规则或轻模型复判）'],
+      ['groupObserver','群聊观察摘要',true,'长对话自动提炼摘要与群记忆抽取'],
+      ['personDossier','人物手帐整理',false,'定期异步整理熟人活印象与手帐档案'],
+      ['diary','双本日记生成',false,'每日自动撰写公开日记与私密日记'],
+    ];
+
+    return h('div',{id:'yuyu-sec-model-center',style:{display:'flex',flexDirection:'column',gap:14}},
+      h(Card,{title:'统一模型中心',icon:'sparkle',
+        right:h('button',{type:'button',className:'yuyu-btn','data-size':'sm',disabled:loading||!!busyOp,onClick:()=>void loadSnapshot()},
+          h(Icon,{name:'refresh',size:13}),loading?'刷新中…':'刷新目录')},
+        h('p',{className:'yuyu-muted',style:{margin:0}},
+          '在这里一站管理羽羽的聊天、识图、4 项后台轻任务、可选向量检索与 B 站拟稿模型。所有未单独指定的项均自动跟随 DSH 全局默认，',
+          h('strong',null,'无需配置向量或识图即可直接启动与聊天'),
+          '。'),
+        notice?h('div',{className:'yuyu-banner',role:'status',style:{marginTop:10,marginBottom:0,background:'rgba(56,142,108,0.1)',borderColor:'rgba(56,142,108,0.35)'}},
+          h(Icon,{name:'check',size:14}),h('span',null,notice)):null,
+        err?h('div',{className:'yuyu-alert yuyu-banner',role:'alert',style:{marginTop:10,marginBottom:0}},
+          h(Icon,{name:'alert',size:14}),h('span',null,err)):null),
+
+      // 1. 聊天主模型
+      h(Card,{title:'1 · 聊天主模型与单聊覆盖',icon:'wechat',
+        right:h(Tag,{tone:dshModels.available?'ok':'warn'},dshModels.available?`已接入 ${providers.length} 个供应商`:'待配置 DSH 模型')},
+        h(KV,{items:[
+          ['DSH 全局默认模型',defaultLabel],
+          ['单聊 / 群聊覆盖',overrideCount>0?`已单独指定 ${overrideCount} 个聊天（私聊 ${chatSlot.overrides.private.length} · 群聊 ${chatSlot.overrides.group.length}）`:'全部跟随全局默认'],
+        ]}),
+        overrideCount>0?h('div',{className:'yuyu-row',style:{marginTop:8,flexWrap:'wrap',gap:6}},
+          ...(chatSlot.overrides.private??[]).map(o=>h(Tag,{key:'p-'+o.name,tone:'info'},`私聊 ${o.name}: ${o.provider}/${o.model}`)),
+          ...(chatSlot.overrides.group??[]).map(o=>h(Tag,{key:'g-'+o.name,tone:'info'},`群 ${o.name}: ${o.provider}/${o.model}`))):null,
+        h('div',{className:'yuyu-form-footer',style:{marginTop:10}},
+          h('button',{type:'button',className:'yuyu-btn','data-size':'sm',onClick:()=>onOpenSessions?.()},
+            h(Icon,{name:'sessions',size:13}),'按聊天单独指定模型'))),
+
+      // 2. 识图模型
+      h(Card,{title:'2 · 识图模型（图片与长截图理解）',icon:'eye',
+        right:h(Tag,{tone:visionSlot?.enabled?(visionSlot.authMode==='dsh-provider'||visionSlot.keyConfigured?'ok':'warn'):'idle'},
+          !visionSlot?.enabled?'未启用':(visionSlot.authMode==='dsh-provider'?'DSH 供应商直连':(visionSlot.keyConfigured?`本机密钥就绪 ${visionSlot.keyHint||''}`:'缺少密钥')))},
+        vDraft?h('form',{onSubmit:async e=>{
+          e.preventDefault();
+          const payload={
+            enabled:vDraft.enabled,
+            authMode:vDraft.authMode,
+            provider:vDraft.authMode==='dsh-provider'?vDraft.provider:'',
+            model:vDraft.model.trim(),
+            baseUrl:vDraft.baseUrl.trim(),
+            compactChars:Number(vDraft.compactChars),
+            screenshotChars:Number(vDraft.screenshotChars),
+            maxPerTurn:Number(vDraft.maxPerTurn),
+            cacheMinutes:Number(vDraft.cacheMinutes),
+            timeoutMs:Number(vDraft.timeoutMs),
+            ...(vKeyInput.trim()?{apiKey:vKeyInput.trim()}:{}),
+          };
+          await runOp('saveVision',payload,r=>`已保存识图配置${r?.restarted?'（已热重启微信连接）':''}。`);
+        }},
+          h('div',{className:'yuyu-setting-list'},
+            h(SwitchRow,{checked:vDraft.enabled,onChange:v=>setVDraft({...vDraft,enabled:v}),label:'启用识图（自动理解对方发来的图片、表情包与长截图；已接入微信时将同步开启图片采集）'})),
+          h('div',{className:'yuyu-row',style:{marginTop:8,flexWrap:'wrap',gap:10}},
+            h('label',{className:'yuyu-num-field',style:{flex:'1 1 200px'}},
+              h('span',null,'凭据方式'),
+              h('select',{className:'yuyu-input',value:vDraft.authMode,onChange:e=>{
+                const nextMode=e.target.value;
+                const nextModel=nextMode==='dsh-provider'&&!vDraft.provider?'auto':(nextMode!=='dsh-provider'&&vDraft.model==='auto'?'qwen-vl-max-latest':vDraft.model);
+                setVDraft({...vDraft,authMode:nextMode,model:nextModel});
+              }},
+                h('option',{value:'dsh-provider'},'复用 DSH 已配置多模态模型（免填 Key）'),
+                h('option',{value:'local-key'},'独立 OpenAI 兼容接口（本机 0600 密钥）'),
+                visionSlot?.hasLegacyKeyFile?h('option',{value:'file'},'兼容旧 apiKeyFile 文件'):null)),
+            vDraft.authMode==='dsh-provider'
+              ?h('label',{className:'yuyu-num-field',style:{flex:'2 1 260px'}},
+                  h('span',null,'DSH 识图模型'),
+                  h('select',{className:'yuyu-input',
+                    value:routeKey(vDraft.provider,vDraft.model||'auto'),
+                    onChange:e=>{
+                      const r=parseRouteKey(e.target.value);
+                      setVDraft({...vDraft,provider:r.provider,model:r.model});
+                    }},
+                    ...renderModelOptions(routeKey(vDraft.provider,vDraft.model||'auto'),'跟随 DSH 默认多模态模型',{markVision:true})))
+              :h('label',{className:'yuyu-num-field',style:{flex:'1 1 200px'}},
+                  h('span',null,'识图模型名'),
+                  h('input',{className:'yuyu-input',value:vDraft.model,placeholder:'如 qwen-vl-max-latest / gpt-4o-mini',
+                    onChange:e=>setVDraft({...vDraft,model:e.target.value}),maxLength:120}))),
+          vDraft.authMode!=='dsh-provider'?h('div',{className:'yuyu-row',style:{marginTop:8,flexWrap:'wrap',gap:10}},
+            h('label',{className:'yuyu-num-field',style:{flex:'2 1 260px'}},
+              h('span',null,'接口地址 (Base URL)'),
+              h('input',{className:'yuyu-input',value:vDraft.baseUrl,placeholder:'https://dashscope.aliyuncs.com/compatible-mode/v1',
+                onChange:e=>{
+                  const nextUrl=e.target.value;
+                  if(originOfUrl(nextUrl)!==originOfUrl(vDraft.baseUrl))setVKeyInput('');
+                  setVDraft({...vDraft,baseUrl:nextUrl});
+                },maxLength:300})),
+            h('label',{className:'yuyu-num-field',style:{flex:'1 1 220px'}},
+              h('span',null,'本机 API Key'),
+              h('input',{className:'yuyu-input',type:'password',autoComplete:'off',value:vKeyInput,
+                placeholder:(originOfUrl(vDraft.baseUrl)&&originOfUrl(visionSlot?.baseUrl)&&originOfUrl(vDraft.baseUrl)!==originOfUrl(visionSlot?.baseUrl))
+                  ?'接口地址已变更，请填写新供应商 API Key'
+                  :(visionSlot?.keyConfigured?`已保存 ${visionSlot.keyHint||'••••'}（留空不改）`:'粘贴 API Key（仅存本机 0600 文件）'),
+                onChange:e=>setVKeyInput(e.target.value),maxLength:256}))):null,
+          h('div',{className:'yuyu-num-grid',style:{marginTop:8}},
+            h(NumField,{label:'每回合最多',min:1,max:10,value:vDraft.maxPerTurn,onChange:v=>setVDraft({...vDraft,maxPerTurn:v}),unit:'张'}),
+            h(NumField,{label:'缓存',min:0,max:1440,value:vDraft.cacheMinutes,onChange:v=>setVDraft({...vDraft,cacheMinutes:v}),unit:'分钟'}),
+            h(NumField,{label:'截图转写上限',min:200,max:2000,step:50,value:vDraft.screenshotChars,onChange:v=>setVDraft({...vDraft,screenshotChars:v}),unit:'字',width:78})),
+          vTestRes?h('div',{className:vTestRes.ok?'yuyu-banner':'yuyu-alert yuyu-banner',role:'status',style:{marginTop:8,marginBottom:0,background:vTestRes.ok?'rgba(56,142,108,0.1)':undefined}},
+            h(Icon,{name:vTestRes.ok?'check':'alert',size:14}),
+            h('span',null,vTestRes.ok
+              ?`识图连通正常（${vTestRes.ms??0} ms）：${vTestRes.text||'已收到描述'}`
+              :`识图测试未通过（${vTestRes.ms??0} ms）：${visionError(vTestRes.error)||vTestRes.error||'未知错误'}`)):null,
+          h('div',{className:'yuyu-form-footer',style:{marginTop:10}},
+            h('button',{className:'yuyu-btn','data-primary':true,type:'submit',disabled:!!busyOp},
+              h(Icon,{name:'check',size:14}),busyOp==='saveVision'?'保存中…':'保存识图配置'),
+            h('button',{className:'yuyu-btn',type:'button',disabled:!!busyOp,onClick:()=>void runOp('testVision',{
+              enabled:true,authMode:vDraft.authMode,
+              provider:vDraft.authMode==='dsh-provider'?vDraft.provider:'',
+              model:vDraft.model.trim(),baseUrl:vDraft.baseUrl.trim(),
+              ...(vKeyInput.trim()?{apiKey:vKeyInput.trim()}:{}),
+            })},h(Icon,{name:'activity',size:14}),busyOp==='testVision'?'测试中…':'测试连通'),
+            vDraft.authMode==='local-key'&&visionSlot?.keyConfigured
+              ?h('button',{className:'yuyu-btn','data-tone':'danger',type:'button',disabled:!!busyOp,
+                  onClick:()=>void runOp('saveVision',{clearApiKey:true},'已清除本机保存的识图 Key。')},'清除已存 Key')
+              :null)):h('p',{className:'yuyu-muted'},'正在读取识图配置…')),
+
+      // 3. 4 项后台轻任务模型
+      h(Card,{title:'3 · 后台轻任务模型（4 项可一键统一配置）',icon:'cpu',
+        right:h(Tag,{tone:'info'},'推荐选便宜快速的轻量模型')},
+        h('div',{className:'yuyu-subcard',style:{marginBottom:12,display:'flex',flexWrap:'wrap',alignItems:'center',gap:10}},
+          h('strong',{style:{fontSize:13}},'一键套用同一轻量模型到全部 4 项：'),
+          h('select',{className:'yuyu-input','aria-label':'批量轻量模型',style:{flex:'1 1 240px'},value:batchRoute,onChange:e=>setBatchRoute(e.target.value)},
+            ...renderModelOptions(batchRoute,'全部恢复跟随 DSH 默认 (auto)')),
+          h('button',{type:'button',className:'yuyu-btn','data-primary':true,disabled:!!busyOp,onClick:()=>{
+            const parsed=parseRouteKey(batchRoute);
+            const payload=parsed.model==='auto'||!parsed.provider
+              ?{mode:'auto'}:{mode:'custom',provider:parsed.provider,model:parsed.model};
+            void runOp('applyBackgroundAll',payload,r=>{
+              const okList=(r?.applied??[]).join('、')||'无';
+              const skipList=(r?.skipped??[]).map(s=>`${s.task}(${s.reason})`).join('、');
+              return `已批量套用到：${okList}${skipList?`；已跳过：${skipList}`:''}。`;
+            });
+          }},h(Icon,{name:'sparkle',size:13}),busyOp==='applyBackgroundAll'?'套用中…':'一键套用到全部 4 项')),
+        bgDraft?h('div',{style:{display:'flex',flexDirection:'column',gap:10}},
+          ...bgMeta.map(([task,label,needsWechat,desc])=>{
+            const cur=bgDraft[task]??{route:'auto'};
+            const disabledTask=needsWechat&&!hasWechat;
+            const slotInfo=bgSlot?.[task]??{};
+            return h('div',{key:task,className:'yuyu-subcard',style:{display:'flex',flexWrap:'wrap',alignItems:'center',justifyContent:'space-between',gap:8}},
+              h('div',{style:{flex:'1 1 220px',minWidth:180}},
+                h('div',{style:{display:'flex',alignItems:'center',gap:6}},
+                  h('strong',null,label),
+                  disabledTask?h(Tag,{tone:'idle'},'需先接入微信'):h(Tag,{tone:slotInfo.mode==='custom'?'ok':'info'},slotInfo.mode==='custom'?`${slotInfo.provider}/${slotInfo.model}`:'跟随默认')),
+                h('div',{className:'yuyu-muted',style:{fontSize:12,marginTop:2}},desc)),
+              h('div',{style:{display:'flex',flexWrap:'wrap',alignItems:'center',gap:6}},
+                task==='wakeJudge'
+                  ?h('select',{className:'yuyu-input','aria-label':'唤醒判定模式',disabled:disabledTask||!!busyOp,
+                      value:cur.judgeMode??'rules',
+                      onChange:e=>setBgDraft({...bgDraft,wakeJudge:{...cur,judgeMode:e.target.value}})},
+                      h('option',{value:'rules'},'纯规则（零消耗）'),
+                      h('option',{value:'rules+model'},'规则 + 轻模型复判'))
+                  :null,
+                h('select',{className:'yuyu-input','aria-label':label+'模型',disabled:disabledTask||!!busyOp,style:{minWidth:200},
+                  value:cur.route??'auto',
+                  onChange:e=>setBgDraft({...bgDraft,[task]:{...cur,route:e.target.value}})},
+                  ...renderModelOptions(cur.route??'auto','跟随 DSH 默认 (auto)')),
+                h('button',{type:'button',className:'yuyu-btn','data-size':'sm',disabled:disabledTask||!!busyOp,onClick:()=>{
+                  const parsed=parseRouteKey(cur.route);
+                  const payload={
+                    task,
+                    ...(task==='wakeJudge'?{judgeMode:cur.judgeMode??'rules'}:{}),
+                    ...(parsed.model==='auto'||!parsed.provider?{mode:'auto'}:{mode:'custom',provider:parsed.provider,model:parsed.model}),
+                  };
+                  void runOp('saveBackground',payload,`已更新「${label}」模型。`);
+                }},busyOp==='saveBackground'?'保存中…':'保存')));
+          })):h('p',{className:'yuyu-muted'},'正在读取后台任务模型…')),
+
+      // 4. 可选向量模型 & B 站拟稿模型
+      h(Card,{title:'4 · 可选向量召回（Embedding）与 B 站拟稿模型',icon:'memory',
+        right:h(Tag,{tone:'ok'},'可选 · 不配也能正常启动')},
+        h('p',{className:'yuyu-muted',style:{margin:'0 0 10px'}},
+          '向量检索仅用于语义增强召回。未配置或关闭时，羽羽自动使用原生关键词词法召回，完全不影响启动与日常对话。'),
+        embDraft?h('form',{className:'yuyu-subcard',onSubmit:async e=>{
+          e.preventDefault();
+          const cloudModel=embDraft.model.trim();
+          const cloudSpace=embDraft.modelSpace.trim()||(cloudModel?`${cloudModel}@cloud-v1`:'');
+          const localModel=embDraft.localModel.trim();
+          const localSpace=embDraft.localModelSpace.trim()||(localModel?`${localModel}@local-v1`:'');
+          const payload={
+            mode:embDraft.mode,
+            activeProvider:embDraft.activeProvider,
+            ...(embDraft.mode==='cloud'?{
+              provider:embDraft.activeProvider,
+              endpoint:embDraft.endpoint.trim(),
+              model:cloudModel,
+              modelSpace:cloudSpace,
+              ...(embKeyInput.trim()?{apiKey:embKeyInput.trim()}:{}),
+            }:embDraft.mode==='local'?{
+              localEndpoint:embDraft.localEndpoint.trim(),
+              localModel,
+              localModelSpace:localSpace,
+            }:{}),
+            ...(Number.isSafeInteger(embSlot?.configVersion)?{expectedConfigVersion:embSlot.configVersion}:{}),
+          };
+          await runOp('saveEmbedding',payload,'已更新向量召回配置。');
+        }},
+          h('div',{className:'yuyu-row',style:{flexWrap:'wrap',gap:10}},
+            h('label',{className:'yuyu-num-field',style:{flex:'1 1 180px'}},
+              h('span',null,'向量模式'),
+              h('select',{className:'yuyu-input',value:embDraft.mode,onChange:e=>setEmbDraft({...embDraft,mode:e.target.value})},
+                h('option',{value:'disabled'},'关闭（纯词法召回 · 零额外费用）'),
+                h('option',{value:'cloud'},'云端向量（阿里云 / SiliconFlow / 智谱 / OpenAI / 自定义）'),
+                h('option',{value:'local'},'本机向量（Ollama / OpenAI 兼容本地服务）'))),
+            embDraft.mode==='cloud'?h('label',{className:'yuyu-num-field',style:{flex:'1 1 160px'}},
+              h('span',null,'云端供应商'),
+              h('select',{className:'yuyu-input',value:embDraft.activeProvider,onChange:e=>{
+                const nextAp=e.target.value;
+                const pObj=embSlot?.providers?.[nextAp]??{};
+                setEmbKeyInput('');
+                setEmbDraft({...embDraft,activeProvider:nextAp,endpoint:pObj.endpoint??'',model:pObj.model??'',modelSpace:pObj.modelSpace??''});
+              }},
+                h('option',{value:'alibaba'},'阿里云 DashScope'),
+                h('option',{value:'siliconflow'},'硅基流动 SiliconFlow'),
+                h('option',{value:'zhipu'},'智谱 AI'),
+                h('option',{value:'openai'},'OpenAI'),
+                h('option',{value:'custom'},'自定义 OpenAI 兼容'))):null),
+          embDraft.mode==='cloud'?h('div',{className:'yuyu-row',style:{marginTop:8,flexWrap:'wrap',gap:10}},
+            h('label',{className:'yuyu-num-field',style:{flex:'2 1 220px'}},
+              h('span',null,'向量 Endpoint'),
+              h('input',{className:'yuyu-input',value:embDraft.endpoint,placeholder:'https://dashscope.aliyuncs.com/compatible-mode/v1/embeddings',onChange:e=>{
+                const nextEp=e.target.value;
+                if(originOfUrl(nextEp)!==originOfUrl(embDraft.endpoint))setEmbKeyInput('');
+                setEmbDraft({...embDraft,endpoint:nextEp});
+              }})),
+            h('label',{className:'yuyu-num-field',style:{flex:'1 1 140px'}},
+              h('span',null,'向量模型'),
+              h('input',{className:'yuyu-input',value:embDraft.model,placeholder:'text-embedding-v3',onChange:e=>setEmbDraft({...embDraft,model:e.target.value})})),
+            h('label',{className:'yuyu-num-field',style:{flex:'1 1 160px'}},
+              h('span',null,'模型空间名'),
+              h('input',{className:'yuyu-input',value:embDraft.modelSpace,placeholder:'留空自动按模型名生成',onChange:e=>setEmbDraft({...embDraft,modelSpace:e.target.value})})),
+            h('label',{className:'yuyu-num-field',style:{flex:'1 1 180px'}},
+              h('span',null,'API Key'),
+              h('input',{className:'yuyu-input',type:'password',autoComplete:'off',value:embKeyInput,placeholder:embSlot?.providers?.[embDraft.activeProvider]?.hasKey?'已配置（留空不改）':'填入向量 API Key',onChange:e=>setEmbKeyInput(e.target.value)}))):null,
+          embDraft.mode==='local'?h('div',{className:'yuyu-row',style:{marginTop:8,flexWrap:'wrap',gap:10}},
+            h('label',{className:'yuyu-num-field',style:{flex:'2 1 220px'}},
+              h('span',null,'本机 Endpoint'),
+              h('input',{className:'yuyu-input',value:embDraft.localEndpoint,placeholder:'http://127.0.0.1:11434/v1/embeddings',onChange:e=>setEmbDraft({...embDraft,localEndpoint:e.target.value})})),
+            h('label',{className:'yuyu-num-field',style:{flex:'1 1 150px'}},
+              h('span',null,'本机模型名'),
+              h('input',{className:'yuyu-input',value:embDraft.localModel,placeholder:'bge-m3 / nomic-embed-text',onChange:e=>setEmbDraft({...embDraft,localModel:e.target.value})})),
+            h('label',{className:'yuyu-num-field',style:{flex:'1 1 160px'}},
+              h('span',null,'本机空间名'),
+              h('input',{className:'yuyu-input',value:embDraft.localModelSpace,placeholder:'留空自动按模型名生成',onChange:e=>setEmbDraft({...embDraft,localModelSpace:e.target.value})}))):null,
+          h('div',{className:'yuyu-form-footer',style:{marginTop:10}},
+            h('button',{type:'submit',className:'yuyu-btn','data-primary':true,disabled:!!busyOp},
+              h(Icon,{name:'check',size:13}),busyOp==='saveEmbedding'?'保存中…':'保存向量设置'))):null,
+
+        biliSlot?.active
+          ?h('div',{className:'yuyu-subcard',style:{marginTop:12,display:'flex',flexWrap:'wrap',alignItems:'center',justifyContent:'space-between',gap:8}},
+              h('div',null,
+                h('strong',null,'B 站公开拟稿模型'),
+                h('div',{className:'yuyu-muted',style:{fontSize:12}},'仅用于 B 站扩展公开评论与回复拟稿；未单独指定时跟随 DSH 默认模型。')),
+              h('div',{style:{display:'flex',alignItems:'center',gap:6}},
+                h('select',{className:'yuyu-input','aria-label':'B 站拟稿模型',value:biliRoute,onChange:e=>setBiliRoute(e.target.value)},
+                  ...renderModelOptions(biliRoute,'跟随 DSH 默认 (auto)')),
+                h('button',{type:'button',className:'yuyu-btn','data-size':'sm',disabled:!!busyOp,onClick:()=>{
+                  const parsed=parseRouteKey(biliRoute);
+                  const payload=parsed.model==='auto'||!parsed.provider?{mode:'auto'}:{mode:'custom',provider:parsed.provider,model:parsed.model};
+                  void runOp('saveBiliDraft',payload,'已更新 B 站拟稿模型。');
+                }},busyOp==='saveBiliDraft'?'保存中…':'保存')))
+          :h('p',{className:'yuyu-muted',style:{margin:'10px 0 0',fontSize:12}},'B 站内置扩展当前未启用；启用后将在此处显示「B 站拟稿模型」配置项。')));
+  };
+
+  // ================================ 086-wechat-wizard.js ================================
+  // ---------------------------------------------------------------- 分区 6B：微信一键接入向导（Plan C 在线/离线驱动 + 目录/密钥 + 聊天勾选）
+  const WechatWizardPanel=({data,onRefresh})=>{
+    const [status,setStatus]=React.useState(null);
+    const [loading,setLoading]=React.useState(false);
+    const [busyOp,setBusyOp]=React.useState('');
+    const [notice,setNotice]=React.useState('');
+    const [err,setErr]=React.useState('');
+
+    // Step 1: Python & 驱动
+    const [selectedPython,setSelectedPython]=React.useState('');
+    const [offlinePath,setOfflinePath]=React.useState('');
+
+    // Step 2: 微信目录 & keys.json
+    const [customDbRoot,setCustomDbRoot]=React.useState('');
+    const [scanResult,setScanResult]=React.useState(null);
+    const [selectedAccountKey,setSelectedAccountKey]=React.useState('');
+    const [keysPathInput,setKeysPathInput]=React.useState('');
+    const [keysJsonInput,setKeysJsonInput]=React.useState('');
+
+    // Step 3: 聊天发现 & 勾选
+    const [discovered,setDiscovered]=React.useState(null);
+    const [chatFilter,setChatFilter]=React.useState('');
+    const [ownerChatId,setOwnerChatId]=React.useState('');
+    const [selectedPeers,setSelectedPeers]=React.useState({});
+    const [selectedGroups,setSelectedGroups]=React.useState({});
+    const [startNow,setStartNow]=React.useState(true);
+
+    const loadStatus=React.useCallback(async signal=>{
+      setLoading(true);
+      try{
+        const res=await call('wechatWizard',{values:{op:'status'}},signal);
+        if(signal?.aborted)return;
+        setStatus(res);
+        if(res?.pythonPath){
+          const list=Array.isArray(res.pythons)?res.pythons:[];
+          const isReady=p=>Boolean(p&&p.workerCompatible!==false&&p.installed&&p.dbImportable&&p.uiaImportable);
+          setSelectedPython(prev=>{
+            if(!prev)return res.pythonPath;
+            const prevInfo=list.find(p=>p.pythonPath===prev);
+            const nextInfo=list.find(p=>p.pythonPath===res.pythonPath);
+            if((!isReady(prevInfo)&&isReady(nextInfo))||res.installJob?.state==='done')return res.pythonPath;
+            return prev;
+          });
+        }
+      }catch(e){
+        if(!signal?.aborted&&e?.name!=='AbortError')setErr(e?.message||'读取微信向导状态失败');
+      }finally{
+        if(!signal?.aborted)setLoading(false);
+      }
+    },[]);
+
+    React.useEffect(()=>{
+      const ac=new AbortController();
+      loadStatus(ac.signal);
+      return()=>ac.abort();
+    },[]);
+
+    const jobState=status?.installJob?.state??'idle';
+    React.useEffect(()=>{
+      if(jobState!=='running')return;
+      const ac=new AbortController();
+      const timer=setInterval(()=>void loadStatus(ac.signal),1800);
+      return()=>{ac.abort();clearInterval(timer);};
+    },[jobState,loadStatus]);
+
+    const runWizard=async(op,values,onSuccess)=>{
+      setBusyOp(op);setErr('');setNotice('');
+      try{
+        const res=await call('wechatWizard',{values:{op,...values}});
+        if(res?.ok===false){
+          setErr((res.error||'操作未完成')+(res.hint?`（${res.hint}）`:''));
+          return res;
+        }
+        if(onSuccess)onSuccess(res);
+        await loadStatus();
+        return res;
+      }catch(e){
+        setErr(e?.message||'向导操作失败');
+        return null;
+      }finally{
+        setBusyOp('');
+      }
+    };
+
+    const uploadOfflineDriver=async file=>{
+      if(!file)return;
+      setBusyOp('uploadDriver');setErr('');setNotice('');
+      try{
+        if(!/^[\w.+-]+\.(whl|zip)$/i.test(file.name)){
+          throw new Error('文件名需仅含英文数字/._+- 且以 .whl 或 .zip 结尾');
+        }
+        const response=await fetch('/api/yuyu/wizard-upload',{
+          method:'POST',
+          headers:{
+            'content-type':'application/octet-stream',
+            'x-yuyu-management':'1',
+            'x-yuyu-filename':file.name,
+            ...(selectedPython?{'x-yuyu-python-path':encodeURIComponent(selectedPython)}:{}),
+          },
+          body:file,
+        });
+        const value=await response.json();
+        if(!response.ok||value?.ok===false)throw new Error(value?.error||'离线包上传安装失败');
+        setNotice(`已接收离线驱动包 ${file.name}，正在隔离虚拟环境中校验安装…`);
+        await loadStatus();
+      }catch(e){
+        setErr(e?.message||'离线驱动包上传失败');
+      }finally{
+        setBusyOp('');
+      }
+    };
+
+    const importKeysFile=async file=>{
+      if(!file)return;
+      try{
+        const text=await file.text();
+        await runWizard('importKeys',{keysJson:text,...(currentAccount?.accountId?{accountId:currentAccount.accountId}:{})},res=>{
+          setNotice(`已导入 ${res.keyCount} 把本地数据库密钥（已以当前用户专属 0600 权限保存）。`);
+        });
+      }catch(e){
+        setErr(e?.message||'读取本地 keys.json 失败');
+      }
+    };
+
+    const resetDiscovered=()=>{
+      setDiscovered(null);
+      setOwnerChatId('');
+      setSelectedPeers({});
+      setSelectedGroups({});
+    };
+    const selectAccount=nextKey=>{
+      if(nextKey!==selectedAccountKey)resetDiscovered();
+      setSelectedAccountKey(nextKey);
+    };
+
+    const accounts=Array.isArray(scanResult?.accounts)?scanResult.accounts:[];
+    const currentAccount=accounts.find(a=>`${a.dbRoot}::${a.accountDirectory}`===selectedAccountKey)??accounts[0]??null;
+    const driver=status?.driver??{installed:false};
+    const driverReady=Boolean(driver.installed&&driver.dbImportable&&driver.uiaImportable&&driver.workerCompatible!==false);
+    const pythons=Array.isArray(status?.pythons)?status.pythons:[];
+    const installJob=status?.installJob??{state:'idle',logs:[]};
+
+    const filterText=chatFilter.trim().toLowerCase();
+    const privList=(discovered?.privateChats??[]).filter(c=>!filterText||(c.name||'').toLowerCase().includes(filterText)||(c.chatId||'').toLowerCase().includes(filterText));
+    const grpList=(discovered?.groups??[]).filter(g=>!filterText||(g.name||'').toLowerCase().includes(filterText)||(g.chatId||'').toLowerCase().includes(filterText));
+
+    const togglePeer=chatId=>{
+      setSelectedPeers(prev=>{
+        const nextChecked=!prev[chatId];
+        if(!nextChecked&&chatId===ownerChatId)setOwnerChatId('');
+        return {...prev,[chatId]:nextChecked};
+      });
+    };
+    const toggleGroup=chatId=>setSelectedGroups(prev=>({...prev,[chatId]:!prev[chatId]}));
+    const pickOwner=chatId=>{
+      setOwnerChatId(chatId);
+      setSelectedPeers(prev=>({...prev,[chatId]:true}));
+    };
+
+    return h('div',{id:'yuyu-sec-wechat-wizard',style:{display:'flex',flexDirection:'column',gap:14}},
+      h(Card,{title:'微信一键接入向导（3 步零命令行）',icon:'wechat',
+        right:h('div',{className:'yuyu-row'},
+          h(Tag,{tone:status?.hasConfig?'ok':'info'},status?.hasConfig?`已配置 · ${runtimeStates[status.bridgeState]??status.bridgeState}`:'尚未接入微信'),
+          h('button',{type:'button',className:'yuyu-btn','data-size':'sm',disabled:loading||!!busyOp,onClick:()=>void loadStatus()},
+            h(Icon,{name:'refresh',size:13}),loading?'检测中…':'重新检测'))},
+        h('p',{className:'yuyu-muted',style:{margin:0}},
+          '不用接微信也能直接在 DSH 中与「羽羽（日常聊天）」对话并使用原生记忆；如需让羽羽在微信中零焦点回复消息，按下面 3 步完成配置即可。'),
+        notice?h('div',{className:'yuyu-banner',role:'status',style:{marginTop:10,marginBottom:0,background:'rgba(56,142,108,0.1)',borderColor:'rgba(56,142,108,0.35)'}},
+          h(Icon,{name:'check',size:14}),h('span',null,notice)):null,
+        err?h('div',{className:'yuyu-alert yuyu-banner',role:'alert',style:{marginTop:10,marginBottom:0}},
+          h(Icon,{name:'alert',size:14}),h('span',null,err)):null),
+
+      // Step 1 · Python 与驱动安装
+      h(Card,{title:'第 1 步 · 准备 Python 环境与开源微信驱动',icon:'download',
+        right:h(Tag,{tone:driverReady?'ok':(installJob.state==='running'?'info':'warn')},
+          driverReady?`驱动就绪 v${driver.version||''}`:(installJob.state==='running'?'正在安装…':'待安装驱动'))},
+        h('p',{className:'yuyu-muted',style:{margin:'0 0 10px'}},
+          '驱动使用开源依赖 wechatauto-replica（Apache-2.0，不随插件本体打包），自动复用 DSH 内置 Python 3.12 并在 ~/.dsh/yuyu-v3/venv 隔离安装，不污染系统环境。'),
+        h('div',{className:'yuyu-row',style:{flexWrap:'wrap',gap:10,marginBottom:10}},
+          h('label',{className:'yuyu-num-field',style:{flex:'1 1 300px'}},
+            h('span',null,'Python 解释器'),
+            h('select',{className:'yuyu-input',value:selectedPython,onChange:e=>setSelectedPython(e.target.value)},
+              pythons.length===0?h('option',{value:''},'未检测到本机 Python 3.12'):null,
+              ...pythons.map(p=>h('option',{key:p.pythonPath,value:p.pythonPath},
+                `${p.pythonVersion||'?'} · ${p.installed?`已装驱动 v${p.version}`:'未装驱动'}${p.workerCompatible===false?'（版本不兼容）':''} — ${p.pythonPath}`))))),
+        h('div',{className:'yuyu-row',style:{flexWrap:'wrap',gap:8}},
+          h('button',{type:'button',className:'yuyu-btn','data-primary':!driverReady,disabled:!!busyOp||installJob.state==='running',
+            onClick:()=>void runWizard('installDriver',{mode:'online',...(selectedPython?{pythonPath:selectedPython}:{})},()=>setNotice('已开始在线安装驱动（国内镜像优先）…'))},
+            h(Icon,{name:'download',size:14}),installJob.state==='running'?'正在安装…':(driverReady?'重新安装 / 修复驱动':'在线一键安装驱动（国内镜像优先）')),
+          driverReady?h('button',{type:'button',className:'yuyu-btn',disabled:!!busyOp||installJob.state==='running',
+            onClick:()=>void runWizard('installDriver',{mode:'online',upgrade:true,...(selectedPython?{pythonPath:selectedPython}:{})},()=>setNotice('已开始检查并更新驱动…'))},
+            h(Icon,{name:'refresh',size:13}),'一键检查更新'):null),
+        h('div',{className:'yuyu-subcard',style:{marginTop:10}},
+          h('strong',{style:{fontSize:13}},'或：离线一键导入本地驱动包（.whl / .zip）'),
+          h('div',{className:'yuyu-row',style:{marginTop:8,flexWrap:'wrap',gap:8}},
+            h('label',{className:'yuyu-btn','data-size':'sm',style:{cursor:'pointer'}},
+              h(Icon,{name:'download',size:13}),busyOp==='uploadDriver'?'上传中…':'选择 .whl / .zip 文件上传安装',
+              h('input',{type:'file',accept:'.whl,.zip',style:{display:'none'},disabled:!!busyOp||installJob.state==='running',
+                onChange:e=>{const f=e.target.files?.[0];e.target.value='';void uploadOfflineDriver(f);}})),
+            h('input',{className:'yuyu-input',style:{flex:'1 1 240px'},placeholder:'或填写本机 .whl / .zip 完整路径',value:offlinePath,onChange:e=>setOfflinePath(e.target.value)}),
+            h('button',{type:'button',className:'yuyu-btn','data-size':'sm',disabled:!offlinePath.trim()||!!busyOp||installJob.state==='running',
+              onClick:()=>void runWizard('installDriver',{mode:'offline',filePath:offlinePath.trim(),...(selectedPython?{pythonPath:selectedPython}:{})},()=>setNotice('已开始从本机路径离线安装驱动…'))},
+              '离线路径安装'))),
+        installJob.state!=='idle'?h('div',{className:'yuyu-subcard',style:{marginTop:10}},
+          h('div',{className:'yuyu-row',style:{justifyContent:'space-between'}},
+            h('strong',null,'安装进度：',installJob.step||installJob.state),
+            h(Tag,{tone:installJob.state==='done'?'ok':(installJob.state==='error'?'err':'info')},installJob.state)),
+          installJob.error?h('p',{style:{color:'var(--yuyu-err)',margin:'6px 0 0',fontSize:12}},installJob.error):null,
+          Array.isArray(installJob.logs)&&installJob.logs.length
+            ?h('p',{className:'yuyu-muted',style:{margin:'6px 0 0',fontSize:12}},installJob.logs.slice(-4).join(' → ')):null):null),
+
+      // Step 2 · 扫描微信目录 & 一键自动连接（或手动导入 keys.json）
+      h(Card,{title:'第 2 步 · 扫描微信账号并一键连接（自动获取密钥）',icon:'shield',
+        right:h(Tag,{tone:status?.hasKeys?'ok':'warn'},status?.hasKeys?'微信密钥已就绪':'待连接微信')},
+        h('div',{className:'yuyu-row',style:{flexWrap:'wrap',gap:8,marginBottom:10}},
+          h('button',{type:'button',className:'yuyu-btn','data-primary':driverReady&&!scanResult,disabled:!!busyOp,
+            onClick:()=>void runWizard('scanWechat',{...(selectedPython?{pythonPath:selectedPython}:{}),...(customDbRoot.trim()?{dbRoot:customDbRoot.trim()}:{})},res=>{
+              setScanResult(res);
+              resetDiscovered();
+              if(res.accounts?.length){
+                const first=res.accounts[0];
+                setSelectedAccountKey(`${first.dbRoot}::${first.accountDirectory}`);
+                setNotice(`发现 ${res.accounts.length} 个本地微信账号目录，请点下方「一键自动连接已登录微信」。`);
+              }else{
+                setSelectedAccountKey('');
+                setNotice('未在默认路径找到 xwechat_files，可在右侧手动填入微信数据根目录后重试。');
+              }
+            })},h(Icon,{name:'search',size:14}),busyOp==='scanWechat'?'扫描中…':'自动扫描本机微信目录'),
+          h('input',{className:'yuyu-input',style:{flex:'1 1 240px'},placeholder:'可选：自定义 xwechat_files 路径（留空自动探测）',value:customDbRoot,onChange:e=>setCustomDbRoot(e.target.value)})),
+        accounts.length>0?h('div',{style:{display:'flex',flexDirection:'column',gap:6,marginBottom:10}},
+          ...accounts.map(acc=>{
+            const k=`${acc.dbRoot}::${acc.accountDirectory}`;
+            const checked=currentAccount&&`${currentAccount.dbRoot}::${currentAccount.accountDirectory}`===k;
+            return h('label',{key:k,className:'yuyu-subcard',style:{display:'flex',alignItems:'center',gap:8,cursor:'pointer'}},
+              h('input',{type:'radio',name:'yuyu-wx-acc',checked:!!checked,onChange:()=>selectAccount(k)}),
+              h('div',{style:{minWidth:0}},
+                h('strong',null,acc.accountId),' ',
+                acc.isActive?h(Tag,{tone:'ok'},'当前已登录'):null,
+                acc.isActive?' ':null,
+                h(Tag,{tone:acc.hasMessageDb?'ok':'warn'},acc.hasMessageDb?'含消息库':'未见消息库'),
+                h('div',{className:'yuyu-muted',style:{fontSize:12,overflowWrap:'anywhere'}},`${acc.dbRoot}\\${acc.accountDirectory}`)));
+          })):null,
+        h('div',{className:'yuyu-subcard'},
+          h('div',{className:'yuyu-row',style:{justifyContent:'space-between',flexWrap:'wrap',gap:6}},
+            h('strong',{style:{fontSize:13}},'自动读取当前已登录微信的本地数据库密钥'),
+            status?.hasKeys?h(Tag,{tone:'ok'},`已就绪：${status.keysFile}`):null),
+          h('p',{className:'yuyu-muted',style:{margin:'4px 0 10px',fontSize:12}},
+            '与鲸鲸相同，直接调用第 1 步安装的 wechatauto-replica 从本机已登录微信自动读取并校验数据库密钥（首次约 10~25 秒，优先复用已有缓存），并以仅当前用户可读（0600）权限保存；日常后台运行仅只读该绑定密钥，不会静默串号。'),
+          h('div',{className:'yuyu-row',style:{flexWrap:'wrap',gap:8}},
+            h('button',{type:'button',className:'yuyu-btn','data-primary':driverReady&&!!currentAccount&&!status?.hasKeys,
+              disabled:!driverReady||!currentAccount||!!busyOp,
+              onClick:()=>void runWizard('extractKeys',{
+                ...(selectedPython?{pythonPath:selectedPython}:{}),
+                dbRoot:currentAccount.dbRoot,
+                accountDirectory:currentAccount.accountDirectory,
+              },res=>{
+                if(res?.accountDirectory&&currentAccount?.dbRoot){
+                  const nextKey=`${currentAccount.dbRoot}::${res.accountDirectory}`;
+                  if(nextKey!==selectedAccountKey||res?.switchedAccount)resetDiscovered();
+                  setSelectedAccountKey(nextKey);
+                }
+                if(res?.switchedAccount&&res?.accountId){
+                  setNotice(`检测到当前微信实际登录的是 ${res.accountId}，已自动切换到该账号并保存 ${res.keyCount} 把密钥（0600 专属权限），现在可以直接进入第 3 步！`);
+                }else{
+                  setNotice(`已自动读取并保存 ${res.keyCount} 把本地微信数据库密钥（0600 专属权限），可以进入第 3 步读取聊天列表！`);
+                }
+              })},
+              h(Icon,{name:'shield',size:14}),
+              busyOp==='extractKeys'?'正在读取微信密钥（约 10~25 秒）…':(status?.hasKeys?'重新自动读取微信密钥':'一键自动连接已登录微信（自动读取密钥）')),
+            !driverReady?h('span',{className:'yuyu-muted',style:{fontSize:12}},'请先完成第 1 步安装驱动'):(!currentAccount?h('span',{className:'yuyu-muted',style:{fontSize:12}},'请先点击上方「自动扫描本机微信目录」'):null)),
+          h('details',{style:{marginTop:10}},
+            h('summary',{className:'yuyu-muted',style:{cursor:'pointer',fontSize:12}},'高级选项：手动导入已有 keys.json（文件 / 路径 / 粘贴 JSON）'),
+            h('div',{className:'yuyu-row',style:{flexWrap:'wrap',gap:8,marginTop:8}},
+              h('label',{className:'yuyu-btn','data-size':'sm',style:{cursor:'pointer'}},
+                h(Icon,{name:'download',size:13}),'选择本地 keys.json 文件导入',
+                h('input',{type:'file',accept:'.json',style:{display:'none'},disabled:!!busyOp,
+                  onChange:e=>{const f=e.target.files?.[0];e.target.value='';void importKeysFile(f);}})),
+              h('input',{className:'yuyu-input',style:{flex:'1 1 220px'},placeholder:'或填写本机 keys.json 完整路径',value:keysPathInput,onChange:e=>setKeysPathInput(e.target.value)}),
+              h('button',{type:'button',className:'yuyu-btn','data-size':'sm',disabled:!keysPathInput.trim()||!!busyOp,
+                onClick:()=>void runWizard('importKeys',{sourcePath:keysPathInput.trim(),...(currentAccount?.accountId?{accountId:currentAccount.accountId}:{})},res=>{
+                  setKeysPathInput('');
+                  setNotice(`已从本机路径导入 ${res.keyCount} 把密钥。`);
+                })},'路径导入')),
+            h('div',{className:'yuyu-row',style:{marginTop:8,flexWrap:'wrap',gap:8,alignItems:'flex-start'}},
+              h('textarea',{className:'yuyu-input',rows:2,style:{flex:'1 1 260px',fontFamily:'monospace',fontSize:12},
+                placeholder:'或直接粘贴 keys.json 内容（保存后自动清空输入框）',value:keysJsonInput,onChange:e=>setKeysJsonInput(e.target.value)}),
+              h('button',{type:'button',className:'yuyu-btn','data-size':'sm',disabled:!keysJsonInput.trim()||!!busyOp,
+                onClick:()=>void runWizard('importKeys',{keysJson:keysJsonInput,...(currentAccount?.accountId?{accountId:currentAccount.accountId}:{})},res=>{
+                  setKeysJsonInput('');
+                  setNotice(`已导入 ${res.keyCount} 把密钥（0600 落盘）。`);
+                })},'粘贴导入'))))),
+
+      // Step 3 · 勾选主人与授权聊天 → 保存启动
+      h(Card,{title:'第 3 步 · 勾选主人与授权聊天，保存并启动零焦点桥接',icon:'sessions',
+        right:discovered?h(Tag,{tone:'ok'},`私聊 ${discovered.privateChats?.length??0} · 群聊 ${discovered.groups?.length??0}`):null},
+        h('div',{className:'yuyu-row',style:{flexWrap:'wrap',gap:8,marginBottom:10}},
+          h('button',{type:'button',className:'yuyu-btn','data-primary':driverReady&&status?.hasKeys&&!discovered,
+            disabled:!currentAccount||!status?.hasKeys||!!busyOp,
+            onClick:()=>void runWizard('discoverChats',{
+              ...(selectedPython?{pythonPath:selectedPython}:{}),
+              dbRoot:currentAccount.dbRoot,
+              accountDirectory:currentAccount.accountDirectory,
+              accountId:currentAccount.accountId,
+            },res=>{
+              setDiscovered(res);
+              setNotice(`已读取 ${res.privateChats?.length??0} 个私聊与 ${res.groups?.length??0} 个群聊（仅聊天身份，不含正文）。`);
+            })},h(Icon,{name:'sessions',size:14}),busyOp==='discoverChats'?'读取中…':'读取微信聊天与群列表'),
+          !currentAccount?h('span',{className:'yuyu-muted',style:{fontSize:12}},'请先完成第 2 步扫描微信账号并导入 keys.json'):null),
+        discovered?h('div',null,
+          h('input',{className:'yuyu-input',style:{width:'100%',marginBottom:10},placeholder:'搜索联系人或群聊名…',value:chatFilter,onChange:e=>setChatFilter(e.target.value)}),
+          h('div',{className:'yuyu-grid-2',style:{gap:12}},
+            h('div',{className:'yuyu-subcard'},
+              h('strong',{style:{fontSize:13}},`私聊对象（勾选授权，单选「主人」${ownerTitleOf(data)!=='主人'?` · 对话称呼：${ownerTitleOf(data)||'按备注'}`:''}）`),
+              h('div',{style:{maxHeight:220,overflowY:'auto',marginTop:8,display:'flex',flexDirection:'column',gap:6}},
+                privList.length===0?h('span',{className:'yuyu-muted',style:{fontSize:12}},'无匹配私聊'):null,
+                ...privList.slice(0,80).map(c=>h('div',{key:c.chatId,style:{display:'flex',alignItems:'center',justifyContent:'space-between',gap:6,fontSize:12.5}},
+                  h('label',{style:{display:'flex',alignItems:'center',gap:6,cursor:'pointer',minWidth:0}},
+                    h('input',{type:'checkbox',checked:!!selectedPeers[c.chatId],onChange:()=>togglePeer(c.chatId)}),
+                    h('span',{style:{overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}},c.name||c.chatId)),
+                  h('button',{type:'button',className:'yuyu-btn','data-size':'sm','data-primary':ownerChatId===c.chatId,
+                    onClick:()=>pickOwner(c.chatId)},ownerChatId===c.chatId?'★ 主人':'设为主人'))))),
+            h('div',{className:'yuyu-subcard'},
+              h('strong',{style:{fontSize:13}},'授权群聊（勾选允许监听/接话的群）'),
+              h('div',{style:{maxHeight:220,overflowY:'auto',marginTop:8,display:'flex',flexDirection:'column',gap:6}},
+                grpList.length===0?h('span',{className:'yuyu-muted',style:{fontSize:12}},'无匹配群聊'):null,
+                ...grpList.slice(0,80).map(g=>h('label',{key:g.chatId,style:{display:'flex',alignItems:'center',gap:6,cursor:'pointer',fontSize:12.5}},
+                  h('input',{type:'checkbox',checked:!!selectedGroups[g.chatId],onChange:()=>toggleGroup(g.chatId)}),
+                  h('span',{style:{overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}},
+                    `${g.name||g.chatId}${g.memberCount?`（${g.memberCount}人）`:''}`)))))),
+          h('div',{className:'yuyu-setting-list',style:{marginTop:10}},
+            h(SwitchRow,{checked:startNow,onChange:setStartNow,label:'保存后立即启动微信零焦点桥接'})),
+          h('div',{className:'yuyu-form-footer',style:{marginTop:10}},
+            h('button',{type:'button',className:'yuyu-btn','data-primary':true,disabled:!!busyOp,onClick:()=>{
+              const peers=(discovered.privateChats??[])
+                .filter(c=>selectedPeers[c.chatId]||c.chatId===ownerChatId)
+                .map(c=>({chatId:c.chatId,name:c.name||c.chatId,isMaster:c.chatId===ownerChatId}));
+              const groups=(discovered.groups??[])
+                .filter(g=>selectedGroups[g.chatId])
+                .map(g=>({chatId:g.chatId,name:g.name||g.chatId}));
+              if(!peers.length&&!groups.length){setErr('请至少勾选一个私聊或群聊');return;}
+              const ownerObj=peers.find(p=>p.isMaster);
+              void runWizard('applyConfig',{
+                ...(selectedPython?{pythonPath:selectedPython}:{}),
+                dbRoot:currentAccount.dbRoot,
+                accountDirectory:currentAccount.accountDirectory,
+                accountId:currentAccount.accountId,
+                ownerChatId:ownerObj?.chatId,
+                ownerName:ownerObj?.name,
+                selectedPeers:peers,
+                selectedGroups:groups,
+                startNow,
+              },async res=>{
+                const st=res?.bridgeState??'';
+                if(!res?.started){
+                  setNotice('已保存 bridge.local.json（已保存为暂停状态）。');
+                }else if(st==='ready'){
+                  setNotice('已保存 bridge.local.json，微信零焦点桥接已就绪！');
+                }else if(st==='starting'||st==='connecting'){
+                  setNotice('已保存 bridge.local.json，微信零焦点桥接正在后台启动中（请到「总览」页观察就绪状态）。');
+                }else{
+                  setErr(`配置已保存，但桥接当前状态为「${runtimeStates[st]??(st||'未就绪')}」，请到「总览」页查看诊断详情。`);
+                }
+                await onRefresh?.();
+              });
+            }},h(Icon,{name:'check',size:14}),busyOp==='applyConfig'?'保存并启动中…':'保存配置并启动微信桥接'))):null));
+  };
+
   // ================================ 09-settings.js ================================
   // ---------------------------------------------------------------- 分区 6：设置（左侧 5 大类导航 + 完整配置项）
   const NaturalChatCard=({data:d,busy:cardBusy,onSave})=>{
@@ -5541,11 +6314,12 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
       if(baseVerRef.current===null&&Number.isSafeInteger(d?.configVersion))baseVerRef.current=d.configVersion;
       setDraft({...form,...next});
     };
+    const showDesktop=hasCoopanionExt(d);
     const waitingOwnerUnified=!form.ownerUnified&&form.ownerRecentBridge;
     const fallbackScopes=()=>{
       const bridgeSet=new Set(bridgeChatsList);
       const bridgeModeLabel=form.trustedRecentBridgeMode==='overlap-only'?'保守模式（仅关键词重叠）':'自然模式（方案B）';
-      const list=[{
+      const list=showDesktop?[{
         kind:'desktop',
         label:'桌宠（Coopanion）',
         longTerm:form.ownerUnified?'主人非敏感长期记忆 + 跨端互通':'仅桌宠本端记忆',
@@ -5554,7 +6328,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
           :'未开启',
         recentBridgeState:form.ownerRecentBridge?(form.ownerUnified?'active':'waiting'):'off',
         rule:form.ownerUnified?'主人域全通':'主人域全通（已关闭）',
-      }];
+      }]:[];
       for(const p of d?.peers??[]){
         if(!p?.chatId)continue;
         if(p.isMaster){
@@ -5587,7 +6361,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
       return{hiddenOrdinaryCount:0,items:list};
     };
     const effective=sharing.effectiveScopes??fallbackScopes();
-    const scopeRows=Array.isArray(effective?.items)?effective.items:[];
+    const scopeRows=(Array.isArray(effective?.items)?effective.items:[]).filter(it=>showDesktop||it?.kind!=='desktop');
     return h(Card,{title:'跨端统一记忆',icon:'shield'},
       h('form',{onSubmit:async e=>{
         e.preventDefault();
@@ -5601,7 +6375,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
         if(ok){baseVerRef.current=null;setDraft(null);}
       }},
         h('div',{className:'yuyu-setting-list'},
-          h(SwitchRow,{checked:form.ownerUnified,onChange:v=>patchDraft({ownerUnified:v}),label:'主人域全通（桌宠 ↔ 微信主人私聊 ↔ 群经历自动互通）'}),
+          h(SwitchRow,{checked:form.ownerUnified,onChange:v=>patchDraft({ownerUnified:v}),label:showDesktop?'主人域全通（桌宠 ↔ 微信主人私聊 ↔ 群经历自动互通）':'主人域全通（微信主人私聊 ↔ 群经历自动互通）'}),
           h(SwitchRow,{checked:form.ownerRecentBridge,onChange:v=>patchDraft({ownerRecentBridge:v}),
             label:'跨端近期动态桥接（自然接上另一端刚聊过的话题）',
             hint:waitingOwnerUnified?'等待开启主人域全通：已保留以下时间与条数，但暂不实际注入':null}),
@@ -5621,7 +6395,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
               h(Tag,{tone:'warn'},'等待开启主人域全通'),
               h('span',{className:'yuyu-muted'},'近期桥接的时间（',form.ownerRecentHours,' 小时）和条数（',form.ownerRecentItems,' 条）已保留，打开「主人域全通」后自动生效。'))
           :null,
-        h('p',{className:'yuyu-muted',style:{margin:'8px 0 0'}},'仅对已绑定主人的桌宠与私聊生效；标为保密、密码口令与已撤回消息始终硬拦截。已信任会话（',trustedList.length,'）：',trustedNames.length?trustedNames.join('、'):'无','；其中开启主人在场近期桥接（',bridgeChatsList.length,' 群）：',bridgeNames.length?bridgeNames.join('、'):'无','。'),
+        h('p',{className:'yuyu-muted',style:{margin:'8px 0 0'}},showDesktop?'仅对已绑定主人的桌宠与私聊生效；标为保密、密码口令与已撤回消息始终硬拦截。已信任会话（':'仅对已绑定主人的私聊生效；标为保密、密码口令与已撤回消息始终硬拦截。已信任会话（',trustedList.length,'）：',trustedNames.length?trustedNames.join('、'):'无','；其中开启主人在场近期桥接（',bridgeChatsList.length,' 群）：',bridgeNames.length?bridgeNames.join('、'):'无','。'),
         !form.ownerUnified&&trustedList.length>0
           ?h('p',{className:'yuyu-warn yuyu-banner',style:{marginTop:8,marginBottom:0}},h(Icon,{name:'info',size:15}),'提示：虽然当前关闭了「主人域全通」，上面列出的已信任会话仍可读取主人非敏感长期记忆；如需彻底隔离，请到「会话与提醒」页逐个关闭。')
           :null,
@@ -5774,20 +6548,25 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
       });
     },[rotation?.enabled,rotation?.maxTurns,rotation?.maxChars,rotation?.summaryEvery]);
 
-    const [catRaw,setCat]=React.useState('chat');
-    const cat=['chat','memory','hardware','media','system'].includes(catRaw)?catRaw:'chat';
+    const [catRaw,setCat]=React.useState('models');
+    const cat=['models','wechat-wizard','chat','memory','hardware','media','system'].includes(catRaw)?catRaw:'models';
 
     const jump=id=>{try{document.getElementById(id)?.scrollIntoView?.({behavior:'smooth',block:'start'});}catch{}};
+    const jumpSection=id=>{
+      if(id==='yuyu-sec-model-center')setCat('models');
+      else if(id==='yuyu-sec-wechat-wizard')setCat('wechat-wizard');
+      else if(id==='yuyu-sec-low-power')setCat('hardware');
+      else if(id==='yuyu-sec-gate')setCat('chat');
+      else if(id==='yuyu-sec-memory')setCat('memory');
+      else if(id==='yuyu-sec-vision'||id==='yuyu-sec-public-read')setCat('media');
+      else if(id==='yuyu-sec-system')setCat('system');
+      setTimeout(()=>jump(id),30);
+    };
     React.useEffect(()=>{
       const pending=props.pendingSectionRef?.current;
       if(pending){
         props.pendingSectionRef.current='';
-        if(pending==='yuyu-sec-low-power'||pending==='yuyu-sec-local-llm')setCat('hardware');
-        else if(pending==='yuyu-sec-gate')setCat('chat');
-        else if(pending==='yuyu-sec-memory')setCat('memory');
-        else if(pending==='yuyu-sec-vision'||pending==='yuyu-sec-public-read')setCat('media');
-        else if(pending==='yuyu-sec-system')setCat('system');
-        setTimeout(()=>jump(pending),30);
+        jumpSection(pending);
       }
     },[props.pendingSectionRef]);
 
@@ -6029,19 +6808,25 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
       :null;
 
     const categories=[
+      ['models','模型中心','sparkle'],
+      ['wechat-wizard','微信一键接入','wechat'],
       ['chat','对话与群聊','wechat'],
       ['memory','记忆与上下文','shield'],
-      ['hardware','本地模型与低功耗','moon'],
+      ['hardware','低功耗与显示','moon'],
       ['media','识图与联网','eye'],
       ['system','诊断与备份','activity'],
     ];
 
-    // 5 个分类面板保持挂载并用 data-active 切换可见性，保护未保存草稿与跨卡 configVersion 冲突校验
+    // 7 个分类面板保持挂载并用 data-active 切换可见性，保护未保存草稿与跨卡 configVersion 冲突校验
     return h('div',{className:'yuyu-pane yuyu-settings-layout'},
       h('nav',{className:'yuyu-settings-rail','aria-label':'设置分类导航'},
         ...categories.map(([id,label,iconName])=>h('button',{key:id,type:'button',className:'yuyu-rail-btn','aria-current':cat===id?'true':undefined,onClick:()=>setCat(id)},
           h(Icon,{name:iconName,size:15}),label))),
       h('div',{style:{minWidth:0}},
+        h('div',{className:'yuyu-set-pane','data-active':cat==='models'?'true':'false'},
+          h(ModelCenterPanel,{data,onOpenSessions:props.onOpenSessions,onJumpSection:jumpSection,onRefresh:props.onRefresh})),
+        h('div',{className:'yuyu-set-pane','data-active':cat==='wechat-wizard'?'true':'false'},
+          h(WechatWizardPanel,{data,onRefresh:props.onRefresh})),
         h('div',{className:'yuyu-set-pane','data-active':cat==='chat'?'true':'false',id:'yuyu-sec-gate'},
           h(Card,{title:'群聊接话',icon:'wechat'},gateForm),
           h(NaturalChatCard,{data,busy:props.busy,onSave:props.onSaveNaturalChat}),
@@ -6057,12 +6842,10 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
           h(Card,{title:'跨会话',icon:'users'},crossForm)),
         h('div',{className:'yuyu-set-pane','data-active':cat==='hardware'?'true':'false'},
           h('div',{id:'yuyu-sec-low-power'},
-            h(LowPowerSettingsCard,{data,busy:props.lowPowerBusy,onLowPowerAction:props.onLowPowerAction,onSaveLowPower:props.onSaveLowPower})),
-          h('div',{id:'yuyu-sec-local-llm'},
-            h(LocalLlmSettingsCard,{data,busy:props.localLlmBusy,onLocalLlmAction:props.onLocalLlmAction,onSaveLocalLlm:props.onSaveLocalLlm}))),
+            h(LowPowerSettingsCard,{data,busy:props.lowPowerBusy,onLowPowerAction:props.onLowPowerAction,onSaveLowPower:props.onSaveLowPower}))),
         h('div',{className:'yuyu-set-pane','data-active':cat==='media'?'true':'false'},
           h('div',{id:'yuyu-sec-vision'},
-            h(Card,{title:'识图',icon:'eye'},visionStats,visionForm)),
+            h(Card,{title:'识图',icon:'eye',right:h('button',{type:'button',className:'yuyu-btn','data-size':'sm',onClick:()=>jumpSection('yuyu-sec-model-center')},'在模型中心配置密钥与连通测试 →')},visionStats,visionForm)),
           h('div',{id:'yuyu-sec-public-read'},
             h(PublicReadCard,{capability:'webSearch',data,busy:props.publicReadBusy,onSaveCapability:props.onSaveCapability}))),
         h('div',{className:'yuyu-set-pane','data-active':cat==='system'?'true':'false',id:'yuyu-sec-system'},
@@ -6099,8 +6882,12 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
       pendingSettingsSection.current='yuyu-sec-low-power';
       setTab('settings');
     },[]);
-    const openLocalLlmSettings=React.useCallback(()=>{
-      pendingSettingsSection.current='yuyu-sec-local-llm';
+    const openModelCenter=React.useCallback(()=>{
+      pendingSettingsSection.current='yuyu-sec-model-center';
+      setTab('settings');
+    },[]);
+    const openWechatWizard=React.useCallback(()=>{
+      pendingSettingsSection.current='yuyu-sec-wechat-wizard';
       setTab('settings');
     },[]);
     const searchSeq=React.useRef(0);
@@ -6300,17 +7087,6 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
       finally{setBusy('');}
     };
     const saveLowPower=async (values,expectedVersion)=>saveSettings('lowPowerConfig',{lowPower:values},expectedVersion);
-    const localLlmAction=async(op,values={})=>{
-      setBusy('localLlm');setActionError('');
-      try{
-        const next=await call('localLlm',{values:{op,...values}});
-        setData(current=>current?{...current,localLlm:next}:current);
-        await refresh();
-        return next;
-      }catch(error){setActionError(error.message);return null;}
-      finally{setBusy('');}
-    };
-    const saveLocalLlm=async (values,expectedVersion)=>saveSettings('localLlmConfig',{localLlm:values},expectedVersion);
 
     const extItems=Array.isArray(data?.extensions?.items)?data.extensions.items:null;
     const biliExtItem=extItems?extItems.find(it=>it&&it.id==='bilibili'):null;
@@ -6323,7 +7099,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
       ['overview','总览','overview'],
       ['sessions','会话与提醒','sessions'],
       ['memory','记忆','memory'],
-      ['journal','羽羽','feather'],
+      ['journal',botNameOf(data),'feather'],
       ...(showBiliTab?[['bili','B 站','bili']]:[]),
       ...dynamicNavTabs.map(nt=>[nt.id,nt.label||nt.id,ICON_PATHS[nt.icon]?nt.icon:'puzzle']),
       ['extensions','扩展中心','puzzle'],
@@ -6376,11 +7152,6 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
       else if(lp?.blackoutRunning)void lowPowerAction('stopBlackout');
       else void lowPowerAction('enable');
     };
-    const onLocalLlmToggle=()=>{
-      const llm=data?.localLlm;
-      if(llm?.running&&!llm?.managed){openLocalLlmSettings();return;}
-      void localLlmAction(llm?.running?'stop':'start');
-    };
     const openGallery=React.useCallback(view=>setGalleryTab(view||'sheet'),[]);
 
     const openSettings=React.useCallback(()=>setTab('settings'),[]);
@@ -6402,13 +7173,13 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
 
     let body=null;
     if(activeTab==='overview'){
-      body=h(Overview,{data,onAction:control,busy:['pause','resume','pauseDesktop','resumeDesktop'].includes(busy),lowPowerBusy:busy,onLowPowerAction:lowPowerAction,onOpenLowPowerSettings:openLowPowerSettings,localLlmBusy:busy,onLocalLlmAction:localLlmAction,onSaveLocalLlm:saveLocalLlm,onOpenLocalLlmSettings:openLocalLlmSettings,onOpenSettings:openSettings,onOpenSessions:openSessions,onOpenBili:openBili,onRetryBiliSync:retryBiliSync,actionError:''});
+      body=h(Overview,{data,onAction:control,busy:['pause','resume','pauseDesktop','resumeDesktop'].includes(busy),lowPowerBusy:busy,onLowPowerAction:lowPowerAction,onOpenLowPowerSettings:openLowPowerSettings,onOpenSettings:openSettings,onOpenModelCenter:openModelCenter,onOpenWechatWizard:openWechatWizard,onOpenSessions:openSessions,onOpenBili:openBili,onRetryBiliSync:retryBiliSync,actionError:''});
     }else if(activeTab==='sessions'){
       body=h(Sessions,{data,uiWorkspace:props.uiWorkspace,busy,defaultSub:tab==='proactive'?'reminders':'chats',pendingSubRef:pendingSessionSub,onReplying:setReplying,onSetChatModel:setChatModel,onToggleTrustedChat:toggleTrustedChat,onToggleTrustedRecentBridge:toggleTrustedRecentBridge,onReset:resetSessions,onResetChat:resetChat,initialSearchRef:pendingSessionFilter,onSaveProactive:(values,expectedVersion)=>saveSettings('proactive',values,expectedVersion),onTriggerProactive:triggerProactive,onReminderCreate:createReminder,onReminderCancel:cancelReminder});
     }else if(activeTab==='memory'){
       body=h(Memory,{data,query,setQuery,items,onSearch:doSearch,onClearItems:clearSearchItems,onMemoryMutated:handleMemoryMutated,onOpenGallery:openGallery,busy:busy==='search'});
     }else if(activeTab==='journal'){
-      body=h(JournalHub,{data,defaultSub:tab==='growth'?'growth':(tab==='persona'?'persona':'diary'),onOpenGallery:openGallery});
+      body=h(JournalHub,{data,defaultSub:tab==='growth'?'growth':(tab==='persona'?'persona':'diary'),onOpenGallery:openGallery,onRefresh:refresh});
     }else if(activeTab==='bili'){
       body=h(BiliTab,{data,busy,onSaveCapability:saveCapability,onRefreshBili:refreshBili,onBiliAction:biliAction,
         onSaveProactive:(values,expectedVersion)=>saveSettings('proactive',values,expectedVersion),onTriggerProactive:triggerProactive,onRefresh:refresh});
@@ -6417,20 +7188,43 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
     }else if(activeTab==='extensions'){
       body=h(ExtensionsTab,{data,onRefresh:refresh});
     }else{
-      body=h(Settings,{data,busy:busy==='vision'||busy==='groupChat'||busy==='groupContext'||busy==='crossTalk'||busy==='sessionRotation'||busy==='memoryGrowth'||busy==='naturalChat'||busy==='memorySharing',observerBusy:busy==='groupObserver',lowPowerBusy:busy,onLowPowerAction:lowPowerAction,onSaveLowPower:saveLowPower,localLlmBusy:busy,onLocalLlmAction:localLlmAction,onSaveLocalLlm:saveLocalLlm,pendingSectionRef:pendingSettingsSection,onAction:control,onInspectSession:inspectSession,onSaveVision:saveVision,onSaveGroupChat:saveGroupChat,onSaveGroupContext:saveGroupContext,onSaveCrossTalk:saveCrossTalk,onSaveSessionRotation:saveSessionRotation,onSaveMemoryGrowth:saveMemoryGrowth,onSaveNaturalChat:saveNaturalChat,onSaveGroupObserver:saveGroupObserver,onSaveMemorySharing:saveMemorySharing,publicReadBusy:busy,onSaveCapability:saveCapability,backupFolder});
+      body=h(Settings,{data,busy:busy==='vision'||busy==='groupChat'||busy==='groupContext'||busy==='crossTalk'||busy==='sessionRotation'||busy==='memoryGrowth'||busy==='naturalChat'||busy==='memorySharing',observerBusy:busy==='groupObserver',lowPowerBusy:busy,onLowPowerAction:lowPowerAction,onSaveLowPower:saveLowPower,pendingSectionRef:pendingSettingsSection,onAction:control,onInspectSession:inspectSession,onOpenSessions:openSessions,onRefresh:refresh,onSaveVision:saveVision,onSaveGroupChat:saveGroupChat,onSaveGroupContext:saveGroupContext,onSaveCrossTalk:saveCrossTalk,onSaveSessionRotation:saveSessionRotation,onSaveMemoryGrowth:saveMemoryGrowth,onSaveNaturalChat:saveNaturalChat,onSaveGroupObserver:saveGroupObserver,onSaveMemorySharing:saveMemorySharing,publicReadBusy:busy,onSaveCapability:saveCapability,backupFolder});
     }
+
+    React.useEffect(()=>{
+      const avatar=data?.panelAssets?.urls?.avatar;
+      if(!avatar)return;
+      try{window?.dispatchEvent?.(new CustomEvent('yuyu-panel-assets-updated',{detail:data.panelAssets}));}catch{}
+    },[data?.panelAssets?.urls?.avatar]);
 
     return h('main',{className:'yuyu-panel','data-calm':calmMode?'true':'false'},
       h('div',{className:'yuyu-inner'},
-        h(HeroStage,{data,headTone,headTag,verChip,sub,topBtn,calmMode,busy,onLowPowerToggle,onLocalLlmToggle,onOpenGallery:openGallery}),
+        h(HeroStage,{data,headTone,headTag,verChip,sub,topBtn,calmMode,busy,onLowPowerToggle,onOpenGallery:openGallery}),
         errorBanner,staleBanner,
         h('div',{className:'yuyu-tabs',role:'tablist','aria-label':'羽羽面板分区'},...tabButtons),
         online||data?body:h('p',{className:'yuyu-muted'},'正在连接面板…')),
-      galleryTab?h(GalleryModal,{initialTab:galleryTab,onClose:()=>setGalleryTab(null)}):null);
+      galleryTab?h(GalleryModal,{data,initialTab:galleryTab,onClose:()=>setGalleryTab(null)}):null);
+  };
+
+  const SidebarAvatar=()=>{
+    const [src,setSrc]=React.useState(ASSET_URL.avatar);
+    const [failed,setFailed]=React.useState(false);
+    React.useEffect(()=>{
+      const onUpdate=e=>{
+        const nextUrl=e?.detail?.urls?.avatar;
+        if(typeof nextUrl==='string'&&nextUrl){setFailed(false);setSrc(nextUrl);}
+      };
+      window?.addEventListener?.('yuyu-panel-assets-updated',onUpdate);
+      return()=>window?.removeEventListener?.('yuyu-panel-assets-updated',onUpdate);
+    },[]);
+    return h('span',{className:'yuyu-side-icon'},
+      failed
+        ?h(Icon,{name:'whale',size:18})
+        :h('img',{src,alt:'羽羽',onError:()=>setFailed(true),style:{width:18,height:18,borderRadius:'50%',objectFit:'cover',display:'block'}}));
   };
 
   return{inject:['slots','layout','uiWorkspace'],apply(ctx){
     ctx.slots.inject('main',()=>ctx.slots.register({name:'main',key:'yuyu',inject:()=>({uiWorkspace:ctx.uiWorkspace})},Panel));
-    ctx.slots.inject('sidebar.panellist',()=>ctx.slots.register({name:'sidebar.panellist',id:'yuyu',order:8,label:()=>'羽羽'},()=>h('span',{className:'yuyu-side-icon'},h(Icon,{name:'whale',size:18}))));
+    ctx.slots.inject('sidebar.panellist',()=>ctx.slots.register({name:'sidebar.panellist',id:'yuyu',order:8,label:()=>'羽羽'},SidebarAvatar));
   }};
 }});

@@ -1,5 +1,6 @@
 // 使用 rc.2 公开名称遮蔽默认角色段，保留工具等其他 section。
 import { configureCompression } from './compression.js';
+import { resolvePersonaIdentity } from './persona-store.js';
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
 
@@ -12,13 +13,18 @@ const int = value => Number.isInteger(value) && value > 0 ? value : null;
 function styleLine(style) {
   if (!style || typeof style !== 'object') return '';
   const parts = [];
+  const { botName, ownerTitle } = resolvePersonaIdentity(style);
+  if (style.botName) parts.push(`【你的名字】你叫「${botName}」。`);
+  if (style.ownerTitle !== undefined) parts.push(ownerTitle
+    ? `【对主人的称呼】称呼主人为「${ownerTitle}」。`
+    : '【对主人的称呼】不固定喊「主人」，直接按对方微信备注或自然称呼。');
   const priv = int(style.privateMaxChars), group = int(style.groupMaxChars);
   if (priv || group) parts.push(`【说话长度】私聊最多约 ${priv ?? 180} 字、群聊最多约 ${group ?? 100} 字；这是上限不是任务，日常聊天该短就短、需要展开时按内容来。`);
   if (style.emojiLevel && style.emojiLevel !== '关') parts.push(`颜文字/emoji 可以用（档位：${String(style.emojiLevel).slice(0, 20)}）。`);
   return parts.join('');
 }
 
-export function registerPersona(ctx, character, {compressionOwner,workspacePath,describeSession,personaText,personaStyle,groupConversation=false,extraTools=[],dynamicTools,onDynamicChange}={}) {
+export function registerPersona(ctx, character, {compressionOwner,workspacePath,isWechatSession,describeSession,personaText,personaStyle,groupConversation=false,extraTools=[],dynamicTools,onDynamicChange}={}) {
   const bundle = character && typeof character === 'object' ? character : {character: text(character)};
   const persona = text(bundle.character);
   if (typeof personaText === 'function') {
@@ -47,7 +53,7 @@ export function registerPersona(ctx, character, {compressionOwner,workspacePath,
   // meow 会在 workspace 排除检查前注入“外部库未信任”通知。
   // 在公开 pre-step 链的最外层移除它自己标记的贡献，避免通知变成群聊输入。
   ctx.on('agent/pre-step',async (payload,next)=>{
-    if(workspacePath){
+    if(workspacePath&&(groupConversation===true||isWechatSession?.(payload.agent.session.id)===true)){
       const normalize=value=>{const p=realpathSync(path.resolve(value));return process.platform==='win32'?p.toLowerCase():p;};
       if(typeof payload.agent.session.header.cwd!=='string'||normalize(payload.agent.session.header.cwd)!==normalize(workspacePath))throw new Error('羽羽只能在她的专用工作区运行。');
     }

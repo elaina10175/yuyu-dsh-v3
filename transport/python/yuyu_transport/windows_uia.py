@@ -1,31 +1,30 @@
-"""外部 UIA 驱动的集中适配（通过 YUYU_WECHAT_ADAPTER 注入）；不调用登录、自动换号、OCR 或发送重试路径。"""
+"""现役 UIA 库的集中适配；不调用其登录、自动换号、OCR 或发送重试路径。"""
 import re
 import time
 import ctypes
-from .adapter import load_uia_driver
 from .chat_names import norm_chat_name
-from .wechat_snapshots import pinned_module
+from .wechat_snapshots import driver_module, pinned_module
 
-PINNED_UIA_SHA256 = ""
+PINNED_UIA_SHA256 = "c0de617239142e752704b07c15f17f4bf852f13b19fe5b31f4f4f03eb339f6b5"
 
 
 class UIBlocked(RuntimeError):
     pass
 
 
+def uia_module():
+    return driver_module("uia_driver", ("WeChatUIA",), PINNED_UIA_SHA256, UIBlocked)
+
+
 class WindowsUI:
     def __init__(self):
-        # 统一物理坐标，避免 UIA 矩形与 Win32 点击在缩放屏幕上偏移。
+        pinned_module()
+        self.module = uia_module()
+        # 与现役桥接一致统一物理坐标，避免 UIA 矩形与 Win32 点击在缩放屏幕上偏移。
         dpi = ctypes.windll.user32.SetThreadDpiAwarenessContext
         dpi.argtypes = [ctypes.c_void_p]; dpi.restype = ctypes.c_void_p
         self.old_dpi = dpi(ctypes.c_void_p(-4))
-        pinned_module()
-        try:
-            uia_driver = load_uia_driver(expected_sha256=PINNED_UIA_SHA256 or None)
-        except Exception as exc:
-            raise UIBlocked(f"UIA adapter unavailable: {exc}") from exc
-        self.module = uia_driver
-        self.engine = uia_driver.WeChatUIA(timeout=3, search_timeout=0.5)
+        self.engine = self.module.WeChatUIA(timeout=3, search_timeout=0.5)
         self.restore_handle = None
 
     def bind(self):

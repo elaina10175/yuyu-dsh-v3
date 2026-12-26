@@ -1,15 +1,71 @@
 {
-  "version": "v3-public-example-1",
-  "status": "example-template",
-  "description": "Generic sanitized persona template for yuyu-dsh-v3 public architecture showcase.",
-  "files": {
-    "character": "character.md",
-    "voice": "voice.md",
-    "style": "style.json",
-    "scenes": [
-      "scenes/desktop-private.md",
-      "scenes/wechat-private.md",
-      "scenes/wechat-group.md"
-    ]
-  }
+  "version": "v3-voice-1",
+  "extractedAt": "2026-11-06T01:19:13.534Z",
+  "status": "candidate-awaiting-style-review",
+  "sourceHashes": [
+    {
+      "file": "package.json",
+      "sha256": "8010594fe2416f1c3713824119aa944ad96d463e7eb31941f46144c012a19778",
+      "bytes": 1442
+    },
+    {
+      "file": "data/persona.json",
+      "sha256": "7af368018df80344efb88d344c21674570aba84021454d155c38abc5ceb17238",
+      "bytes": 1500
+    },
+    {
+      "file": "src/config.js",
+      "sha256": "bb58e887a0f32418536c944208979100a6d18db0836811105015ad3f9bcf948a",
+      "bytes": 43636
+    },
+    {
+      "file": "src/configSchema.js",
+      "sha256": "31c9aad73f71d7996332e14844055cda286b229c843625c1c4159ff2b1fb25e4",
+      "bytes": 9977
+    },
+    {
+      "file": "src/persona.js",
+      "sha256": "c20286a707029efb1355997aca795b1d9146233cf22c0b068928a2bdaa7f0564",
+      "bytes": 117641
+    },
+    {
+      "file": "src/personaStore.js",
+      "sha256": "526c2f34ad1a8935bba0aa5d52994f4e19fc22c909667b72c12f20bf8a7c9faa",
+      "bytes": 11583
+    },
+    {
+      "file": "resources/slang.txt",
+      "sha256": "b90ba2c668af229a436e3e9c47c12a5e0cd941e85f7d03d5b0cfd9b9e3ea35df",
+      "bytes": 14000
+    }
+  ],
+  "characterSha256": "0ed8b81166fefec919a619bec6a559251bac53c144e3301b69f3c425530f96e4",
+  "styleSha256": "3788d7409f5ffbb83d2850e31bfe493820ec6d0df5389c13dc5b960301e3ab09",
+  "composition": [
+    "生效角色字段逐字保留",
+    "CORE_TEMPER 原文",
+    "sweetTemperLines(当前档位) 原文",
+    "eleganceLines(当前档位) 原文",
+    "【你是谁】补丁（唯一主人/不认原型/能力清单，2026-11-07）",
+    "voice.md 说话方式与 AI 味禁令",
+    "style.json 长度档位由 src/agent/persona.js 读取"
+  ],
+  "pending": [
+    "24 场景真实输出见 artifacts/persona-scenarios-*.json，等待用户评价",
+    "旧「情绪」段与「性格怎么演」段按对照文档舍弃",
+    "[SKIP] 群聊机制待 H2 实现"
+  ],
+  "ignoredStoredFields": [
+    "aliases"
+  ],
+  "basedOn": "legacy-4.4-extract-1",
+  "updatedAt": "2026-11-07T10:03:48.015Z",
+  "voiceSha256": "9346bbfa9d1bde5911aea62405efc887508de18421e3cb38e666421e858cccdc",
+  "changelog": [
+    {
+      "version": "v3-voice-1",
+      "at": "2026-11-07T10:03:48.015Z",
+      "change": "补回身份与说话方式；style.json 正式生效；对照见 docs/H1-角色迁移对照.md"
+    }
+  ]
 }

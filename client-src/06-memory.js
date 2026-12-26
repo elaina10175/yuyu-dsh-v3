@@ -1,5 +1,5 @@
   // ---------------------------------------------------------------- 分区 3：记忆（双栏人物档案 + 方案 A 记忆星砂瓶 + 检索 + 群用语 + 置顶）
-  const MemoryCardControls=()=>{
+  const MemoryCardControls=({showDesktop=true}={})=>{
     const [platformRaw,setPlatform]=React.useState('wechat');
     const [tierRaw,setTier]=React.useState('all');
     const [queryRaw,setQuery]=React.useState('');
@@ -7,7 +7,7 @@
     const [busy,setBusy]=React.useState(false);
     const [error,setError]=React.useState('');
     const querySeq=React.useRef(0);
-    const platform=platformRaw==='pet'?'pet':'wechat';
+    const platform=showDesktop&&platformRaw==='pet'?'pet':'wechat';
     const tier=['hot','archived'].includes(tierRaw)?tierRaw:'all';
     const query=typeof queryRaw==='string'?queryRaw:'';
     const items=Array.isArray(itemsRaw)?itemsRaw:null;
@@ -28,7 +28,7 @@
       h('form',{className:'yuyu-row',onSubmit:event=>{event.preventDefault();void act();}},
         h('select',{className:'yuyu-input','aria-label':'记忆来源',disabled:Boolean(busy),value:platform,onChange:event=>{
           ++querySeq.current;setPlatform(event.target.value);setItems(null);setError('');
-        }},h('option',{value:'wechat'},'微信'),h('option',{value:'pet'},'桌宠')),
+        }},h('option',{value:'wechat'},'微信'),showDesktop?h('option',{value:'pet'},'桌宠'):null),
         h('select',{className:'yuyu-input','aria-label':'热冷层级',disabled:Boolean(busy),value:tier,onChange:event=>{
           ++querySeq.current;setTier(event.target.value);setItems(null);setError('');
         }},h('option',{value:'all'},'全部层级'),h('option',{value:'hot'},'热层（日常可见）'),h('option',{value:'archived'},'冷层（全量归档）')),
@@ -425,7 +425,7 @@
               h('div',{style:{fontSize:12.5}},c.preview)))):null):null));
   };
 
-  const PersonCards=({onOpenGallery})=>{
+  const PersonCards=({data,onOpenGallery})=>{
     const [peopleRaw,setPeople]=React.useState([]);
     const [scopesRaw,setScopes]=React.useState([]);
     const [filterRaw,setFilter]=React.useState('');
@@ -520,7 +520,7 @@
     const mergeCandidates=sortedPeople.filter(p=>p.uid&&p.uid!==selectedUid&&!p.isOwner);
     const selectedScopeObj=scopeOptions.find(s=>s.scope===draftScope)
       ??scopeOptions.find(s=>s.chatType==='private'&&s.chatId===selectedUid)??scopeOptions[0]??null;
-    const canShareIn=scope=>Boolean(detailReady&&detail.isOwner&&scope?.chatType==='private'&&scope.isMaster!==false);
+    const canShareIn=scope=>Boolean(hasCoopanionExt(data)&&detailReady&&detail.isOwner&&scope?.chatType==='private'&&scope.isMaster!==false);
     const canShareOwner=canShareIn(selectedScopeObj);
     const importScopeFor=note=>scopeOptions.find(s=>s.scope===importScopeMap[note.id]?.scope)??selectedScopeObj;
     const canSubmit=detailReady&&!busy;
@@ -849,7 +849,7 @@
                   h('div',{className:'yuyu-muted',style:{fontSize:11.5,marginTop:1}},metaParts.length?metaParts.join(' · '):'暂无有效档案')));
             })):null,
           h('div',{className:'yuyu-mem-postcard',onClick:()=>onOpenGallery?.('memoryJars'),title:'点击在高清画廊查看大图'},
-            h('img',{src:ASSET_URL.memoryJars,alt:'羽羽的记忆星砂玻璃瓶'}),
+            h('img',{src:assetUrl(data,'memoryJars'),alt:'羽羽的记忆星砂玻璃瓶',onError:assetOnError('memoryJars')}),
             h('div',{className:'yuyu-mem-postcard-cap'},
               h('strong',{style:{color:'var(--yuyu-plum)',display:'block',marginBottom:2}},'记忆星砂瓶 · 分会话隔离'),
               '熟悉感与公开印象跨群自然延续，私聊秘密与专属称呼仍锁在私聊瓶中。'))),
@@ -917,7 +917,7 @@
                                 h('div',{style:{fontWeight:650,color:'var(--yuyu-plum)',marginBottom:6,fontSize:14}},dossier.summary),
                                 h('div',{className:'yuyu-quote-box',style:{marginTop:0,fontSize:13,lineHeight:1.75}},dossier.impression),
                                 dossier.privateImpression?h('div',{style:{marginTop:8,padding:'8px 11px',borderRadius:9,background:'var(--yuyu-blush)',borderLeft:'3px solid var(--yuyu-berry)',fontSize:12.5,lineHeight:1.6}},
-                                  h('strong',{style:{color:'var(--yuyu-plum)',display:'block',marginBottom:2}},detail.isOwner?'主人私聊 / 桌宠专属印象（绝不进群）':'旧版私聊印象（重新整理后将统一归并）'),
+                                  h('strong',{style:{color:'var(--yuyu-plum)',display:'block',marginBottom:2}},detail.isOwner?(hasCoopanionExt(data)?'主人私聊 / 桌宠专属印象（绝不进群）':'主人私聊专属印象（绝不进群）'):'旧版私聊印象（重新整理后将统一归并）'),
                                   dossier.privateImpression):null,
                                 dossier.updatedAt?h('div',{className:'yuyu-muted',style:{fontSize:11.5,marginTop:6}},`最近整理：${fmtTime(dossier.updatedAt)} · 来源依据 ${(dossier.sourceEventIds?.length??0)+(dossier.privateSourceEventIds?.length??0)} 条`):null)
                             :h('p',{className:'yuyu-muted',style:{margin:'0 0 6px'}},dossierInvalidated?'当前无有效活印象，请点击「立即整理」重新生成。':(dossier?.lastError?`上次整理未成功：${dossier.lastError}`:'还没有为 TA 生成羽羽的活印象。可点「立即整理」或顶部「首批冷启动整理」。')),
@@ -1138,7 +1138,8 @@
     const editMem=editRaw&&typeof editRaw==='object'?editRaw:null;
     const memBusy=typeof memBusyRaw==='string'?memBusyRaw:'';
     const memFeedback=typeof memFeedbackRaw==='string'?memFeedbackRaw:'';
-    const scopeMode=['private','group','desktop','all'].includes(scopeModeRaw)?scopeModeRaw:'private';
+    const showDesktop=hasCoopanionExt(data);
+    const scopeMode=['private','group',...(showDesktop?['desktop']:[]),'all'].includes(scopeModeRaw)?scopeModeRaw:'private';
     const groupMemory=data?.dispatcher?.groupMemory??data?.capabilities?.groupMemory??null;
     const ownerConflict=data?.ownerConflict===true||data?.proactive?.ownerConflict===true;
     const scopeText=data?.memoryEnabled
@@ -1211,7 +1212,7 @@
         onChange:e=>{setScopeMode(e.target.value);props.onClearItems?.();}},
         h('option',{value:'private'},'仅已授权私聊（默认）'),
         groupMemory?.enabled?h('option',{value:'group'},'已开启记忆的群聊'):null,
-        h('option',{value:'desktop'},'桌宠记忆'),
+        showDesktop?h('option',{value:'desktop'},'桌宠记忆'):null,
         h('option',{value:'all'},'全部已授权来源')),
       h('div',{className:'yuyu-search'},
         h(Icon,{name:'search',size:14,className:'yuyu-search-ico'}),
@@ -1257,7 +1258,7 @@
           ['pins','置顶与旧档','pin'],
         ],
       }):null,
-      data?.memoryEnabled&&sub==='people'?h(PersonCards,{onOpenGallery:props.onOpenGallery}):null,
+      data?.memoryEnabled&&sub==='people'?h(PersonCards,{data,onOpenGallery:props.onOpenGallery}):null,
       data?.memoryEnabled&&sub==='vector'?h(VectorAndDebugPanel,{data}):null,
       (sub==='search'||!data?.memoryEnabled)?h('div',null,
         data?.memoryEnabled?h(Card,{title:'当前可见范围',icon:'shield'},
@@ -1271,6 +1272,6 @@
         guideCard):null,
       data?.memoryEnabled&&sub==='lexicon'?h(GroupLexiconCard,{enabled:Boolean(groupMemory?.enabled)}):null,
       data?.memoryEnabled&&sub==='pins'?h('div',null,
-        h(MemoryCardControls),
+        h(MemoryCardControls,{showDesktop}),
         migration?h('div',{className:'yuyu-grid-2'},migration,guideCard):guideCard):null);
   };

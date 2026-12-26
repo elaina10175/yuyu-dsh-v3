@@ -234,7 +234,14 @@ class MessageEvidence:
         table = self.table(command['chatId']); shards = tuple(self.source.shards()); matches = []
         if tuple(baseline['positions']) != shards:
             raise SourceUnavailable('shard set changed after action')
-        wanted = self.text_forms(command['text'], legacy_mojibake=False)
+        text = command['text']
+        if baseline.get('zeroFocus'):
+            # 零焦点 GBK 遇非 BMP 会在点击前拒绝，UTF-16 则只投递 BMP 正文。
+            from .zero_focus import strip_non_bmp
+            text = strip_non_bmp(text)
+            if not text.strip():
+                return None
+        wanted = self.text_forms(text, legacy_mojibake=False)
         observe_group = self.group_observer is not None and command['chatType'] == 'group'
         for shard in shards:
             with self.source.open(shard) as conn:

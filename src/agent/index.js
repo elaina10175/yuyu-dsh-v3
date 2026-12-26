@@ -21,7 +21,7 @@ export const inject = ['systemPrompt', 'tools', 'yuyu'];
 // 宿主脚手架（身份句、来源/GUI 说明、MCP 清单、文件指引）对羽羽只是噪音：
 // 在羽羽域挂同名空段遮蔽全局段，并关掉每回合的工作目录/权限等 runtime context。
 // 她自己的 yuyu:mode / yuyu:memory 已标 required，仍照常送达。
-const HOST_SCAFFOLDING=['harness:identity','mcp-resource-servers','ui:deliverable-file-references','harness:source','app:web-surface'];
+const HOST_SCAFFOLDING=['harness:identity','mcp-resource-servers','ui:deliverable-file-references','harness:source','app:web-surface','computer-use:dsh-cua'];
 function trimHostScaffolding(ctx){
   for(const section of HOST_SCAFFOLDING)ctx.systemPrompt.section({name:section,order:0,text:'',interpolate:false});
   if(typeof ctx.systemPrompt.suppressRuntimeContext==='function')ctx.systemPrompt.suppressRuntimeContext();
@@ -50,7 +50,8 @@ export function apply(ctx,config={}) {
   const extBridge=registerExtensions(ctx,config);
   const personaText=typeof ctx.yuyu.personaText==='function'?id=>ctx.yuyu.personaText(id):undefined;
   const personaStyle=typeof ctx.yuyu.personaStyle==='function'?id=>ctx.yuyu.personaStyle(id):undefined;
-  registerPersona(ctx, {character, voice, style}, {...config,extraTools,dynamicTools:extBridge.dynamicTools,onDynamicChange:extBridge.onDynamicChange,workspacePath:ctx.yuyu.workspacePath,personaText,personaStyle,describeSession:id=>ctx.yuyu.describeSession(id)});
+  registerPersona(ctx, {character, voice, style}, {...config,extraTools,dynamicTools:extBridge.dynamicTools,onDynamicChange:extBridge.onDynamicChange,
+    workspacePath:ctx.yuyu.workspacePath,isWechatSession:id=>ctx.yuyu.isWechatSession?.(id),personaText,personaStyle,describeSession:id=>ctx.yuyu.describeSession(id)});
   registerToolPruner(ctx);
   trimHostScaffolding(ctx);
 }

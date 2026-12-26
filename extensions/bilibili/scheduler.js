@@ -293,10 +293,21 @@ export function createBiliScheduler({
       try {
         const at = now();
         const prev = storage.readState('whale-listen.json', { lastCursorSec: 0, seenIds: [] }) ?? {};
-        const seen = new Set(Array.isArray(prev.seenIds) ? prev.seenIds : []);
+        // 兼容旧版 SurfCore v2 结构（{ version: 2, lastSeen, sources: { reply: { lastSeen, seenIds }, at: { lastSeen, seenIds } } }）
+        const legacySources = prev.sources && typeof prev.sources === 'object' ? Object.values(prev.sources) : [];
+        const legacyCursorSec = Math.max(
+          Number(prev.lastSeen) || 0,
+          ...legacySources.map(s => Number(s?.lastSeen) || 0),
+        );
+        const initialCursorSec = Number(prev.lastCursorSec) > 0 ? Number(prev.lastCursorSec) : legacyCursorSec;
+        const legacySeenIds = legacySources.flatMap(s => Array.isArray(s?.seenIds) ? s.seenIds.map(String) : []);
+        const seen = new Set([
+          ...(Array.isArray(prev.seenIds) ? prev.seenIds.map(String) : []),
+          ...legacySeenIds,
+        ].filter(Boolean));
         const res = await tools.fetchCommentInbox({
           kinds: ['reply', 'at'],
-          stopBeforeSec: Number(prev.lastCursorSec ?? 0),
+          stopBeforeSec: initialCursorSec,
           reqSignal: signal,
         });
         if (!res.ok && !res.items?.length) {
@@ -309,7 +320,7 @@ export function createBiliScheduler({
           .sort((a, b) => (a.atSec || 0) - (b.atSec || 0));
         let replies = 0;
         let mentions = 0;
-        let cursorSec = Number(prev.lastCursorSec ?? 0);
+        let cursorSec = initialCursorSec;
         const supportedTypes = new Set([1, 11, 17]);
         const hasPendingUnknown = storage.actions.counts().unknown > 0;
 

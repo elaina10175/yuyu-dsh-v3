@@ -257,7 +257,7 @@ export function normalizeManifest(raw, { dirName, extDir, source }) {
     dir: extDir,
     entry,
     entryPath,
-    defaultEnabled: raw.enabled === true && kind === 'builtin',
+    defaultEnabled: (raw.defaultEnabled ?? raw.enabled) === true && kind === 'builtin',
     capabilities,
     scopes,
     platforms: Array.isArray(raw.platforms) ? raw.platforms.map(v => String(v).trim()).filter(Boolean).slice(0, 10) : [],

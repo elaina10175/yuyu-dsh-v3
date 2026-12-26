@@ -29,7 +29,7 @@ export function selectBoundTurn(events,requestId,{active=false}={}) {
   const inputs=turn.events.filter(e=>e.type==='user/message');
   // 宿主自己的模型切换通知也是 user/message，但它不是「另一条用户输入」。
   // 只允许运行上下文与会话通知；真正的其他用户/插件输入仍然拒绝自动投递。
-  const benignSources=new Set(['runtime-context','model-selection','repeat-tool-reminder']);
+  const benignSources=new Set(['runtime-context','model-selection','repeat-tool-reminder','ptc-mode','cua-activity','cua-held-inputs']);
   if(inputs.some(e=>!benignSources.has(e.data.source?.kind)&&!(e.data.source?.kind==='user'&&e.data.source.rpcId===requestId)))return{status:'rejected',reason:'mixed-input-sources'};
   return{status:'ready',turnId:String(turn.id),turn,inputs};
 }

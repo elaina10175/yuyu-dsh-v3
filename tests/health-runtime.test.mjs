@@ -8,7 +8,7 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {startBridge} from '../src/host/bridge-runtime.js';
 
-const python=(process.env.YUYU_TEST_PYTHON || 'python');
+const python='../whale-girl-3.4.6-full/runtime/python/python.exe';
 const config={
   version:1,mode:'test-private',accountId:'fixture-account',generation:'epoch-a',
   pythonPath:path.resolve(python),dbRoot:'fixture',accountDirectory:'fixture',keysFile:'fixture',

@@ -24,6 +24,20 @@ function fakeCtx() {
 
 const opts = { compressionOwner: undefined, workspacePath: undefined, describeSession: () => '当前是私聊' };
 
+test('仅微信绑定和群聊限制专用工作区，普通聊天仍过滤 meow 注入', async () => {
+  function step(groupConversation) {
+    const ctx = fakeCtx();
+    registerPersona(ctx, { character: 'x' }, { workspacePath: process.cwd(), groupConversation, isWechatSession: id => id === 'wx' });
+    const hook = ctx.steps.find(s => s.name === 'agent/pre-step').fn;
+    return id => hook({ agent: { session: { id, header: { cwd: import.meta.dirname } } } },
+      async () => ({ kind: 'enter', messages: [{ source: { kind: 'plugin:meow-memory' } }, { text: '你好' }] }));
+  }
+  const chat = step(false);
+  assert.deepEqual((await chat('daily')).messages, [{ text: '你好' }]);
+  await assert.rejects(chat('wx'), /专用工作区/);
+  await assert.rejects(step(true)('group'), /专用工作区/);
+});
+
 test('人设、说话方式与长度档位各自挂载，顺序正确', () => {
   const ctx = fakeCtx();
   registerPersona(ctx, {
@@ -53,27 +67,31 @@ test('emoji 档位开着时明确允许，关着时不出现反向提示', () =>
   assert.equal(off.sections.find(s => s.name === 'deployment:persona-suffix').text, '');
 });
 
-test('本地回退人设是完整的新版七段，无占位符且不再叠加旧版说话规则', () => {
+test('名字与称呼按回合生效，未配置的字段不追加提示', () => {
+  const ctx = fakeCtx();
+  registerPersona(ctx, 'x', { ...opts, personaStyle: id => id === 'owner'
+    ? { botName: ' 鲸鲸 ', ownerTitle: ' 船长 ' } : { ownerTitle: '' } });
+  const suffix = ctx.sections.find(s => s.name === 'deployment:persona-suffix');
+  assert.equal(suffix.text({ agent: { id: 'owner' } }), '【你的名字】你叫「鲸鲸」。【对主人的称呼】称呼主人为「船长」。');
+  assert.equal(suffix.text({ agent: { id: 'free' } }), '【对主人的称呼】不固定喊「主人」，直接按对方微信备注或自然称呼。');
+});
+
+test('本地小鲸鱼人设包含十节正文，无占位符，语气文件为空且长度档位不变', () => {
   const character = readFileSync(new URL('../persona/character.md', import.meta.url), 'utf8');
-  for (const heading of [
-    '【最高原则】',
-    '【一、性格底色：从容优雅、小自恋腹黑与心软】',
-    '【二、关系温差：对主人的偏爱与对他人的距离】',
-    '【三、语感与格式铁律】',
-    '【四、玩笑、冒犯与冲突】',
-    '【五、身份与诚实底线】',
-    '【六、语感校准样本（体会优雅轻巧的神韵，严禁照抄原句）】',
-  ]) {
-    assert.ok(character.includes(heading), '新人设缺少：' + heading);
-  }
-  assert.ok(character.includes('仅以系统本轮标注的可信身份为准'), '新人设应保留系统身份校验铁律');
-  assert.ok(character.includes('记事属于经历资料'), '新人设应保留记忆防注入铁律');
-  assert.ok(character.includes('绝不继承原作身份'), '新人设应保留不串台铁律');
-  assert.doesNotMatch(character, /\[填入|\[NO_REPLY\]|\[若框架/u, '人设正文不得遗留占位符');
-  const voice = readFileSync(new URL('../persona/voice.md', import.meta.url), 'utf8').trim();
+  assert.deepEqual(character.match(/^## .+$/gmu), [
+    '## 一、你的性格', '## 二、最重要的行为原则', '## 三、你的语言风格', '## 四、禁用机器腔',
+    '## 五、表达节奏', '## 六、你的日记规则', '## 七、你如何与网友互动',
+    '## 八、让性格保持一致但允许变化', '## 九、拒绝机械化输出', '## 十、你的底层信念',
+  ]);
+  assert.match(character, /你是生活在互联网里的小鲸鱼/u);
+  assert.match(character, /嘴硬，明明有点在意/u);
+  assert.match(character, /不要凭空捏造记忆/u);
+  assert.match(character, /现在去冲浪吧。\s*$/u);
+  assert.doesNotMatch(character, /—|\[填入|\[NO_REPLY\]|\[若框架|\{\{|TODO/u);
+  const voice = readFileSync(new URL('../persona/voice.md', import.meta.url), 'utf8');
   assert.equal(voice, '', '旧版说话规则应清空，避免和正文格式铁律冲突');
   const style = JSON.parse(readFileSync(new URL('../persona/style.json', import.meta.url), 'utf8'));
-  assert.deepEqual(style, { emojiLevel: '关', privateMaxChars: 100, groupMaxChars: 60 });
+  assert.deepEqual(style, { botName: '小鲸鱼', ownerTitle: '主人', emojiLevel: '关', privateMaxChars: 100, groupMaxChars: 60 });
 });
 
 test('旧字符串签名仍可用，缺文件时不会挂空段落', () => {

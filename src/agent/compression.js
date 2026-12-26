@@ -1,9 +1,36 @@
 export const COMPRESSION_TOOLS=['compress','decompress','search_context','acp_status','acp_cache'];
 
+function listObservedToolNames(tools) {
+  if(!tools)return[];
+  if(typeof tools.getAll==='function'){
+    try{
+      const all=tools.getAll();
+      if(Array.isArray(all))return all.map(t=>typeof t==='string'?t:t?.name).filter(n=>typeof n==='string'&&n);
+    }catch{}
+  }
+  if(typeof tools.visible==='function'){
+    try{
+      const visible=tools.visible();
+      if(visible instanceof Map)return[...visible.keys()].filter(n=>typeof n==='string'&&n);
+      if(Array.isArray(visible))return visible.map(t=>typeof t==='string'?t:t?.name).filter(n=>typeof n==='string'&&n);
+      if(visible&&typeof visible[Symbol.iterator]==='function'){
+        return[...visible].map(t=>typeof t==='string'?t:t?.name).filter(n=>typeof n==='string'&&n);
+      }
+    }catch{}
+  }
+  if(typeof tools.schemas==='function'){
+    try{
+      const list=tools.schemas();
+      if(Array.isArray(list))return list.map(t=>typeof t==='string'?t:t?.name).filter(n=>typeof n==='string'&&n);
+    }catch{}
+  }
+  return[];
+}
+
 export function configureCompression(ctx,owner,extraTools=[],{dynamicTools,onDynamicChange}={}) {
   if(owner!=null&&owner!=='billion-context')throw new Error('不支持的压缩负责人');
 
-  let original,unregister,unrestrict,previousNames,syncing=false,pendingSync=false;
+  let original,unregister,unrestrict,previousNames,syncing=false,pendingSync=false,skipRunCode=false;
   const observedTools=new Set();
   const currentExtras=()=>{
     const dyn=typeof dynamicTools==='function'?dynamicTools():[];
@@ -29,13 +56,28 @@ export function configureCompression(ctx,owner,extraTools=[],{dynamicTools,onDyn
         const extras=currentExtras();
         // A preset's registrations are inherited by its agents. An allow mask
         // would hide its own memory/extension tools, which cannot be named as global tools.
-        if(extras.length)for(const tool of ctx.tools.schemas())observedTools.add(tool.name);
+        if(extras.length)for(const name of listObservedToolNames(ctx.tools))observedTools.add(name);
         const denied=extras.length
-          ?[...observedTools].filter(name=>!allowed.includes(name)&&!extras.includes(name)).sort()
+          ?[...observedTools].filter(name=>!allowed.includes(name)&&!extras.includes(name)&&!(skipRunCode&&name==='run_code')).sort()
           :null;
-        const names=JSON.stringify(denied?{deny:denied}:{allow:allowed});
+        let effectiveMask=denied?{deny:denied}:{allow:allowed};
+        let names=JSON.stringify(effectiveMask);
         if(names!==previousNames){
-          const next=ctx.tools.restrict(denied?{deny:denied}:{allow:allowed});
+          let next;
+          try{
+            next=ctx.tools.restrict(effectiveMask);
+          }catch(error){
+            // DSH 0.3.0 forbids naming reserved PTC entry `run_code` inside tools.restrict().
+            if(denied&&denied.includes('run_code')&&/run_code/i.test(String(error?.message??''))){
+              skipRunCode=true;
+              effectiveMask={deny:denied.filter(n=>n!=='run_code')};
+              names=JSON.stringify(effectiveMask);
+              if(names===previousNames)continue;
+              next=ctx.tools.restrict(effectiveMask);
+            }else{
+              throw error;
+            }
+          }
           unrestrict?.();
           unrestrict=next;
           previousNames=names;

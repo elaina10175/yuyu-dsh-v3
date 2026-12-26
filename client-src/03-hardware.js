@@ -37,7 +37,7 @@
     const summaryParts=[
       `电源：${schemeName}`,
       active?(lp.presetSummary||'已降频省电'):`目标档位：${lp.presetLabel||'均衡省电'}`,
-      virtualOn?'实体双屏已彻底断电 · 连按 3 次 Esc 或 Ctrl+Alt+空格 唤醒':(lp.config?.lowerRefreshRate!==false?`挂机降 ${lp.config?.targetRefreshHz??60}Hz`:'刷新率不变'),
+      virtualOn?'实体显示器已断电 · 连按 3 次 Esc 或 Ctrl+Alt+空格 唤醒':(lp.config?.lowerRefreshRate!==false?`挂机降 ${lp.config?.targetRefreshHz??60}Hz`:'刷新率不变'),
       lp.config?.restoreOnExit!==false?'退出 DSH 自动恢复满血':'手动保持开关',
     ];
     return h('section',{className:'yuyu-card yuyu-lp-bar','data-active':(active||virtualOn)?'true':'false'},
@@ -61,8 +61,8 @@
             h(Icon,{name:'power',size:14}),acting?'正在切换…':((active||virtualOn)?'恢复满血模式':'开启低功耗')):null,
           supported&&vddReady?h('button',{className:'yuyu-btn','data-primary':!virtualOn&&active,type:'button',disabled:acting,
             onClick:()=>onLowPowerAction?.(virtualOn?'stopVirtualScreen':'startVirtualScreen',virtualOn?{}:{enableLowPower:true,testSeconds:0}),
-            title:'只启用 1080p@60Hz 虚拟屏并彻底断开两块实体屏；连按 3 次 Esc 或按 Ctrl+Alt+空格 / Ctrl+Alt+F12 秒恢复'},
-            h(Icon,{name:'monitor',size:14}),virtualOn?'恢复实体双屏':'低功耗 + 虚拟屏真熄屏'):null,
+            title:'只启用 1080p@60Hz 虚拟屏并断开实体显示器；连按 3 次 Esc 或按 Ctrl+Alt+空格 / Ctrl+Alt+F12 / Ctrl+Alt+W 秒恢复'},
+            h(Icon,{name:'monitor',size:14}),virtualOn?'恢复实体显示器':'低功耗 + 虚拟屏真熄屏'):null,
           supported?h('button',{className:'yuyu-btn',type:'button',disabled:acting,
             onClick:()=>onLowPowerAction?.(blackout?'stopBlackout':'startBlackout',blackout?{}:{enableLowPower:true,withVirtualScreen:false}),
             title:'仅启用纯黑遮罩与降频省电，绝不切换虚拟屏'},
@@ -78,7 +78,7 @@
       restoreFailed?h('div',{className:'yuyu-alert yuyu-banner',role:'alert',style:{marginTop:8,marginBottom:0,justifyContent:'space-between'}},
         h('span',{className:'yuyu-row',style:{gap:8}},
           h(Icon,{name:'alert',size:14}),
-          h('span',null,'实体屏恢复失败：已保留原双屏布局与唤醒热键。',lp.lastError?`（${lp.lastError}）`:'')),
+          h('span',null,'实体显示器恢复失败：已保留原显示布局与唤醒热键（也可按 Win+P 切回实体屏）。',lp.lastError?`（${lp.lastError}）`:'')),
         supported?h('button',{className:'yuyu-btn','data-size':'sm','data-tone':'danger',type:'button',disabled:acting,
           onClick:()=>onLowPowerAction?.('forceRestore')},
           h(Icon,{name:'reset',size:13}),'重试恢复实体屏'):null):null,
@@ -138,7 +138,7 @@
         restoreFailed?h(Tag,{tone:'err'},'恢复实体屏失败'):null,
         blackout?h(Tag,{tone:'info'},'黑屏遮罩中'):null)},
       h('div',{className:'yuyu-moon-strip'},
-        h('img',{src:ASSET_URL.moon,alt:'深夜挂机意境'}),
+        h('img',{src:assetUrl(data,'moon'),alt:'深夜挂机意境',onError:assetOnError('moon')}),
         h('div',{className:'yuyu-moon-strip-cap'},
           h('strong',{style:{fontSize:14}},'夜间低功耗 · 虚拟屏真熄屏守护'),
           h('span',{style:{fontSize:11.5,opacity:.9}},'开启后界面自动切入静谧省电模式并切换抱小鲸鱼立绘；连按 3 次 Esc 或 Ctrl+Alt+空格 秒唤醒'))),
@@ -157,7 +157,7 @@
         restoreFailed?h('div',{className:'yuyu-alert yuyu-banner',role:'alert',style:{marginTop:8,marginBottom:0,justifyContent:'space-between'}},
           h('span',{className:'yuyu-row',style:{gap:8}},
             h(Icon,{name:'alert',size:14}),
-            h('span',null,'实体屏恢复失败：已保留原双屏布局与唤醒热键。',lp?.lastError?`（${lp.lastError}）`:'')),
+            h('span',null,'实体显示器恢复失败：已保留原显示布局与唤醒热键（也可按 Win+P 切回实体屏）。',lp?.lastError?`（${lp.lastError}）`:'')),
           supported?h('button',{className:'yuyu-btn','data-size':'sm','data-tone':'danger',type:'button',disabled:acting||saving,
             onClick:()=>onLowPowerAction?.('forceRestore')},
             h(Icon,{name:'reset',size:13}),'重试恢复实体屏'):null):null,
@@ -169,10 +169,10 @@
             h(Icon,{name:'power',size:14}),acting?'正在切换…':((active||virtualOn)?'恢复满血模式':'开启低功耗')):null,
           supported&&vddReady?h('button',{className:'yuyu-btn',type:'button',disabled:acting||saving,
             onClick:()=>onLowPowerAction?.(virtualOn?'stopVirtualScreen':'startVirtualScreen',virtualOn?{}:{enableLowPower:true,testSeconds:0})},
-            h(Icon,{name:'monitor',size:14}),virtualOn?'恢复实体双屏':'低功耗 + 虚拟屏真熄屏'):null,
+            h(Icon,{name:'monitor',size:14}),virtualOn?'恢复实体显示器':'低功耗 + 虚拟屏真熄屏'):null,
           supported&&vddReady&&!virtualOn?h('button',{className:'yuyu-btn',type:'button',disabled:acting||saving,
             onClick:()=>onLowPowerAction?.('startVirtualScreen',{enableLowPower:true,testSeconds:15}),
-            title:'安全试用 15 秒：自动熄灭两块实体屏，15 秒后自动亮屏恢复，也可随时连按 3 次 Esc 或 Ctrl+Alt+空格 提前唤醒'},
+            title:'安全试用 15 秒：自动熄灭实体显示器，15 秒后自动亮屏恢复，也可随时连按 3 次 Esc 或 Ctrl+Alt+空格 提前唤醒'},
             h(Icon,{name:'shield',size:14}),'15 秒安全试用真熄屏'):null,
           supported&&vddExtraShown?h('button',{className:'yuyu-btn',type:'button',disabled:acting||saving,
             onClick:()=>onLowPowerAction?.('hideVirtualDisplay')},
@@ -186,7 +186,7 @@
             h(Icon,{name:'refresh',size:14}),'刷新检测'):null,
           supported?h('button',{className:'yuyu-btn','data-tone':'danger',type:'button',disabled:acting||saving,
             onClick:()=>onLowPowerAction?.('forceRestore')},
-            h(Icon,{name:'reset',size:14}),'强制恢复满血与双屏'):null)),
+            h(Icon,{name:'reset',size:14}),'强制恢复满血与实体显示器'):null)),
       h('form',{onSubmit:async e=>{
         e.preventDefault();
         const ok=await onSaveLowPower?.({
@@ -199,7 +199,7 @@
           withBlackout:form.withBlackout,
           blackoutDimInternal:form.blackoutDimInternal,
           restoreOnBlackoutExit:form.restoreOnBlackoutExit,
-          withVirtualScreen:form.withVirtualScreen,
+          withVirtualScreen:vddReady?form.withVirtualScreen:false,
           restoreOnVirtualExit:form.restoreOnVirtualExit,
           restoreOnExit:form.restoreOnExit,
         },baseVerRef.current);
@@ -227,13 +227,31 @@
             h(NumField,{label:'目标刷新率',min:30,max:144,value:form.targetRefreshHz,onChange:v=>patch({targetRefreshHz:v}),unit:'Hz'}),
             h(NumField,{label:'调暗目标亮度',min:0,max:100,value:form.targetBrightness,onChange:v=>patch({targetBrightness:v}),unit:'%'}))),
         h('div',{className:'yuyu-subcard',style:{marginBottom:12}},
-          h('div',{className:'yuyu-subcard-title'},h(Icon,{name:'monitor',size:14}),'虚拟屏真熄屏（开盖通风 · 两块实体屏彻底断电）'),
-          h('p',{className:'yuyu-muted',style:{margin:'0 0 8px'}},'开启后系统只运行 1080p@60Hz 虚拟屏，笔记本内屏彻底熄灭断背光、外接屏自动待机，无需合盖。4 重防呆保险：随时连按 3 次 Esc 或按 Ctrl+Alt+空格 / Ctrl+Alt+F12 / Ctrl+Alt+W 秒唤醒、支持 15 秒安全试用、退出 DSH 必恢复、也可手机 UU 远程或 Win+P 兜底。'),
+          h('div',{className:'yuyu-row',style:{justifyContent:'space-between',flexWrap:'wrap',gap:6,marginBottom:6}},
+            h('div',{className:'yuyu-subcard-title',style:{marginBottom:0}},h(Icon,{name:'monitor',size:14}),'虚拟屏真熄屏（可选扩展 · 实体显示器彻底断电挂机）'),
+            h(Tag,{tone:vddReady?'ok':'warn'},vddReady?'开源 VDD 驱动已就绪':'未安装虚拟屏驱动（可选）')),
+          h('p',{className:'yuyu-muted',style:{margin:'0 0 8px'}},'开启后系统只运行 1080p@60Hz 虚拟显示器，笔记本内屏彻底熄灭断背光、外接实体显示器自动待机，无需合盖。不安装此驱动完全不影响羽羽聊天、微信回复、常规低功耗降频与黑屏遮罩。'),
+          !vddReady?h('div',{className:'yuyu-banner',style:{margin:'0 0 10px',flexDirection:'column',alignItems:'flex-start',gap:8,background:'rgba(59,130,246,0.06)',borderColor:'rgba(59,130,246,0.28)'}},
+            h('div',{style:{fontSize:12.5}},'如需体验虚拟屏真熄屏，请先前往 GitHub 官方仓库下载并安装第三方开源驱动 ',h('strong',null,'Virtual Display Driver（MTT VDD）'),'（安装需 Windows 管理员确认），安装完成后点击下方重新检测即可自动启用：'),
+            h('div',{className:'yuyu-row',style:{flexWrap:'wrap',gap:8}},
+              h('a',{href:'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases',target:'_blank',rel:'noopener noreferrer',className:'yuyu-btn','data-size':'sm','data-primary':true,style:{textDecoration:'none'}},
+                h(Icon,{name:'download',size:13}),'前往下载 Virtual Display Driver（GitHub 官方）'),
+              supported?h('button',{type:'button',className:'yuyu-btn','data-size':'sm',disabled:acting||saving,
+                onClick:()=>onLowPowerAction?.('status',{probe:true})},
+                h(Icon,{name:'refresh',size:13}),'我已安装，重新检测'):null)):null,
+          h('div',{className:'yuyu-warn yuyu-banner',style:{margin:'0 0 10px',flexDirection:'column',alignItems:'flex-start',gap:5,fontSize:12}},
+            h('strong',{style:{fontSize:12.5}},'⚠️ 切回实体显示器的方法（使用前务必先记牢）'),
+            h('div',null,'1. 羽羽内置秒唤醒热键：随时连续按 ',h('strong',null,'3 次 Esc'),'，或按 ',h('strong',null,'Ctrl + Alt + 空格'),' / ',h('strong',null,'Ctrl + Alt + F12'),' / ',h('strong',null,'Ctrl + Alt + W'),' 立即切回实体显示器；'),
+            h('div',null,'2. 首次强烈建议先点上方 ',h('strong',null,'「15 秒安全试用真熄屏」'),'：到期自动亮屏恢复，确认本机显卡和显示器兼容后再长期开启；'),
+            h('div',null,'3. Windows 原生盲操兜底：若程序异常退出导致未自动亮屏，请按 ',h('strong',null,'Win + P'),' → 按方向键上下切换投影模式并按 ',h('strong',null,'Enter'),'（或按 ',h('strong',null,'Win + Ctrl + Shift + B'),' 重置显卡驱动）；'),
+            h('div',null,'4. 终极兜底：通过手机远程桌面切回显示器，或直接重启电脑（重启后自动恢复实体显示器输出）。'),
+            h('div',{className:'yuyu-muted',style:{marginTop:2,fontSize:11.5}},
+              '免责声明：Virtual Display Driver（MTT VDD）为第三方开源 Windows 显示驱动，不属于羽羽本体，需由您自行前往官方仓库下载并授权安装。修改系统显示拓扑可能因不同显卡驱动、笔记本双显卡切换或外接显示器兼容性差异导致短暂黑屏、分辨率变化或桌面图标重排；请务必在保存好当前工作并熟记上述切回实体显示器方法后谨慎启用，因安装第三方驱动或切换显示拓扑引发的异常风险由使用者自行承担。')),
           h('div',{className:'yuyu-setting-list'},
-            h(SwitchRow,{checked:form.withVirtualScreen,onChange:v=>patch({withVirtualScreen:v,...(v?{withBlackout:false}:{})}),
-              label:'点击「开启低功耗」时自动切到虚拟屏真熄屏',hint:'开启后无需再叠黑屏遮罩；日常切回后虚拟屏会自动断开隐形'}),
-            h(SwitchRow,{checked:form.restoreOnVirtualExit,onChange:v=>patch({restoreOnVirtualExit:v}),
-              label:'按热键唤醒实体双屏时同步恢复满血模式',hint:'连按 3 次 Esc 或按 Ctrl+Alt+空格 亮屏后直接恢复原电源方案与高刷'}))),
+            h(SwitchRow,{checked:vddReady&&form.withVirtualScreen,disabled:!vddReady||acting||saving,onChange:v=>patch({withVirtualScreen:v,...(v?{withBlackout:false}:{})}),
+              label:'点击「开启低功耗」时自动切到虚拟屏真熄屏',hint:vddReady?'开启后无需再叠黑屏遮罩；日常切回后虚拟屏会自动断开隐形':(form.withVirtualScreen?'未检测到 VDD 驱动：点击下方保存将自动清除原有虚拟屏联动，不影响普通低功耗模式':'请先安装 Virtual Display Driver 并点击「我已安装，重新检测」后再启用')}),
+            h(SwitchRow,{checked:form.restoreOnVirtualExit,disabled:!vddReady||acting||saving,onChange:v=>patch({restoreOnVirtualExit:v}),
+              label:'按热键唤醒实体显示器时同步恢复满血模式',hint:'连按 3 次 Esc 或按 Ctrl+Alt+空格 亮屏后直接恢复原电源方案与高刷'}))),
         h('div',{className:'yuyu-subcard'},
           h('div',{className:'yuyu-subcard-title'},h(Icon,{name:'moon',size:14}),'与黑屏遮罩联动（备用）'),
           h('div',{className:'yuyu-setting-list'},
@@ -247,208 +265,4 @@
           h('button',{className:'yuyu-btn','data-primary':true,type:'submit',disabled:acting||saving},
             h(Icon,{name:'check',size:14}),saving?'正在保存…':'保存低功耗设置'),
           h('span',{className:'yuyu-muted'},'保存不会重启微信连接；若当前已开启低功耗，新参数会立即生效。'))));
-  };
-
-  const LOCAL_LLM_SLEEP_PRESETS=[
-    {sec:0,label:'不休眠'},
-    {sec:300,label:'5 分钟'},
-    {sec:600,label:'10 分钟（推荐）'},
-    {sec:1800,label:'30 分钟'},
-  ];
-
-  const fmtSleepIdle=sec=>{
-    const n=Number(sec)||0;
-    if(n<=0)return '不自动休眠';
-    if(n%60===0)return `${n/60} 分钟闲置休眠`;
-    return `${n} 秒闲置休眠`;
-  };
-
-  const LocalLlmFormFields=({cfg,configVersion,busy,saving,onSaveLocalLlm,compact=false})=>{
-    const [draftRaw,setDraft]=React.useState(null);
-    const baseVerRef=React.useRef(null);
-    const defaults={
-      enabled:cfg?.enabled===true,
-      autoStopOnExit:cfg?.autoStopOnExit!==false,
-      serverBin:cfg?.serverBin??'D:\\yuyu-train\\tools\\llama-cpp\\llama-server.exe',
-      modelPath:cfg?.modelPath??'D:\\yuyu-train\\outputs\\yuyu-qwen3-8b-v1-Q5_K_M.gguf',
-      alias:cfg?.alias??'yuyu-qwen3-8b',
-      host:cfg?.host??'127.0.0.1',
-      port:cfg?.port??8080,
-      ctxSize:cfg?.ctxSize??32768,
-      gpuLayers:cfg?.gpuLayers??99,
-      kvCacheTypeK:cfg?.kvCacheTypeK??'q8_0',
-      kvCacheTypeV:cfg?.kvCacheTypeV??'q8_0',
-      sleepIdleSeconds:cfg?.sleepIdleSeconds??600,
-      reasoningOff:cfg?.reasoningOff!==false,
-    };
-    const draft=draftRaw&&typeof draftRaw==='object'?draftRaw:null;
-    const form=draft??defaults;
-    const patch=next=>{
-      if(baseVerRef.current===null&&Number.isSafeInteger(configVersion))baseVerRef.current=configVersion;
-      setDraft({...form,...next});
-    };
-    return h('form',{onSubmit:async e=>{
-      e.preventDefault();
-      const ok=await onSaveLocalLlm?.({
-        enabled:form.enabled,
-        autoStopOnExit:form.autoStopOnExit,
-        serverBin:String(form.serverBin??'').trim(),
-        modelPath:String(form.modelPath??'').trim(),
-        alias:String(form.alias??'').trim(),
-        host:String(form.host??'127.0.0.1').trim(),
-        port:Number(form.port),
-        ctxSize:Number(form.ctxSize),
-        gpuLayers:Number(form.gpuLayers),
-        kvCacheTypeK:form.kvCacheTypeK,
-        kvCacheTypeV:form.kvCacheTypeV,
-        sleepIdleSeconds:Number(form.sleepIdleSeconds),
-        reasoningOff:form.reasoningOff,
-      },baseVerRef.current);
-      if(ok){baseVerRef.current=null;setDraft(null);}
-    }},
-      h('div',{className:'yuyu-setting-list',style:{marginBottom:10}},
-        h(SwitchRow,{checked:form.enabled,disabled:busy||saving,onChange:v=>patch({enabled:v}),
-          label:'随 DSH 启动自动拉起本地模型',hint:'打开 DSH 时自动后台无窗启动本地羽羽推理服务（不弹黑窗）'}),
-        h(SwitchRow,{checked:form.autoStopOnExit,disabled:busy||saving,onChange:v=>patch({autoStopOnExit:v}),
-          label:'退出 DSH 时自动停止本地模型',hint:'关闭 DSH 时释放显存；若服务由外部窗口手动启动则不会误杀'}),
-        h(SwitchRow,{checked:form.reasoningOff,disabled:busy||saving,onChange:v=>patch({reasoningOff:v}),
-          label:'默认关闭思考模式（--reasoning off）',hint:'与羽羽微调格式保持一致，避免输出思考过程或拖慢回复'})),
-      h('div',{className:'yuyu-row',style:{gap:6,marginBottom:10,flexWrap:'wrap'}},
-        h('span',{className:'yuyu-muted',style:{fontSize:12}},'闲置自动休眠卸载显存：'),
-        ...LOCAL_LLM_SLEEP_PRESETS.map(p=>h('button',{
-          key:p.sec,type:'button',className:'yuyu-pill','aria-pressed':Number(form.sleepIdleSeconds)===p.sec,
-          disabled:busy||saving,onClick:()=>patch({sleepIdleSeconds:p.sec}),
-        },p.label))),
-      h('div',{className:'yuyu-num-grid',style:{marginBottom:10}},
-        h(NumField,{label:'闲置休眠秒数（0 为关闭）',min:0,max:86400,value:form.sleepIdleSeconds,onChange:v=>patch({sleepIdleSeconds:v}),unit:'秒'}),
-        h(NumField,{label:'上下文窗口（ctx）',min:4096,max:131072,value:form.ctxSize,onChange:v=>patch({ctxSize:v}),unit:'tok'}),
-        h(NumField,{label:'监听端口',min:1024,max:65535,value:form.port,onChange:v=>patch({port:v}),unit:''}),
-        h(NumField,{label:'GPU 卸载层数（-ngl）',min:0,max:999,value:form.gpuLayers,onChange:v=>patch({gpuLayers:v}),unit:'层'})),
-      !compact?h('div',{className:'yuyu-grid-2',style:{gap:10,marginBottom:10}},
-        h('label',{className:'yuyu-field'},
-          h('span',{className:'yuyu-field-label'},'K 缓存量化（--cache-type-k）'),
-          h('select',{className:'yuyu-input',value:form.kvCacheTypeK,disabled:busy||saving,onChange:e=>patch({kvCacheTypeK:e.target.value})},
-            h('option',{value:'q8_0'},'q8_0（推荐·均衡）'),
-            h('option',{value:'q4_0'},'q4_0（更省显存）'),
-            h('option',{value:'f16'},'f16（无损·占显存）'))),
-        h('label',{className:'yuyu-field'},
-          h('span',{className:'yuyu-field-label'},'V 缓存量化（--cache-type-v）'),
-          h('select',{className:'yuyu-input',value:form.kvCacheTypeV,disabled:busy||saving,onChange:e=>patch({kvCacheTypeV:e.target.value})},
-            h('option',{value:'q8_0'},'q8_0（推荐·均衡）'),
-            h('option',{value:'q4_0'},'q4_0（省 ~600MB 显存）'),
-            h('option',{value:'f16'},'f16（无损·占显存）')))):null,
-      h('div',{style:{display:'grid',gap:8,marginBottom:10}},
-        h('label',{className:'yuyu-field'},
-          h('span',{className:'yuyu-field-label'},'模型别名（需与 cordis.patch.yml 的 model id 一致）'),
-          h('input',{className:'yuyu-input',type:'text',value:form.alias,disabled:busy||saving,onChange:e=>patch({alias:e.target.value})})),
-        h('label',{className:'yuyu-field'},
-          h('span',{className:'yuyu-field-label'},'llama-server.exe 路径'),
-          h('input',{className:'yuyu-input',type:'text',value:form.serverBin,disabled:busy||saving,onChange:e=>patch({serverBin:e.target.value})})),
-        h('label',{className:'yuyu-field'},
-          h('span',{className:'yuyu-field-label'},'GGUF 模型文件路径'),
-          h('input',{className:'yuyu-input',type:'text',value:form.modelPath,disabled:busy||saving,onChange:e=>patch({modelPath:e.target.value})}))),
-      h('div',{className:'yuyu-form-footer'},
-        h('button',{className:'yuyu-btn','data-primary':true,type:'submit',disabled:busy||saving},
-          h(Icon,{name:'check',size:14}),saving?'正在保存…':'保存本地模型设置'),
-        h('span',{className:'yuyu-muted'},'保存不会重启微信连接；若本地服务正在运行，点「重启本地模型」即可应用新参数。')));
-  };
-
-  const LocalLlmQuickCard=({data,busy,onLocalLlmAction,onSaveLocalLlm,onOpenSettings})=>{
-    const llm=data?.localLlm;
-    if(!llm)return null;
-    const cfg=data?.capabilities?.localLlm??llm.config??{};
-    const running=llm.running===true;
-    const managed=llm.managed===true;
-    const ext=llm.externalRunning===true;
-    const dirty=llm.configDirty===true;
-    const acting=busy==='localLlm';
-    const saving=busy==='localLlmConfig';
-    const filesOk=llm.filesReady?.serverBin!==false&&llm.filesReady?.modelPath!==false;
-    const statusText=managed?'运行中（羽羽托管）':(ext?'运行中（外部进程）':(filesOk?'未启动':'路径缺失'));
-    const statusTone=running?'ok':(filesOk?'idle':'warn');
-    const activeAddr=(llm.baseUrl||`http://${cfg.host||'127.0.0.1'}:${cfg.port??8080}/v1`).replace(/^https?:\/\//,'').replace(/\/v1$/,'');
-    const pendingAddr=llm.pendingBaseUrl?llm.pendingBaseUrl.replace(/^https?:\/\//,'').replace(/\/v1$/,''):null;
-    const summaryParts=[
-      `模型：${cfg.alias||'yuyu-qwen3-8b'}`,
-      `生效地址：${activeAddr}`,
-      ...(dirty&&pendingAddr&&pendingAddr!==activeAddr?[`待重启新地址：${pendingAddr}`]:[]),
-      `上下文：${Number(cfg.ctxSize??32768).toLocaleString()}`,
-      fmtSleepIdle(cfg.sleepIdleSeconds??600),
-      cfg.enabled?'随 DSH 自启：开':'随 DSH 自启：关',
-    ];
-    const gpu=llm.gpu;
-    return h('section',{className:'yuyu-card yuyu-lp-bar','data-active':running?'true':'false'},
-      h('div',{className:'yuyu-lp-head'},
-        h('div',{className:'yuyu-lp-meta'},
-          h('span',{className:'yuyu-icon-tile'},h(Icon,{name:'core',size:16})),
-          h('div',{style:{minWidth:0}},
-            h('div',{className:'yuyu-row',style:{gap:7}},
-              h('h2',{style:{margin:0,fontSize:14.5,fontWeight:650}},'本地羽羽模型'),
-              h(Tag,{tone:statusTone},statusText),
-              dirty?h(Tag,{tone:'warn'},'配置已改 · 待重启生效'):null,
-              Number(cfg.sleepIdleSeconds)>0?h(Tag,{tone:'info'},fmtSleepIdle(cfg.sleepIdleSeconds)):null),
-            h('p',{className:'yuyu-muted',style:{margin:'3px 0 0'}},summaryParts.join(' · ')))),
-        h('div',{className:'yuyu-lp-ops'},
-          !running?h('button',{className:'yuyu-btn','data-primary':true,type:'button',disabled:acting||saving||!filesOk,
-            onClick:()=>onLocalLlmAction?.('start')},
-            h(Icon,{name:'play',size:14}),acting?'正在启动…':'启动本地模型'):null,
-          managed?h('button',{className:'yuyu-btn','data-primary':dirty,type:'button',disabled:acting||saving,
-            onClick:()=>onLocalLlmAction?.('restart')},
-            h(Icon,{name:'refresh',size:14}),acting?'正在重启…':'重启本地模型'):null,
-          managed?h('button',{className:'yuyu-btn','data-tone':'danger',type:'button',disabled:acting||saving,
-            onClick:()=>onLocalLlmAction?.('stop')},
-            h(Icon,{name:'pause',size:14}),'停止释放显存'):null,
-          h('button',{className:'yuyu-btn','data-size':'sm',type:'button',disabled:acting||saving,
-            onClick:()=>onLocalLlmAction?.('status',{probe:true})},
-            h(Icon,{name:'activity',size:13}),'刷新显存/状态'),
-          onOpenSettings?h('button',{className:'yuyu-btn','data-size':'sm',type:'button',onClick:onOpenSettings},
-            h(Icon,{name:'settings',size:13}),'全部设置'):null)),
-      ext?h('p',{className:'yuyu-muted',style:{margin:'8px 0 0',fontSize:12}},'检测到端口已有外部 llama-server 在运行；关闭外部黑窗后可点击「启动本地模型」改由羽羽主页一键托管。'):null,
-      llm.lastError?h('div',{className:'yuyu-warn yuyu-banner',role:'status',style:{marginTop:8,marginBottom:0}},
-        h(Icon,{name:'alert',size:14}),h('span',null,llm.lastError)):null,
-      h('details',{className:'yuyu-disclosure',style:{marginTop:10,marginBottom:0}},
-        h('summary',null,
-          h('span',{className:'yuyu-row'},h(Icon,{name:'settings',size:14}),'启动、显存与闲置休眠参数（随 DSH 自启 / GPU 指标 / 模型路径）'),
-          h(Icon,{name:'chevron',size:14,className:'yuyu-disclosure-chev'})),
-        h('div',{className:'yuyu-disclosure-body'},
-          gpu?h('div',{className:'yuyu-lp-displays',style:{marginBottom:10,marginTop:10}},
-            h('span',{className:'yuyu-chip'},`GPU ${gpu.tempC??'—'}°C · ${gpu.powerW??'—'}W · ${gpu.pstate||'—'}`),
-            h('span',{className:'yuyu-chip'},`显存 ${gpu.vramUsedMiB??'—'} / ${gpu.vramTotalMiB??'—'} MiB`)):null,
-          h(LocalLlmFormFields,{cfg,configVersion:data?.configVersion,busy:acting,saving,onSaveLocalLlm,compact:false}))));
-  };
-
-  const LocalLlmSettingsCard=({data,busy,onLocalLlmAction,onSaveLocalLlm})=>{
-    const llm=data?.localLlm;
-    const cfg=data?.capabilities?.localLlm??llm?.config??null;
-    if(!llm&&!cfg)return null;
-    const running=llm?.running===true;
-    const managed=llm?.managed===true;
-    const acting=busy==='localLlm';
-    const saving=busy==='localLlmConfig';
-    return h(Card,{title:'本地羽羽模型服务（llama-server）',icon:'core',
-      right:h('div',{className:'yuyu-row'},
-        h(Tag,{tone:running?'ok':'idle'},managed?'羽羽托管运行中':(running?'外部运行中':'未启动')),
-        llm?.configDirty?h(Tag,{tone:'warn'},'待重启生效'):null)},
-      h('div',{className:'yuyu-subcard',style:{marginBottom:12,marginTop:0}},
-        h('div',{className:'yuyu-subcard-title'},h(Icon,{name:'activity',size:14}),'服务状态与控制'),
-        h(KV,{items:[
-          ['生效接口地址',llm?.baseUrl??`http://${cfg?.host??'127.0.0.1'}:${cfg?.port??8080}/v1`],
-          llm?.configDirty?['待重启新配置',llm?.pendingBaseUrl&&llm.pendingBaseUrl!==llm?.baseUrl?`${llm.pendingBaseUrl}（重启本地模型后生效）`:'服务程序或启动参数已修改，请重启本地模型']:null,
-          ['健康状态',llm?.health??'offline'],
-          llm?.pid?['进程 PID',String(llm.pid)]:null,
-          llm?.startedAt?['启动于',fmtTime(llm.startedAt)]:null,
-          llm?.gpu?['GPU 实时',`${llm.gpu.tempC??'—'}°C · ${llm.gpu.powerW??'—'}W · 显存 ${llm.gpu.vramUsedMiB}/${llm.gpu.vramTotalMiB} MiB (${llm.gpu.pstate||'—'})`]:null,
-        ]}),
-        llm?.lastError?h('div',{className:'yuyu-warn yuyu-banner',role:'status',style:{marginTop:8,marginBottom:0}},
-          h(Icon,{name:'alert',size:14}),h('span',null,llm.lastError)):null,
-        h('div',{className:'yuyu-row',style:{marginTop:10}},
-          !running?h('button',{className:'yuyu-btn','data-primary':true,type:'button',disabled:acting||saving,onClick:()=>onLocalLlmAction?.('start')},
-            h(Icon,{name:'play',size:14}),acting?'正在启动…':'启动本地模型'):null,
-          managed?h('button',{className:'yuyu-btn',type:'button',disabled:acting||saving,onClick:()=>onLocalLlmAction?.('restart')},
-            h(Icon,{name:'refresh',size:14}),'重启本地模型'):null,
-          managed?h('button',{className:'yuyu-btn','data-tone':'danger',type:'button',disabled:acting||saving,onClick:()=>onLocalLlmAction?.('stop')},
-            h(Icon,{name:'pause',size:14}),'停止释放显存'):null,
-          h('button',{className:'yuyu-btn',type:'button',disabled:acting||saving,onClick:()=>onLocalLlmAction?.('status',{probe:true})},
-            h(Icon,{name:'refresh',size:14}),'刷新检测'))),
-      h(LocalLlmFormFields,{cfg,configVersion:data?.configVersion,busy:acting,saving,onSaveLocalLlm,compact:false}));
   };

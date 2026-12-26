@@ -674,6 +674,19 @@ test('config save renews only remaining trial seconds without switching again', 
   assert.equal(sys.getVirtualMode(), 'hidden');
 });
 
+test('卸载 VDD 后普通开启降级，显式开启虚拟屏仍提示缺少驱动', async t => {
+  const { mgr, switches } = await virtualFixture(t, {
+    config: { withVirtualScreen: true },
+    replies: { probe: { ok: true, displays: [], virtualDisplay: { installed: false } } },
+  });
+  const result = await mgr.admin('enable');
+  assert.equal(result.active, true);
+  assert.equal(result.virtualScreenActive, false);
+  assert.equal(result.config.withVirtualScreen, true);
+  await assert.rejects(mgr.admin('startVirtualScreen'), /未检测到.*驱动/);
+  assert.equal(switches().length, 0);
+});
+
 test('explicit blackout overrides virtual preference and rejects conflicting requests', async t => {
   const { mgr, switches, watchers } = await virtualFixture(t, { config: { withVirtualScreen: true } });
   for (const values of [{ enableLowPower: true }, { enableLowPower: true, withVirtualScreen: false }]) {

@@ -12,33 +12,7 @@ from yuyu_transport.capture import source_event_id
 from yuyu_transport.group_quote import QUOTE_TYPE
 from yuyu_transport.message_evidence import MessageEvidence
 from yuyu_transport.spool import Spool
-from yuyu_transport.adapter import adapter_package_name
 from yuyu_transport.wechat_snapshots import mentions_account, pinned_module
-
-_TYPE_NAMES = {1: "文本", 3: "图片", 34: "语音", 43: "视频", 47: "动画表情", 49: "引用", 10000: "系统消息", 10002: "撤回"}
-
-
-def _fallback_decode_row(row, maps):
-    keys = set(row.keys())
-    shard = row["shard"] if "shard" in keys else ""
-    shard_map = maps.get(shard, {}) if isinstance(maps.get(shard), dict) else maps
-    ltype = row["local_type"]
-    raw = row["message_content"]
-    if isinstance(raw, bytes):
-        raw = raw.decode("utf-8", errors="replace")
-    content = "" if raw is None else str(raw)
-    sender = shard_map.get(row["real_sender_id"], "")
-    return {
-        "local_id": row["local_id"],
-        "local_type": ltype,
-        "type": _TYPE_NAMES.get(ltype, str(ltype)),
-        "content": content,
-        "sender_username": sender,
-        "create_time": row["create_time"],
-        "sort_seq": row["sort_seq"],
-        "server_id": row["server_id"],
-        "shard": shard,
-    }
 
 
 CHAT = "fixture-friend"
@@ -83,7 +57,7 @@ class FixtureSource:
     def __init__(self, root):
         self.root = Path(root)
         self.files = ["shard-a.db", "shard-b.db"]
-        self.decoder = pinned_module().WeChatDB.__new__(pinned_module().WeChatDB) if adapter_package_name() else None
+        self.decoder = pinned_module().WeChatDB.__new__(pinned_module().WeChatDB)
         for file in self.files:
             create_shard(self.root / file)
 
@@ -100,7 +74,7 @@ class FixtureSource:
             conn.close()
 
     def decode(self, row, maps):
-        value = self.decoder._msg_row_to_dict(row, maps) if self.decoder else _fallback_decode_row(row, maps)
+        value = self.decoder._msg_row_to_dict(row, maps)
         value["mentioned_self"] = self.mentions_self(row["source"])
         return value
 

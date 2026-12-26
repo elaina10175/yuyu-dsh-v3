@@ -1,7 +1,7 @@
 export const MEMORY_TOOLS=['yuyu_memory_search','yuyu_memory_candidate'];
 export function registerMemory(ctx){
  const output={schema:{type:'object'},render:(_args,value)=>[{type:'text',text:JSON.stringify(value)}]};
- ctx.tools.register({name:MEMORY_TOOLS[0],description:'按意思检索当前可信微信会话可见的已激活长期事实与经历。不能选择其他账号、群或人物；低相关时不返回结果。',
+ ctx.tools.register({name:MEMORY_TOOLS[0],description:'按意思检索当前可信会话可见的已激活长期事实与经历。不能选择其他账号、群或人物；低相关时不返回结果。',
   parameters:{type:'object',properties:{query:{type:'string',minLength:1,maxLength:200}},required:['query'],additionalProperties:false},output,
   async execute({query},exec){
    const bound=ctx.yuyu.memoryForSession(exec.agent.id);

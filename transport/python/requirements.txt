@@ -1,0 +1,7 @@
+# External driver, Apache-2.0: https://github.com/fanyuantaier/wechatauto-replica
+wechatauto-replica>=1.2.0
+cryptography
+psutil
+Pillow
+pywin32; sys_platform == "win32"
+uiautomation; sys_platform == "win32"

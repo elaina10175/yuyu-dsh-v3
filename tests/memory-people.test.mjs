@@ -20,7 +20,7 @@ import {createNativeContext} from '../src/adapters/coopanion/native-context.js';
 const ACCOUNT='fixture-account';
 const OWNER='owner-uid';
 const MEMBER='member-a';
-const GROUP='10000000004@chatroom';
+const GROUP='56069324672@chatroom';
 const OTHER_GROUP='999@chatroom';
 
 function root(){return mkdtempSync(path.join(tmpdir(),'yuyu-people-'));}

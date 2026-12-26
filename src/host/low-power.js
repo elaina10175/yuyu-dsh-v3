@@ -70,6 +70,11 @@ const LOW_POWER_KEYS = Object.keys(DEFAULT_LOW_POWER);
 const PRESET_IDS = Object.keys(LOW_POWER_PRESETS);
 const LOW_POWER_OPS = ['status', 'enable', 'disable', 'startBlackout', 'stopBlackout', 'startVirtualScreen', 'stopVirtualScreen', 'hideVirtualDisplay', 'forceRestore'];
 
+export async function readLowPowerConfig(file) {
+  try { return normalizeLowPowerConfig(JSON.parse(await readFile(file, 'utf8'))); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+}
+
 export function normalizeLowPowerConfig(raw = {}) {
   if (raw === undefined || raw === null) return { ...DEFAULT_LOW_POWER };
   if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('lowPower 必须是对象');
@@ -643,12 +648,12 @@ export function createLowPowerManager({
     return !vd.onlyVirtual && (activeTarget || physicalOutput) ? 'verifiedPhysical' : 'unknown';
   }
 
-  async function enterVirtualScreenInternal({ testSeconds = 0, restorePowerOnTimeout = false } = {}) {
+  async function enterVirtualScreenInternal({ testSeconds = 0, restorePowerOnTimeout = false, probe } = {}) {
     if (state.virtualScreenActive) {
       await startVirtualWatchProcess(remainingTrialSeconds());
       return;
     }
-    const probe = await runDisplayHelper(['probe']).catch(() => ({ ok: false, displays: [], virtualDisplay: { installed: false } }));
+    probe ??= await runDisplayHelper(['probe']).catch(() => ({ ok: false, displays: [], virtualDisplay: { installed: false } }));
     const vd = probe?.virtualDisplay;
     if (probe?.ok === false || vd?.error) throw new Error(probe?.error || vd?.error || '显示拓扑探测失败');
     if (!vd?.installed) {
@@ -849,7 +854,9 @@ export function createLowPowerManager({
     const config = currentConfig();
     const presetId = opts.preset && PRESET_IDS.includes(opts.preset) ? opts.preset : config.preset;
     const presetSpec = LOW_POWER_PRESETS[presetId] ?? LOW_POWER_PRESETS.balanced;
-    const useVirtualScreen = opts.withVirtualScreen !== undefined ? opts.withVirtualScreen === true : config.withVirtualScreen === true;
+    const autoProbe = opts.withVirtualScreen === undefined && config.withVirtualScreen === true
+      ? await runDisplayHelper(['probe']) : null;
+    const useVirtualScreen = opts.withVirtualScreen === true || autoProbe?.virtualDisplay?.installed === true;
     const launchBlackout = !useVirtualScreen && (opts.withBlackout !== undefined ? opts.withBlackout === true : config.withBlackout === true);
     const testSeconds = Number.isInteger(opts.testSeconds) && opts.testSeconds > 0 ? opts.testSeconds : 0;
     const wasActiveBefore = state.active === true;
@@ -874,7 +881,7 @@ export function createLowPowerManager({
     if (useVirtualScreen) {
       await stopBlackoutProcess();
       try {
-        await enterVirtualScreenInternal({ testSeconds, restorePowerOnTimeout: testSeconds > 0 && !wasActiveBefore });
+        await enterVirtualScreenInternal({ testSeconds, restorePowerOnTimeout: testSeconds > 0 && !wasActiveBefore, probe: autoProbe });
       } catch (err) {
         if (!state.virtualScreenActive && !state.restoreFailed) {
           stopVirtualWatchProcess();
@@ -886,7 +893,7 @@ export function createLowPowerManager({
         throw err;
       }
     } else if (config.lowerRefreshRate) {
-      const probe = await runDisplayHelper(['probe']).catch(() => ({ ok: false, displays: [] }));
+      const probe = autoProbe ?? await runDisplayHelper(['probe']).catch(() => ({ ok: false, displays: [] }));
       const displays = (Array.isArray(probe?.displays) ? probe.displays : []).filter(d => !d.isVirtual);
       if (!state.refreshLowered && displays.length > 0) {
         state.savedDisplays = displays.map(d => ({

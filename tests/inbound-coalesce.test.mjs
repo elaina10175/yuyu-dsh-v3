@@ -11,6 +11,7 @@ import { Ledger } from '../src/delivery/ledger.js';
 import { createTransportServer } from '../src/delivery/transport-server.js';
 import { WechatMemoryBoundary } from '../src/adapters/wechat/memory-boundary.js';
 import { TextDispatcher } from '../src/harness/text-dispatcher.js';
+import { NativeSessions } from '../src/harness/sessions.js';
 import { GrowthJournal } from '../src/memory/growth.js';
 import { MemoryStore } from '../src/memory/store.js';
 
@@ -91,6 +92,74 @@ function fixture(t, { beforeStartup, withBoundary = true, transportFile, ...opti
     },
   };
 }
+
+test('删除绑定的 DSH 会话后，下一条消息重建绑定并进入新会话', async t => {
+  const f = fixture(t, { inboundCoalesceMs: 0, batchReplies: false });
+  const peer = { chatId: 'friend', chatType: 'private' };
+  const old = await f.dispatcher.ensureSession(peer);
+  const native = new NativeSessions({ sessionQuery: { observeSession: async () => null } });
+  f.dispatcher.sessionsFor(peer).belongsTo = native.belongsTo.bind(native);
+  const event = f.receive(0, 1, '回来了吗？');
+  await f.tick(0);
+  const [fresh] = f.ledger.listBindings(accountId, generation);
+  assert.notEqual(fresh.session_id, old.session_id);
+  assert.equal(f.work(event).session_id, fresh.session_id);
+});
+
+test('聊天准备失败按绑定退避 5/15/30 秒，其他聊天照常，成功后清除', async t => {
+  const f = fixture(t, { inboundCoalesceMs: 0, batchReplies: false });
+  t.mock.method(console, 'error', () => {});
+  const ensure = f.dispatcher.ensureSession.bind(f.dispatcher);
+  const attempts = [];
+  f.dispatcher.ensureSession = peer => {
+    if (peer.chatId === 'friend') {
+      attempts.push(f.now() - start);
+      if (attempts.length <= 4) throw Error('broken preset');
+    }
+    return ensure(peer);
+  };
+  const first = f.receive(0, 1, '帮我看看？');
+  await f.tick(0);
+  const other = f.receive(250, 2, '你在吗？', { chatId: 'other', senderId: 'other' });
+  await f.tick(250);
+  assert.ok(f.work(other));
+  assert.equal(f.state(first), 'received');
+  for (const at of [4999, 5000, 19999, 20000, 49999, 50000, 79999, 80000]) await f.tick(at);
+  assert.deepEqual(attempts, [0, 5000, 20000, 50000, 80000]);
+  assert.ok(f.work(first));
+  assert.equal(f.dispatcher.preparationFailures.size, 0);
+});
+
+test('失败事件离开队头后，同一聊天的新消息立即重试，无需空队列轮询', async t => {
+  const f = fixture(t, { inboundCoalesceMs: 0, batchReplies: false });
+  t.mock.method(console, 'error', () => {});
+  t.mock.method(f.dispatcher, 'ensureSession', () => { throw Error('broken preset'); }, { times: 1 });
+  const old = f.receive(0, 1, '在吗？');
+  await f.tick(0);
+  assert.equal([...f.dispatcher.preparationFailures.values()][0].eventId, old.eventId);
+  const fresh = f.receive(100, 2, '回来了吗？');
+  f.ledger.db.prepare("UPDATE inbox SET state='ignored' WHERE event_id=?").run(old.eventId);
+  await f.tick(100);
+  assert.ok(f.work(fresh));
+  assert.equal(f.dispatcher.preparationFailures.size, 0);
+});
+
+test('待处理事件清空后，新消息无需等待上一次准备失败的退避', async t => {
+  const f = fixture(t, { inboundCoalesceMs: 0, batchReplies: false });
+  t.mock.method(console, 'error', () => {});
+  const ensure = f.dispatcher.ensureSession;
+  f.dispatcher.ensureSession = () => { throw Error('broken preset'); };
+  f.receive(0, 1, '在吗？');
+  await f.tick(0);
+  f.ledger.db.exec("UPDATE inbox SET state='ignored'");
+  // Even when the next queue page is full, this binding no longer has pending events.
+  for (let n = 10; n < 110; n++) f.receive(100, n, '其他聊天', { chatId: 'unknown-' + n });
+  await f.tick(250);
+  f.dispatcher.ensureSession = ensure;
+  const fresh = f.receive(500, 2, '回来了吗？');
+  await f.tick(500);
+  assert.ok(f.work(fresh));
+});
 
 async function transport(t, f) {
   const token = 'inbound-coalesce-fixture-token-00000000';
@@ -452,7 +521,7 @@ test('Node 撤回 prepare 中的租约，Python spool 立即放行同群 @ 回�
   await f.tick(4000);
   finishGroup(f, first);
   await f.tick(4001);
-  const python = (process.env.YUYU_TEST_PYTHON || 'python');
+  const python = resolve('../whale-girl-3.4.6-full/runtime/python/python.exe');
   const child = spawn(python, ['tests/fixtures/cancelled-lease-roundtrip.py', server.url,
     join(dirname(transportFile), 'sender.sqlite'), accountId, generation], {
     windowsHide: true, env: { ...process.env, YUYU_FIXTURE_TOKEN: token }, stdio: ['pipe', 'pipe', 'pipe'],

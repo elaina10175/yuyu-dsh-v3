@@ -83,7 +83,7 @@ class DiscoverTests(unittest.TestCase):
                 [
                     ("wxid_self", 0, 999),
                     ("filehelper", 0, 998),
-                    ("10000000001@chatroom", 0, 500),
+                    ("57455715849@chatroom", 0, 500),
                     ("wxid_friend", 0, 400),
                 ],
             )
@@ -97,7 +97,7 @@ class DiscoverTests(unittest.TestCase):
             ccon.executemany(
                 "INSERT INTO contact VALUES (?,?,?,?)",
                 [
-                    (1, "10000000001@chatroom", "示例测试群", ""),
+                    (1, "57455715849@chatroom", "测试交流群", ""),
                     (2, "wxid_friend", "微信昵称", "备注名"),
                     (3, "wxid_room_nick", "全局昵称", "备注名C"),
                     (4, "wxid_nick_only", "只有昵称", ""),
@@ -105,15 +105,15 @@ class DiscoverTests(unittest.TestCase):
                 ],
             )
             ext = _encode_room_ext({"wxid_room_nick": "天蚕土豆"})
-            ccon.execute("INSERT INTO chat_room VALUES (1, '10000000001@chatroom', ?)", (ext,))
+            ccon.execute("INSERT INTO chat_room VALUES (1, '57455715849@chatroom', ?)", (ext,))
             ccon.executemany("INSERT INTO chatroom_member VALUES (?,?)", [(1, 3), (1, 2), (1, 4), (1, 5)])
             ccon.commit()
             ccon.close()
 
             chats = discover_chats(FakeSnapshotSource(sess_path, contact_path))
-            self.assertEqual([c["chatId"] for c in chats], ["10000000001@chatroom", "wxid_friend"])
+            self.assertEqual([c["chatId"] for c in chats], ["57455715849@chatroom", "wxid_friend"])
             group = chats[0]
-            self.assertEqual(group["displayName"], "示例测试群")
+            self.assertEqual(group["displayName"], "测试交流群")
             self.assertEqual(
                 group["members"],
                 {

@@ -280,7 +280,7 @@ class SenderTests(unittest.TestCase):
                 now = 2000
                 if case in ('revoked', 'offline'):
                     def recheck(identity, lease):
-                        self.assertEqual(typed, [cmd['text']])
+                        self.assertEqual(typed, ['晚安'])
                         if case == 'offline':
                             raise OSError('private detail')
                         return dict(executing=False, cancelled=True)
@@ -337,8 +337,10 @@ class SenderTests(unittest.TestCase):
                               'finalMemoryChecked', 'finalSourceChecked', 'verifyExecutingDone',
                               'clickPosted', 'confirmationStarted', 'confirmed')
                     self.assertEqual([marks[k] for k in stages], list(range(2, 2 * len(stages) + 1, 2)))
-                self.assertEqual(typed, [] if case in ('same', 'database', 'gbk') else [cmd['text']])
-                self.assertEqual(clicks, [cmd['text']] if case == 'unique' else [])
+                self.assertEqual(typed, [] if case in ('same', 'database', 'gbk') else ['晚安'])
+                self.assertEqual(clicks, ['晚安'] if case == 'unique' else [])
+                if case == 'unique':
+                    self.assertTrue(self.spool.attempt(case)['zeroFocus'])
                 self.assertEqual(state['value'], '用户草稿' if case == 'switch' else '')
                 self.assertEqual(self.spool.accept_command(cmd, 2000), 'confirmed' if case == 'unique' else 'failed')
                 if case in ('revoked', 'offline'):
@@ -382,7 +384,7 @@ class SenderTests(unittest.TestCase):
             verify(db, dict(chatId='fixture-target', displayName='Fixture contact(2)'))
 
     def test_zero_focus_preclick_failures_close_commands_and_release_single_flight(self):
-        reasons = ('Input_Unreadable', 'encoding unverified', 'draft_mismatch', 'chat-mismatch',
+        reasons = ('Input_Unreadable', 'encoding unverified', 'draft_mismatch', 'chat-mismatch', 'empty_after_sanitize',
                    'chat-not-found', 'no-input-field', 'no-send-button', 'input-not-empty',
                    'tree-not-ready', 'gbk-unsupported', 'uipi-denied')
         self.evidence.find = lambda *_: self.fail('definite pre-click failure needs no evidence read')

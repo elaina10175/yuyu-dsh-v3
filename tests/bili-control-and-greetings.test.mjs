@@ -463,7 +463,7 @@ test('greetings and alerts respect delivery failure limits and use indexed looku
 });
 
 const bridgeConfig = { version: 1, mode: 'test-private', ...account,
-  pythonPath: (process.env.YUYU_TEST_PYTHON || 'python'), dbRoot: 'fixture-db', accountDirectory: 'fixture-directory',
+  pythonPath: path.resolve('../whale-girl-3.4.6-full/runtime/python/python.exe'), dbRoot: 'fixture-db', accountDirectory: 'fixture-directory',
   keysFile: 'fixture-keys.json', peers: [{ ...owner, displayName: '合成主人', alias: 'fixture-master', focusPolicy: 'background-only' }] };
 
 test('host snapshots and management expose SurfCore controls and validate management operations', async t => {

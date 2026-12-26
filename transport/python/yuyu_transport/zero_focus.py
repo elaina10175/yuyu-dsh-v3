@@ -16,8 +16,8 @@ v3 原先走「UIA SetFocus → SendKeys('{Enter}')」并强制把微信切到�
 
 相对文档的三处补充（都是本机实测逼出来的）：
 
-1. **物化兜底**：微信 4.2 上单独设 SPI 可能仅暴露少量节点，
-   可通过外部可选适配器（`YUYU_WECHAT_ADAPTER` 下的 `accessibility.wake(hwnd)`）提供补充唤醒钩子；未配置时仅走标准 Win32 `SPI_SETSCREENREADER`。
+1. **物化兜底**：微信 4.2 上单独设 SPI 只长到 2 个节点，必须再走
+   `wechatauto.accessibility.wake()` 的 gate RVA 热激活。这里自动降级。
 2. **`open_chat()`**：文档假设「已切到目标会话」，桥接要自己切，所以多点一次
    会话列表行（只点列表，不碰搜索框）。
 3. **权限**：`PostMessage` 受 UIPI 约束。微信提权、桥接不提权时全部静默失败，
@@ -32,7 +32,6 @@ import re
 import threading
 import time
 from ctypes import wintypes
-from .adapter import load_accessibility_module
 from .chat_names import norm_chat_name
 
 __all__ = [
@@ -42,6 +41,7 @@ __all__ = [
     "find_hwnd",
     "shutdown",
     "encode_gbk",
+    "strip_non_bmp",
     "norm_chat_name",
     "name_score",
     "WeChatSender",
@@ -244,20 +244,58 @@ def find_hwnd():
 
 
 def _gate_pulse(hwnd):
-    """可选外部适配器无障碍唤醒钩子（未配置外部适配器时安全降级返回 False）。
+    """把 wechatauto 的 accessibility gate 字节写成 0→1，强制 Qt 重新评估。
 
-    本开源版本不包含任何进程内存读写或 RVA 补丁代码；仅通过标准 Windows UIA 与
-    `SPI_SETSCREENREADER` 工作，或在用户显式配置 `YUYU_WECHAT_ADAPTER` 时委托其
-    `accessibility.wake(hwnd)` 钩子。
+    为什么要自己写、不用 `wechatauto.accessibility.wake()`：
+
+    - `wake(verify=True)` 用「顶层窗口类名是否以 `mmui::` 开头」判断成功。
+      微信 4.2 的主窗类名**本来就是** `mmui::MainWindow`，所以它每次都报成功，
+      哪怕 `FindAll(Descendants)` 只有 1 个节点（本机实测踩过）。
+    - 微信进程跑久了，gate 字节可能停在 1 但控件树是空的。这时再写 1 没用，
+      必须先归零再置 1，Qt 才会重新走一遍无障碍初始化。
+
+    成功与否由调用方数节点，不看返回值。
     """
-    mod = load_accessibility_module()
-    wake = getattr(mod, "wake", None)
-    if not callable(wake):
-        return False
     try:
-        return bool(wake(hwnd))
+        from wechatauto.accessibility import AccessibilityGate as G
     except Exception:
         return False
+
+    access = 0x0400 | 0x0010 | 0x0020 | 0x0008   # QI | VM_READ | VM_WRITE | VM_OP
+    kernel32 = ctypes.windll.kernel32
+    handle = None
+    try:
+        pid = G._pid_from_hwnd(hwnd)
+        if not pid:
+            return False
+        mod = G._weixin_dll_module(pid)
+        if not mod:
+            return False
+        base, _size, dll = mod
+        cands = G._qaccessible_candidate_rvas(dll)[:4]
+        if not cands:
+            return False
+        handle = kernel32.OpenProcess(access, False, pid)
+        if not handle:
+            return False
+        for rva in cands:
+            addr = int(base) + int(rva)
+            cur = G._read_process_byte(handle, addr)
+            if cur is None:
+                continue
+            if cur == 1:
+                G._write_process_byte(handle, addr, 0)
+                time.sleep(0.15)
+            G._write_process_byte(handle, addr, 1)
+        return True
+    except Exception:
+        return False
+    finally:
+        try:
+            if handle:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            pass
 
 
 def _tree_ok(info, want_edit=False):
@@ -274,7 +312,7 @@ def _ensure_tree(hwnd, log=None, unhide=True, want_edit=False):
     顺序（每一步都不碰前台）：
       1. 窗口被隐藏（缩在托盘）→ `SW_SHOWNOACTIVATE` 显示出来；
       2. 开 `SPI_SETSCREENREADER`（Qt 靠它决定要不要暴露控件树）；
-      3. 还不行就调用可选外部适配器的无障碍唤醒钩子（未配置时安全跳过）。
+      3. 还不行就写 wechatauto 的 accessibility gate 字节（0→1 重新触发）。
 
     `want_edit=True` 时「树活着但输入框不在」也算不完整（微信停在通讯录/朋友圈
     时就是这样），会继续尝试物化；实在没有就返回现状，由调用方决定点会话还是放弃。
@@ -327,7 +365,7 @@ def tree_hint(nodes):
     if nodes <= 1:
         return ("控件树只有 %d 个节点：微信没有把无障碍接口暴露出来。"
                 "常见原因：①微信缩在托盘里（窗口隐藏）——先用 --bg-probe 看 visible；"
-                "②外部可选无障碍适配器未配置或与当前微信版本不匹配；"
+                "②微信 4.2.x 的 accessibility gate 与 wechatauto 的版本表对不上；"
                 "③桥接没提权，读不动微信的控件树。" % nodes)
     return ("控件树只有 %d 个节点（物化了一半）：多半是 TreeWalker 断在中间，"
             "或微信刚启动还没长完，等 2 秒再试。" % nodes)
@@ -392,11 +430,20 @@ class WeChatSender:
             return False
         self._post(WM_SETFOCUS, 0, 0)
         time.sleep(0.10)
-        for index, unit in enumerate(units):
+        index = next_check = 0
+        while index < len(units):
             # 首批提前复核一次，缩短开始输入时的切换风险窗口。
-            if (index == 10 or index % 16 == 0) and check_continue and check_continue():
-                return False
+            if index >= next_check:
+                if check_continue and check_continue():
+                    return False
+                next_check = 10 if not index else (index // 16 + 1) * 16
+            unit = units[index]
             self._post(WM_CHAR, unit, 1)
+            index += 1
+            # 代理对连续投递，批次复核也不能插到两个码元之间。
+            if 0xD800 <= unit <= 0xDBFF and index < len(units) and 0xDC00 <= units[index] <= 0xDFFF:
+                self._post(WM_CHAR, units[index], 1)
+                index += 1
             time.sleep(char_gap)
         return True
 
@@ -423,12 +470,17 @@ class WeChatSender:
             pass
 
 
+def strip_non_bmp(text):
+    """微信 4.2 的 WM_CHAR 可能丢弃非 BMP 字符。"""
+    return "".join(ch for ch in text if ord(ch) <= 0xFFFF)
+
+
 def encode_utf16(text):
     """把文本编成 UTF-16LE 的 16 位码元序列（每个码元一个 WM_CHAR）。
 
     微信 4.2 起 `WM_CHAR` 的 wParam 不再当 GBK 字节解释，而是当**字符码**：
     发 GBK 字节会被当成 Latin-1 单字，于是「鲸鲸」变成「¾¨¾¨」。
-    所以 4.2+ 必须按 UTF-16 码元发；emoji（代理对）也靠这个自然覆盖。
+    所以 4.2+ 必须按 UTF-16 码元发。
     """
     data = str(text or "").encode("utf-16-le", "surrogatepass")
     return [int.from_bytes(data[i:i + 2], "little") for i in range(0, len(data), 2)]
@@ -619,6 +671,13 @@ def _draft_matches(actual, expected):
     return actual == expected or actual == expected.replace("\r", "").replace("\n", "")
 
 
+def _is_own_residual(draft, expected):
+    if draft is None or _is_blank(draft):
+        return False
+    remaining = iter(expected)
+    return all(ch in remaining for ch in draft if not ch.isspace())
+
+
 def detect_char_mode(hwnd=0):
     """按微信版本决定用哪种编码：4.2+ 用 UTF-16 码元，老版本仍然用 GBK 字节。
 
@@ -646,14 +705,12 @@ def detect_char_mode(hwnd=0):
             exe = ""
 
         ordered = []
-        # 1) 可选外部适配器提供的版本信息
+        # 1) 已加载的 Weixin.dll
         try:
-            acc = load_accessibility_module()
-            ver_fn = getattr(acc, "version_for_pid", None)
-            if callable(ver_fn):
-                v = ver_fn(pid)
-                if v:
-                    ordered.append(str(v))
+            from wechatauto.accessibility import AccessibilityGate
+            mod = AccessibilityGate._weixin_dll_module(pid)
+            if mod and mod[2]:
+                ordered.append(_os.path.basename(_os.path.dirname(mod[2])))
         except Exception:
             pass
         # 2) 正在跑的 exe 的版本资源
@@ -1068,6 +1125,7 @@ def send(text, chat=None, hwnd=0, log=None, char_gap=0.025,
     | no_send_button / input_not_empty | ❌ | 找不到按钮 / 输入框里还有草稿 |
     | input_unreadable / encoding_unverified / draft_mismatch | ❌ | 点发送前无法确认原文 |
     | gbk_unsupported | ❌ | 正文不能无损编码 |
+    | empty_after_sanitize | ❌ | 移除非 BMP 字符后没有可发送的正文 |
     | uipi_denied | ❌ | 微信提权了，桥接没提权 |
     | residue_left | ❌ | 点了发送但输入框没清空 |
     | input_dirty | ❌ | 点击结果不明，仅核对回执 |
@@ -1160,6 +1218,10 @@ def send(text, chat=None, hwnd=0, log=None, char_gap=0.025,
                     return False, "encoding_unverified"
             if mode not in ("gbk", "utf16"):
                 return False, "encoding_unverified"
+            if mode == "utf16":
+                text = strip_non_bmp(text)
+                if _is_blank(text):
+                    return False, "empty_after_sanitize"
             if mode == "gbk" and not strip_unencodable:
                 try:
                     if text.encode("gbk").decode("gbk") != text:
@@ -1226,7 +1288,8 @@ def send(text, chat=None, hwnd=0, log=None, char_gap=0.025,
             draft = info["value"]
             if not _draft_matches(draft, expected):
                 _MODE_CONFIRMED = None
-                if mode == "gbk" and draft == expected.encode("gbk").decode("latin-1"):
+                if (mode == "gbk" and draft == expected.encode("gbk").decode("latin-1")
+                        or mode == "utf16" and _is_own_residual(draft, expected)):
                     _clear_input(hwnd, initial, draft)
                 return False, "draft_mismatch"
             mark('draftVerified')

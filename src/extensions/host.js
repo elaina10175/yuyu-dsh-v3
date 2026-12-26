@@ -153,6 +153,7 @@ export class ExtensionHost {
     getPublicPersona = null,
     dshHome = '',
     controlBili = null,
+    startDesktop, stopDesktop, getDesktopStatus, controlDesktop,
     isOwnerControlAllowed = null,
     fetchImpl = globalThis.fetch,
     isBackupInProgress = () => false,
@@ -170,6 +171,7 @@ export class ExtensionHost {
     this.getPublicPersonaFn = getPublicPersona;
     this.dshHome = typeof dshHome === 'string' ? dshHome : '';
     this.controlBiliFn = controlBili;
+    this.desktop = { startDesktop, stopDesktop, getDesktopStatus, controlDesktop };
     this.isOwnerControlAllowedFn = isOwnerControlAllowed;
     this.fetchImpl = fetchImpl;
     this.isBackupInProgress = isBackupInProgress;
@@ -345,7 +347,7 @@ export class ExtensionHost {
     const ensureLive = () => this.#assertActive(id, generation);
     const isLive = () => !this.disposed && this.active.get(id)?.generation === generation;
 
-    return Object.freeze({
+    const api = {
       id,
       generation,
       manifest: Object.freeze({ ...manifest }),
@@ -697,13 +699,20 @@ export class ExtensionHost {
           controlBili: typeof this.controlBiliFn === 'function'
             ? (action, opts, meta) => { ensureLive(); return this.controlBiliFn(action, opts, meta); }
             : null,
+          startDesktop: () => { ensureLive(); return this.desktop.startDesktop?.(); },
+          // 停用时扩展已从 active 移除，清理仍须执行。
+          stopDesktop: this.desktop.stopDesktop,
+          getDesktopStatus: this.desktop.getDesktopStatus,
+          controlDesktop: action => { ensureLive(); return this.desktop.controlDesktop?.(action); },
           isOwnerControlAllowed: typeof this.isOwnerControlAllowedFn === 'function'
             ? () => Boolean(this.isOwnerControlAllowedFn())
             : null,
           fetch: (...args) => this.fetchImpl(...args),
         }),
       } : {}),
-    });
+    };
+    api.panels = Object.freeze({ register: api.registerPanel });
+    return Object.freeze(api);
   }
 
   emitEvent(event, payload, fromExtId = 'host') {

@@ -29,7 +29,7 @@
     const primaryModelPeer=replyingPeers.find(p=>p.modelSelection?.model)??peers.find(p=>p.modelSelection?.model)??null;
     const chatModelLabel=primaryModelPeer?.modelSelection?.model
       ?`${primaryModelPeer.modelSelection.provider?`${primaryModelPeer.modelSelection.provider} / `:''}${primaryModelPeer.modelSelection.model}${primaryModelPeer.modelSelection.reasoningEffort?` · ${primaryModelPeer.modelSelection.reasoningEffort}`:''}`
-      :(data?.localLlm?.running?(data.localLlm.config?.alias||'本地羽羽模型'):'跟随 DSH 默认模型');
+      :'跟随 DSH 默认模型';
     const biliRetryPending=Boolean(data?.bili?.interests?.retryPending||data?.bili?.alignments?.retryPending);
 
     const readinessAnswer=(()=>{
@@ -50,11 +50,14 @@
     const recoveryActions=[];
     if(failedStart)recoveryActions.push(h('button',{key:'retry-conn',className:'yuyu-btn','data-primary':true,type:'button',disabled:!!props.busy,onClick:()=>props.onAction('resume')},h(Icon,{name:'reset',size:13}),'重试恢复连接'));
     else if(paused||(state==='disabled'&&!unconfigured))recoveryActions.push(h('button',{key:'resume-wx',className:'yuyu-btn','data-primary':true,type:'button',disabled:!!props.busy,onClick:()=>props.onAction('resume')},h(Icon,{name:'play',size:13}),'恢复微信'));
-    if(unconfigured)recoveryActions.push(h('button',{key:'go-setup',className:'yuyu-btn','data-primary':true,type:'button',onClick:()=>props.onOpenSettings?.()},h(Icon,{name:'settings',size:13}),'前往完成配置'));
+    if(unconfigured)recoveryActions.push(h('button',{key:'go-setup',className:'yuyu-btn','data-primary':true,type:'button',onClick:()=>(props.onOpenWechatWizard||props.onOpenSettings)?.()},h(Icon,{name:'wechat',size:13}),'前往完成配置（微信一键接入向导）'));
+    if(props.onOpenModelCenter)recoveryActions.push(h('button',{key:'go-models',className:'yuyu-btn',type:'button',onClick:()=>props.onOpenModelCenter?.()},h(Icon,{name:'sparkle',size:13}),'模型中心'));
     if(ownerConflict||state==='chat-unavailable'||(health?.chatsFailing??0)>0)recoveryActions.push(h('button',{key:'go-sess',className:'yuyu-btn',type:'button',onClick:()=>props.onOpenSessions?.()},h(Icon,{name:'sessions',size:13}),ownerConflict?'核对主人绑定':'查看会话状态'));
     if(biliRetryPending)recoveryActions.push(h('button',{key:'retry-bili',className:'yuyu-btn',type:'button',disabled:!!props.busy,onClick:()=>props.onRetryBiliSync?.()},h(Icon,{name:'refresh',size:13}),'重试 B 站同步'));
 
-    const readinessCard=h(Card,{title:'羽羽现在能不能回消息',icon:'wechat',
+    const botName=botNameOf(data);
+    const showCoopanion=hasCoopanionExt(data);
+    const readinessCard=h(Card,{title:`${botName}现在能不能回消息`,icon:'wechat',
       right:h('div',{className:'yuyu-row'},h(Tag,{tone:readinessAnswer.tone},readinessAnswer.label),...recoveryActions)},
       h('p',{className:'yuyu-muted',style:{margin:0}},readinessAnswer.detail),
       biliRetryPending?h('div',{className:'yuyu-warn yuyu-banner',role:'status',style:{marginTop:8,marginBottom:0}},
@@ -127,24 +130,24 @@
         health?.worker?.alive?h(Tag,{tone:'info'},'PID ',health.worker.pid??'—'):null),
       readLine,failLine,storageWarnLine,chatFailLine,recoveredLine,errorLine);
 
-    const desktop=data?.core?.adapters?.coopanion;
+    const desktop=showCoopanion?data?.core?.adapters?.coopanion:null;
     const desktopLabel={connected:'已连接',waiting:'等待连接',paused:'已暂停',disabled:'未配置',error:'启动失败'}[desktop?.state];
-    const coreAction=['paused','connected','waiting'].includes(desktop?.state)
+    const coreAction=showCoopanion&&['paused','connected','waiting'].includes(desktop?.state)
       ?h('button',{className:'yuyu-btn','data-size':'sm',disabled:!!props.busy,
           onClick:()=>props.onAction(desktop.state==='paused'?'resumeDesktop':'pauseDesktop')},
           h(Icon,{name:desktop.state==='paused'?'play':'pause',size:13}),
           desktop.state==='paused'?'恢复桌宠':'暂停桌宠')
       :null;
-    const coreCard=data?.core?h(Card,{title:'羽羽 Core',icon:'core',right:coreAction},
+    const coreCard=data?.core?h(Card,{title:`${botName} Core`,icon:'core',right:coreAction},
       h(KV,{items:[
         ['Core',data.core.state==='ready'?'运行中':data.core.state==='blocked'?'等待迁移/受阻':'正在停止'],
         ['人设版本',data.persona?.currentVersion??data.persona?.last?.revision??data.persona?.remote?.revision??(data.persona?.editRevision!=null?`rev-${data.persona.editRevision}`:'待加载')],
         ['共享策略',data.core.policyRevision],
         ['记忆索引',data.core.indexer?.running?'运行中，待处理 '+(data.core.indexer.pending??'—'):'未启用'],
-        ['桌宠',desktopLabel??'未配置'],
-        desktop?.lastSeenAt?['桌宠最近连接',fmtTime(desktop.lastSeenAt)]:null
+        showCoopanion?['桌宠',desktopLabel??'未配置']:null,
+        showCoopanion&&desktop?.lastSeenAt?['桌宠最近连接',fmtTime(desktop.lastSeenAt)]:null
       ]}),
-      desktop?.error?h('div',{className:'yuyu-alert yuyu-banner',role:'alert',style:{marginTop:10,marginBottom:0}},h(Icon,{name:'alert',size:15}),desktop.error):null):null;
+      showCoopanion&&desktop?.error?h('div',{className:'yuyu-alert yuyu-banner',role:'alert',style:{marginTop:10,marginBottom:0}},h(Icon,{name:'alert',size:15}),desktop.error):null):null;
 
     const t=data?.telemetry;
     const tok=data?.tokenUsage??null;
@@ -322,7 +325,6 @@
         h('div',null,stateCard,traceCard,activityCard),
         h('div',null,tokenDetailCard,coreCard?coreCard:null,backlogCard)),
       h(LowPowerQuickCard,{data,busy:props.lowPowerBusy,onLowPowerAction:props.onLowPowerAction,onOpenSettings:props.onOpenLowPowerSettings}),
-      h(LocalLlmQuickCard,{data,busy:props.localLlmBusy,onLocalLlmAction:props.onLocalLlmAction,onSaveLocalLlm:props.onSaveLocalLlm,onOpenSettings:props.onOpenLocalLlmSettings}),
       scopeCard,
       h('details',{className:'yuyu-disclosure yuyu-ov-diag'},
         h('summary',null,

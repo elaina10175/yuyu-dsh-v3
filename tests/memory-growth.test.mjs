@@ -580,7 +580,7 @@ test('3.2.18 调度器写入 turn_speakers：群引文按原发言人落档且 g
   };
   const peer={chatType:'group',chatId:groupId,displayName:'饭友群',focusPolicy:'background-only',groupMode:'regular',replying:true,
    members:{memberA:'阿甲',memberB:'阿乙'}};
-  const owner={chatType:'private',chatId:'owner',isMaster:true,displayName:'示例主人'};
+  const owner={chatType:'private',chatId:'owner',isMaster:true,displayName:'星辰旅人'};
   const dispatcher=new TextDispatcher({
    ledger,regularGroupSessions:sessions,workspace:{id:'ws'},accountId:'acct',generation:'gen',
    peers:[peer],memoryGroup:true,groupContextTurns:6,memoryGroupMentionedContextTurns:6,
@@ -598,7 +598,7 @@ test('3.2.18 调度器写入 turn_speakers：群引文按原发言人落档且 g
   const res=handle.observe({kind:'fact',topic:'pref.food',text:'最讨厌香菜',quote:'我最讨厌香菜',subject:'person'});
   assert.equal(res.subject,'memberB');
   assert.equal(res.stage,'candidate');
-  const wrong=handle.observe({kind:'fact',topic:'pref.food',text:'对方（示例主人）最讨厌香菜',quote:'我最讨厌香菜',subject:'person'});
+  const wrong=handle.observe({kind:'fact',topic:'pref.food',text:'对方（星辰旅人）最讨厌香菜',quote:'我最讨厌香菜',subject:'person'});
   assert.deepEqual(wrong,{ok:false,saved:false,error:'misattributed-subject',note:'群聊中 subject=person 只能记录当前说话人本人，不能把关于其他群友或主人的事挂到当前发言人名下。'});
 
   // 解锁 groupOpen 后：memberB 自己的下一轮就能读出非边界候选记事，而 memberA 读不到。
@@ -618,13 +618,13 @@ test('群聊合批以精确原文纠偏到原发言人，拒绝多重命中和�
  t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
  const message=turn('今天聊点什么',{chatType:'group',chatId:'test@chatroom',senderId:'ada',eventId:'wxdb:ada'});
  message.groupMembers=new Map([
-  ['ada',new Set(['阿达'])],['bea',new Set(['阿贝'])],['owner',new Set(['主人','示例主人'])],
+  ['ada',new Set(['阿达'])],['bea',new Set(['阿贝'])],['owner',new Set(['主人','星辰旅人'])],
   ['cy',new Set(['小乔'])],['dan',new Set(['小乔'])],
  ]);
  const second={eventId:'wxdb:bea',senderId:'bea',senderName:'阿贝',text:'天天打羽毛球，挺过瘾的',section:'batch',sentAt:message.event.sentAt-1000};
  message.lineSpeakers=[{...message.event,section:'current'},second];
  const input={kind:'habit',topic:'sport.badminton',text:'阿贝常打羽毛球',quote:'天天打羽毛球',subject:'person'};
- for(const text of ['阿达最近常打羽毛球','对方（示例主人）常打羽毛球','示例主人最近常打羽毛球','小乔最近常打羽毛球']){
+ for(const text of ['阿达最近常打羽毛球','对方（星辰旅人）常打羽毛球','星辰旅人最近常打羽毛球','小乔最近常打羽毛球']){
   const result=growth.observe(message,{...input,text});
   assert.equal(result.error,'misattributed-subject');
   assert.equal(result.saved,false);

@@ -9,7 +9,7 @@ const skipReasons = { peak: '当前是高峰时段', 'peak-hours': '当前是高
   'peak-window': '当前是高峰时段', budget: '已达到额度', 'daily-budget': '已达到今日额度', 'budget-unavailable': 'token 预算暂不可用，已保守跳过', quota: '已达到额度',
   busy: '已有任务正在运行', disabled: '功能已关闭', 'not-logged-in': 'B 站账号未登录', paused: '巡逻已暂停',
   'already-running': '巡逻已在运行', 'already-paused': '巡逻已暂停', 'night-window': '当前是夜间休息时段' };
-const benignSources = new Set(['runtime-context', 'model-selection', 'repeat-tool-reminder']);
+const benignSources = new Set(['runtime-context', 'model-selection', 'repeat-tool-reminder', 'ptc-mode', 'cua-activity', 'cua-held-inputs']);
 const number = value => Number.isFinite(value) ? value : '—';
 const isProactiveRpc = rpcId => typeof rpcId === 'string' && rpcId.startsWith('yuyu:proactive:');
 

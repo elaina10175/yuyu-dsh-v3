@@ -1,10 +1,12 @@
-"""只读快照薄适配，通过可插拔外部适配器（YUYU_WECHAT_ADAPTER）读取已核对账号快照；缺 Key 时绝不扫描进程或换号。"""
+"""只读快照薄适配，绑定已核对的账号和现役库字节。缺 Key 时不扫描进程或换号。"""
 from contextlib import contextmanager
 from pathlib import Path
 import ctypes
 import sys
 from ctypes import wintypes as wt
 import hashlib
+import importlib
+import inspect
 import json
 import hmac
 import os
@@ -12,16 +14,31 @@ import re
 import struct
 import tempfile
 from xml.etree import ElementTree
-from .adapter import load_db_module
 from .database_reader import SourceUnavailable
 from .chat_names import norm_chat_name
 
-PINNED_DB_SHA256 = ""
+PINNED_DB_SHA256 = "9d4eba69e868dea8000d8acdbaed723149cf8732c52e097f23fb3b07fa5ddc55"
+
+
+def driver_module(name, required, digest, error=SourceUnavailable):
+    try:
+        module = importlib.import_module("wechatauto." + name)
+    except ModuleNotFoundError as exc:
+        if exc.name in (None, "wechatauto"):
+            raise error("wechatauto-replica not installed") from exc
+        raise error(f"wechatauto.{name} dependency unavailable") from exc
+    except (ImportError, OSError) as exc:
+        raise error(f"wechatauto.{name} import failed") from exc
+    if any(getattr(module, attr, None) is None for attr in required):
+        raise error(f"incompatible wechatauto.{name}: requires {', '.join(required)}")
+    if os.environ.get("YUYU_STRICT_WECHATAUTO_SHA256") == "1":
+        if hashlib.sha256(Path(inspect.getfile(module)).read_bytes()).hexdigest() != digest:
+            raise error(f"wechatauto.{name} bytes changed; revalidation required")
+    return module
 
 
 def pinned_module():
-    """加载外部只读数据库适配器（若配置了 PINNED_DB_SHA256 或环境变量则强制校验字节哈希）。"""
-    return load_db_module(expected_sha256=PINNED_DB_SHA256 or None)
+    return driver_module("db", ("WeChatDB", "PAGE_SZ"), PINNED_DB_SHA256)
 
 
 def fingerprint(file):
@@ -124,6 +141,7 @@ class WeChatSnapshots:
         self.account_id, self.generation = account_id, generation
         self.stable_read = stable_read
         self._quick_check_cache = {}
+        self._stamp_version = getattr(module, "STAMP_VERSION", 3)
         root = Path(db_root).resolve()
         workdir = Path(workdir).resolve()
         if workdir == root or root in workdir.parents:
@@ -132,8 +150,9 @@ class WeChatSnapshots:
         class ExistingKeysOnly(module.WeChatDB):
             def _load_or_extract_keys(db, master_key=None):
                 # 独立缓存，只读用户原有 Key 文件；不调用旧构造器的提取/自愈/换号路径。
-                values = json.loads(Path(db.keys_file).read_text(encoding="utf-8"))
-                db._keys = {k:bytes.fromhex(v) for k,v in values.items() if isinstance(v, str) and len(v) in (64, 96)}
+                values = json.loads(Path(db.keys_file).read_text(encoding="utf-8-sig"))
+                db._keys = {k:bytes.fromhex(v) for k,v in values.items()
+                            if isinstance(v, str) and re.fullmatch(r"[0-9a-fA-F]{64}(?:[0-9a-fA-F]{32})?", v)}
 
             def _refresh_db_files(db):
                 db._db_files = db._collect_db_files()
@@ -308,7 +327,10 @@ class WeChatSnapshots:
             stamp_path = Path(str(dst) + ".stamp")
             try:
                 stamp = stamp_path.read_text().split(",")
-                if len(stamp) != 6 or int(stamp[0]) != 3 or int(stamp[5]) < 0:
+                ver = int(stamp[0]) if stamp else -1
+                valid_v3 = len(stamp) == 6 and ver == 3 and int(stamp[5]) >= 0
+                valid_v4 = len(stamp) >= 13 and ver == self._stamp_version and int(stamp[5]) >= 0
+                if not (valid_v3 or valid_v4):
                     raise ValueError("invalid stamp")
                 expected = (float(stamp[1]), int(stamp[2]), float(stamp[3]), int(stamp[4]))
             except (FileNotFoundError, ValueError) as exc:

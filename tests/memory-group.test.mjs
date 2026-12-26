@@ -12,7 +12,7 @@ import {MemoryPolicy} from '../src/core/policy.js';
 
 const ACCOUNT='fixture-account';
 const OWNER='owner';
-const GROUP='10000000004@chatroom';
+const GROUP='56069324672@chatroom';
 const MEMBER='member-a';
 const MINUTE=60*1000;
 

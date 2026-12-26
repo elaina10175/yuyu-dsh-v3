@@ -1,8 +1,30 @@
+import { createHash } from 'node:crypto';
 import { lstat, readFile } from 'node:fs/promises';
 import path from 'node:path';
 
 const API = 'https://api.bilibili.com';
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const WBI_MIXIN_KEY_ENC_TAB = [
+  46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+  27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
+  37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
+  22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
+];
+const WBI_CACHE_TTL_MS = 30 * 60_000;
 export const BVID_PATTERN = /\bBV[0-9A-Za-z]{10}\b/u;
+
+function signWbiParams(params, mixinKey, nowSec = Math.floor(Date.now() / 1000)) {
+  const signed = { ...params, wts: String(nowSec) };
+  const query = Object.keys(signed)
+    .sort()
+    .map(key => {
+      const value = String(signed[key] ?? '').replace(/[!'()*]/gu, '');
+      return `${encodeURIComponent(key)}=${encodeURIComponent(value)}`;
+    })
+    .join('&');
+  const wRid = createHash('md5').update(query + mixinKey).digest('hex');
+  return `${query}&w_rid=${wRid}`;
+}
 
 export async function readBiliFile(file, { json = true } = {}) {
   if (!file || /^dm-.*\.json$/iu.test(path.basename(file))) return null;
@@ -48,6 +70,8 @@ export function createBiliApi({ home, configPath, credentialsPath, fetchImpl = g
   configPath ??= surfcore && path.join(surfcore, 'bili.config.json');
   credentialsPath ??= surfcore && path.join(surfcore, 'bili', 'credentials.json');
   let dynamicsFlight;
+  let wbiCache = null; // { mixinKey, expiresAt }
+  let wbiFlight = null;
 
   async function readConfig() {
     const config = await readBiliFile(configPath);
@@ -69,9 +93,9 @@ export function createBiliApi({ home, configPath, credentialsPath, fetchImpl = g
     return credentials;
   }
 
-  async function request(route, params, credentials) {
+  async function request(route, params, credentials, { signedQuery = null, includeDataOnError = false } = {}) {
     const url = new URL(route, API);
-    url.search = new URLSearchParams(params).toString();
+    url.search = signedQuery ?? new URLSearchParams(params).toString();
     const cookie = Object.entries({ SESSDATA: credentials?.sessdata, bili_jct: credentials?.bili_jct, buvid3: credentials?.buvid3 })
       .filter(([, value]) => typeof value === 'string' && /^[\x21-\x3a\x3c-\x7e]+$/u.test(value))
       .map(([name, value]) => `${name}=${value}`).join('; ');
@@ -88,7 +112,7 @@ export function createBiliApi({ home, configPath, credentialsPath, fetchImpl = g
       const read = async () => {
         const response = await fetchImpl(url, {
           signal: requestSignal, redirect: 'error',
-          headers: { accept: 'application/json', referer: 'https://www.bilibili.com/', ...(cookie ? { cookie } : {}) },
+          headers: { 'user-agent': UA, accept: 'application/json', referer: 'https://www.bilibili.com/', ...(cookie ? { cookie } : {}) },
         });
         if (!response.ok) return { httpStatus: response.status };
         return await response.json();
@@ -96,6 +120,7 @@ export function createBiliApi({ home, configPath, credentialsPath, fetchImpl = g
       const body = await Promise.race([interrupted, read()]);
       return body?.code === 0 ? { ok: true, data: body.data } :
         { ok: false, code: body?.code, httpStatus: body?.httpStatus,
+          ...(includeDataOnError && body?.data !== undefined ? { data: body.data } : {}),
           unavailable: typeof body?.message === 'string' && /动态.{0,8}(?:不存在|已删除|不可见|仅自己可见)/u.test(body.message),
           error: 'B 站接口暂不可用' };
     } catch {
@@ -106,12 +131,44 @@ export function createBiliApi({ home, configPath, credentialsPath, fetchImpl = g
     }
   }
 
+  async function resolveWbiMixinKey(credentials, { staleKey = null } = {}) {
+    const nowMs = Date.now();
+    if (staleKey && wbiCache?.mixinKey === staleKey) wbiCache = null;
+    if (wbiCache && wbiCache.expiresAt > nowMs) return wbiCache.mixinKey;
+    wbiFlight ??= (async () => {
+      const nav = await request('/x/web-interface/nav', {}, credentials, { includeDataOnError: true });
+      const imgUrl = String(nav?.data?.wbi_img?.img_url ?? '');
+      const subUrl = String(nav?.data?.wbi_img?.sub_url ?? '');
+      const extractKey = value => value.split('?')[0].split('/').pop()?.split('.')[0] ?? '';
+      const imgKey = extractKey(imgUrl);
+      const subKey = extractKey(subUrl);
+      const rawKey = imgKey + subKey;
+      if (imgKey.length < 32 || subKey.length < 32 || rawKey.length < 64) return null;
+      const mixinKey = WBI_MIXIN_KEY_ENC_TAB.slice(0, 32).map(idx => rawKey[idx] ?? '').join('');
+      if (mixinKey.length < 32) return null;
+      wbiCache = { mixinKey, expiresAt: Date.now() + WBI_CACHE_TTL_MS };
+      return mixinKey;
+    })().finally(() => { wbiFlight = null; });
+    return wbiFlight;
+  }
+
+  async function requestWithWbiFallback(route, params, credentials) {
+    const cachedKey = wbiCache && wbiCache.expiresAt > Date.now() ? wbiCache.mixinKey : null;
+    const first = cachedKey
+      ? await request(route, params, credentials, { signedQuery: signWbiParams(params, cachedKey) })
+      : await request(route, params, credentials);
+    if (first.ok || first.code !== -352) return first;
+    const freshKey = await resolveWbiMixinKey(credentials, { staleKey: cachedKey });
+    if (!freshKey) return first;
+    return request(route, params, credentials, { signedQuery: signWbiParams(params, freshKey) });
+  }
+
   async function fetchDynamics() {
       const [cfg, rawCred] = await Promise.all([readConfig(), readBiliFile(credentialsPath)]);
       const credentials = safeYuyuCredentials(rawCred, cfg);
       const { mid } = cfg;
       if (!mid || !credentials) return { ok: false, skipped: true };
-      const result = await request('/x/polymer/web-dynamic/v1/feed/space', { host_mid: mid, timezone_offset: '-480', features: 'itemOpusStyle' }, credentials);
+      const result = await requestWithWbiFallback('/x/polymer/web-dynamic/v1/feed/space', { host_mid: mid, timezone_offset: '-480', features: 'itemOpusStyle' }, credentials);
       if (!result.ok) return result;
       if (!Array.isArray(result.data?.items)) return { ok: false, error: 'B 站动态格式无效' };
       const items = result.data.items.filter(item => {
@@ -140,7 +197,7 @@ export function createBiliApi({ home, configPath, credentialsPath, fetchImpl = g
       if (!mid || !credentials) {
         return { ok: false, retracted: false, transient: true, error: '缺少 B 站账号凭据' };
       }
-      const result = await request('/x/polymer/web-dynamic/v1/detail',
+      const result = await requestWithWbiFallback('/x/polymer/web-dynamic/v1/detail',
         { id: dynamicId, timezone_offset: '-480', features: 'itemOpusStyle' }, credentials);
       if (!result.ok) {
         if ([404, 410].includes(result.httpStatus) || [-404, 4101131, 4101132].includes(result.code) || result.unavailable) {

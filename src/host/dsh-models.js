@@ -24,6 +24,17 @@ function extractReasoningEfforts(raw) {
   return out;
 }
 
+function fillModelCapabilities(entry, info) {
+  if (!entry.reasoningEfforts) {
+    const efforts = extractReasoningEfforts(info?.reasoning?.efforts);
+    if (efforts.length) entry.reasoningEfforts = efforts;
+  }
+  const modalities = info?.inputModalities;
+  if (entry.supportsImage === undefined && Array.isArray(modalities)) {
+    entry.supportsImage = modalities.includes('image');
+  }
+}
+
 async function withTimeout(promise, timeoutMs) {
   let timer;
   try {
@@ -77,19 +88,9 @@ export async function listDshModels(ctx, { timeoutMs = 4000 } = {}) {
       if (!modelId || seenModels.has(modelId)) continue;
       seenModels.add(modelId);
       const modelName = typeof model?.name === 'string' && model.name.trim() ? model.name.trim() : modelId;
-      const efforts = extractReasoningEfforts(model?.reasoning?.efforts);
-      models.push(efforts.length ? { id: modelId, name: modelName, reasoningEfforts: efforts } : { id: modelId, name: modelName });
-    }
-    if (typeof llm.resolveModelInfo === 'function') {
-      const infoTimeout = Math.min(800, Math.max(200, timeoutMs));
-      await Promise.all(models.map(async entryModel => {
-        if (entryModel.reasoningEfforts?.length) return;
-        try {
-          const info = await withTimeout(llm.resolveModelInfo(id, entryModel.id), infoTimeout);
-          const efforts = extractReasoningEfforts(info?.reasoning?.efforts);
-          if (efforts.length) entryModel.reasoningEfforts = efforts;
-        } catch {}
-      }));
+      const entryModel = { id: modelId, name: modelName };
+      fillModelCapabilities(entryModel, model);
+      models.push(entryModel);
     }
     const entry = { id, name, models };
     byId.set(id, entry);
@@ -108,6 +109,18 @@ export async function listDshModels(ctx, { timeoutMs = 4000 } = {}) {
     }
   }
 
+  if (typeof llm.resolveModelInfo === 'function') {
+    const infoTimeout = Math.min(800, Math.max(200, timeoutMs));
+    for (const { id, models } of providers) {
+      await Promise.all(models.map(async entryModel => {
+        if (entryModel.reasoningEfforts && entryModel.supportsImage !== undefined) return;
+        try {
+          const info = await withTimeout(llm.resolveModelInfo(id, entryModel.id), infoTimeout);
+          fillModelCapabilities(entryModel, info);
+        } catch {}
+      }));
+    }
+  }
   return { available: true, defaultRoute, providers };
 }
 
@@ -159,6 +172,7 @@ export async function streamDshText(ctx, {
   model = '',
   system = '',
   userText = '',
+  image = null,
   maxTokens = 128,
   temperature = 0,
   timeoutMs = 10_000,
@@ -184,6 +198,9 @@ export async function streamDshText(ctx, {
   if (disableReasoning && typeof llm.resolveModelInfo === 'function') {
     try {
       const info = await llm.resolveModelInfo(route.provider, route.model, reqSignal);
+      if (image && Array.isArray(info?.inputModalities) && !info.inputModalities.includes('image')) {
+        return { ok: false, error: 'image-unsupported', route, text: '' };
+      }
       const efforts = info?.reasoning?.efforts;
       if (Array.isArray(efforts) && efforts.some(item => item?.id === 'off')) {
         reasoningEffort = 'off';
@@ -200,14 +217,19 @@ export async function streamDshText(ctx, {
       model: route.model,
       purpose: 'compaction',
       ...(system ? { system: String(system) } : {}),
-      messages: [{ role: 'user', content: [{ type: 'text', text: String(userText ?? '') }] }],
+      messages: [{ role: 'user', content: [...(image ? [image] : []), { type: 'text', text: String(userText ?? '') }] }],
       maxTokens: Math.max(8, Number(maxTokens) || 128),
       temperature: Number.isFinite(temperature) ? temperature : 0,
       ...(reasoningEffort ? { reasoningEffort } : {}),
       signal: reqSignal,
     };
+    reqSignal.throwIfAborted();
     for await (const chunk of llm.stream(request)) {
       meter.observe(chunk);
+      if (chunk?.type === 'error') {
+        const code = image && (chunk.error?.code || chunk.failure?.code || chunk.code);
+        return { ok: false, error: typeof code === 'string' && code ? code : 'stream-failed', route, text: '' };
+      }
       if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') {
         text += chunk.text;
       } else if (chunk?.type === 'finish') {

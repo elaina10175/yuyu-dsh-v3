@@ -1,4 +1,6 @@
 {
+  "botName": "小鲸鱼",
+  "ownerTitle": "主人",
   "emojiLevel": "关",
   "privateMaxChars": 100,
   "groupMaxChars": 60

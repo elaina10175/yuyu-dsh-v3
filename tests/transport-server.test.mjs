@@ -201,7 +201,7 @@ test('Python spool→HTTP→宿主账本→虚拟动作→持久回执跨语言�
  await new Promise(resolve=>proxy.listen(0,'127.0.0.1',resolve));
  t.after(()=>new Promise(resolve=>proxy.close(resolve)));
  const faultUrl=`http://127.0.0.1:${proxy.address().port}/yuyu/v1`;
- const python=(process.env.YUYU_TEST_PYTHON || 'python');
+ const python=path.resolve('../whale-girl-3.4.6-full/runtime/python/python.exe');
  const run=await new Promise((resolve,reject)=>{
   const child=spawn(python,['tests/fixtures/transport-roundtrip.py',faultUrl,root],{windowsHide:true,env:{...process.env,YUYU_FIXTURE_TOKEN:token},stdio:['ignore','pipe','pipe']});
   let out='',err='';child.stdout.on('data',b=>out+=b);child.stderr.on('data',b=>err+=b);

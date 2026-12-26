@@ -73,9 +73,9 @@ test('反误杀：meta-reply、silence、leak-guard 与 redactDiagnostic 不误�
   assert.equal(isSilentReply('哼，跟我没关系，我先不说话了。', { allowNarration: false }), false);
   assert.equal(isSilentReply('好的[SKIP]', { allowNarration: false }), true);
   // 主人私聊放行普通本机路径，继续拦截凭据路径；非主人/群聊继续拦截本地路径
-  assert.equal(guardOutboundText('脚本在 C:\\Users\\sample\\project\\test.js', {}, { allowLocalPath: true }).blocked, false);
-  assert.equal(guardOutboundText('凭据在 C:\\Users\\sample\\.dsh\\yuyu-v3\\credentials.json', {}, { allowLocalPath: true }).blocked, true);
-  assert.equal(guardOutboundText('脚本在 C:\\Users\\sample\\project\\test.js').blocked, true);
+  assert.equal(guardOutboundText('脚本在 C:\\Users\\DemoUser\\Desktop\\yvyv\\test.js', {}, { allowLocalPath: true }).blocked, false);
+  assert.equal(guardOutboundText('凭据在 C:\\Users\\DemoUser\\.dsh\\yuyu-v3\\credentials.json', {}, { allowLocalPath: true }).blocked, true);
+  assert.equal(guardOutboundText('脚本在 C:\\Users\\DemoUser\\Desktop\\yvyv\\test.js').blocked, true);
   // redactDiagnostic 不再把中文后的 /英文 误抹成 <path>
   assert.equal(redactDiagnostic('主人/admin 请求 /v1/embeddings 失败'), '主人/admin 请求 /v1/embeddings 失败');
 });

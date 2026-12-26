@@ -396,10 +396,7 @@ export class GroupObserver {
     if (previousSummary) parts.push(`【之前的群聊梗概】\n${previousSummary}`);
     parts.push(`【新增群聊记录（${lines.length} 条）】\n${lines.join('\n')}`);
 
-    const gateJudge = this.groupGate.settings().wakeJudge ?? {};
-    const inheritJudgeRoute = !this.config.provider && this.config.model === 'auto';
-    const provider = inheritJudgeRoute ? (gateJudge.provider ?? '') : this.config.provider;
-    const model = inheritJudgeRoute ? (gateJudge.model || 'auto') : this.config.model;
+    const { provider, model } = this.config;
     const revisionAtStart = this.boundary.revision;
 
     const res = await this.#measure('summarizeMs', () => this.summarizeRunner({
@@ -731,10 +728,7 @@ export class GroupObserver {
 
     const batch = readable.slice(0, 36);
     const batchLast = batch[batch.length - 1];
-    const gateJudge = this.groupGate?.settings?.().wakeJudge ?? {};
-    const inheritRoute = !this.config.provider && this.config.model === 'auto';
-    const provider = inheritRoute ? (gateJudge.provider ?? '') : this.config.provider;
-    const model = inheritRoute ? (gateJudge.model || 'auto') : this.config.model;
+    const { provider, model } = this.config;
     this.ledger.db.prepare(`
       INSERT INTO wechat_group_memory_daily(day,calls) VALUES (?,1)
       ON CONFLICT(day) DO UPDATE SET calls=calls+1

@@ -44,7 +44,7 @@ def assert_no_legacy_writer():
         if args is None:
             raise UIBlocked('writer ownership cannot be established')
         command = ' '.join(args).lower()
-        if any(word in command for word in ('legacy_bridge.py','restart-bridge.bat','start-bridge.bat')):
+        if any(word in command for word in ('wechatauto_bridge.py','restart-bridge.bat','start-bridge.bat')):
             raise UIBlocked('legacy bridge or guardian is active')
     for port in (8787,47821):
         with socket.socket() as sock:

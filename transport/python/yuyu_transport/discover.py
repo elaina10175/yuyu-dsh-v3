@@ -229,7 +229,7 @@ def _group_members(
     return members_by_group
 
 
-def discover_chats(source, limit=500):
+def discover_chats(source, limit=500, *, wizard=False):
     """枚举这台账号上「能对话的聊天」。
 
     返回 [{'chatId','chatType','displayName','members'?}]，按「群在前、私聊在后，名字排序」，
@@ -237,24 +237,41 @@ def discover_chats(source, limit=500):
     """
     with source.open_sessions() as sessions:
         rows = sessions.execute(
-            "SELECT username FROM SessionTable WHERE is_hidden=0 ORDER BY sort_timestamp DESC LIMIT ?",
+            "SELECT username,sort_timestamp FROM SessionTable WHERE is_hidden=0 ORDER BY sort_timestamp DESC LIMIT ?",
             (limit,)
         ).fetchall()
     chat_ids = []
-    seen = set()
+    times = {}
     for row in rows:
         chat_id = row[0]
-        if not isinstance(chat_id, str) or not chat_id or chat_id in seen:
+        if not isinstance(chat_id, str) or not chat_id or chat_id in times:
             continue
         # 自己的账号不是聊天；系统号与公众号不建会话。
         if chat_id == source.account_id or is_system(chat_id):
             continue
-        seen.add(chat_id)
+        times[chat_id] = row[1]
         chat_ids.append(chat_id)
 
     group_ids = [chat_id for chat_id in chat_ids if is_group(chat_id)]
     with source.open_contacts() as contacts:
         names = _contact_names(contacts)
+        if wizard:
+            # 向导只需要总数，不加载成员身份，也不受上报成员数预算影响。
+            counts = {}
+            if group_ids:
+                try:
+                    counts = dict(contacts.execute(
+                        "SELECT r.username, count(m.member_id) FROM chat_room r "
+                        "JOIN chatroom_member m ON m.room_id=r.id "
+                        "WHERE r.username IN (SELECT value FROM json_each(?)) GROUP BY r.username",
+                        (json.dumps(group_ids),)))
+                except sqlite3.OperationalError:
+                    pass  # 部分版本没有成员表。
+            return dict(
+                privateChats=[dict(chatId=c, name=names.get(c) or c, lastTime=times[c])
+                              for c in chat_ids if not is_group(c)],
+                groups=[dict(chatId=c, name=names.get(c) or c, memberCount=counts.get(c, 0))
+                        for c in group_ids])
         members_by_group = _group_members(contacts, group_ids, names)
     chats = []
     for chat_id in chat_ids:

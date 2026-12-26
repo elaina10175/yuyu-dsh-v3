@@ -59,14 +59,60 @@ export class NativeSessions {
     if(fromEvents)return fromEvents;
     return null;
   }
+  async inspectRaw(sessionId,signal){
+    signal?.throwIfAborted?.();
+    const attached=this.ctx?.sessions?.get?.(sessionId);
+    if(attached!==undefined&&attached?.header&&typeof attached.snapshotEvents==='function'){
+      return{
+        meta:attached.header,
+        inheritedEventCount:attached.inheritedEventCount,
+        events:attached.snapshotEvents(),
+      };
+    }
+    const sessionQuery=readOptionalService(this.ctx,'sessionQuery');
+    if(typeof sessionQuery?.observeSession==='function'){
+      try{
+        const obs=await sessionQuery.observeSession(sessionId,{
+          ...(signal===undefined?{}:{signal}),
+          projectionMode:'none',
+        });
+        try{
+          signal?.throwIfAborted?.();
+          if(!obs||obs.header?.cwd===undefined){
+            const err=new Error(`session "${sessionId}" not found`);
+            err.code='session/not-found';
+            throw err;
+          }
+          return{
+            meta:obs.header,
+            inheritedEventCount:obs.inheritedEventCount,
+            events:obs.events?[...obs.events]:[],
+          };
+        }finally{
+          if(typeof obs?.[Symbol.dispose]==='function')obs[Symbol.dispose]();
+          else if(typeof obs?.dispose==='function')obs.dispose();
+        }
+      }catch(error){
+        if(error?.code==='SESSION_QUERY_SESSION_NOT_FOUND'){
+          const err=new Error(`session "${sessionId}" not found`);
+          err.code='session/not-found';
+          throw err;
+        }
+        throw error;
+      }
+    }
+    if(typeof this.ctx?.sessionController?.inspect==='function'){
+      return this.ctx.sessionController.inspect(sessionId,signal);
+    }
+    throw new Error('宿主缺少会话读取接口（sessionQuery / sessionController.inspect）');
+  }
   async readModelSelection(sessionId,signal){
     if(!sessionId)return null;
     signal?.throwIfAborted?.();
     const live=this.peekModelSelection(sessionId);
     if(live)return live;
-    if(typeof this.ctx?.sessionController?.inspect!=='function')return null;
     try{
-      const snapshot=await this.ctx.sessionController.inspect(sessionId,signal);
+      const snapshot=await this.inspectRaw(sessionId,signal);
       signal?.throwIfAborted?.();
       return selectionFromEvents(snapshot?.events)??normalizeModelSelection(snapshot?.meta?.config);
     }catch(error){
@@ -151,13 +197,13 @@ export class NativeSessions {
   async belongsTo(sessionId,signal) {
     try{await this.inspect(sessionId,signal);return true;}
     catch(error){
-      if(String(error?.message??'').includes('不属于羽羽 preset'))return false;
+      if(error?.code==='session/not-found'||String(error?.message??'').includes('不属于羽羽 preset'))return false;
       throw error;
     }
   }
   async inspect(sessionId,signal) {
     signal.throwIfAborted();
-    const snapshot=await this.ctx.sessionController.inspect(sessionId,signal);
+    const snapshot=await this.inspectRaw(sessionId,signal);
     const selected=snapshot.events.filter(e=>e.type==='agent-preset/selected').at(-1)?.data.agentPreset??snapshot.meta.agentPreset;
     if(selected!==this.preset)throw new Error('绑定会话不属于羽羽 preset');
     return snapshot;

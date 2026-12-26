@@ -9,10 +9,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from yuyu_transport.adapter import ADAPTER_ENV, adapter_package_name
 from yuyu_transport.wechat_snapshots import WeChatSnapshots, pinned_module
+from yuyu_transport.windows_uia import UIBlocked, uia_module
 from yuyu_transport.database_reader import DatabaseReader, SourceUnavailable
 from yuyu_transport.spool import Spool, encoded
 from test_database_reader import CHAT, SCHEMA, TABLE
@@ -35,20 +36,6 @@ def encrypt_page(page, number, module):
     return before_mac + mac
 
 
-class AdapterContractTests(unittest.TestCase):
-    def test_unconfigured_adapter_fails_closed(self):
-        with patch.dict(os.environ, {ADAPTER_ENV: ""}, clear=False):
-            with self.assertRaises(SourceUnavailable):
-                pinned_module()
-
-    def test_mismatched_pinned_hash_fails_closed(self):
-        with patch.dict(os.environ, {ADAPTER_ENV: "yuyu_transport"}, clear=False), \
-             patch("yuyu_transport.wechat_snapshots.PINNED_DB_SHA256", "0" * 64):
-            with self.assertRaises(SourceUnavailable):
-                pinned_module()
-
-
-@unittest.skipUnless(adapter_package_name(), "requires external YUYU_WECHAT_ADAPTER package")
 class SnapshotTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="yuyu-encrypted-")
@@ -156,6 +143,24 @@ class SnapshotTests(unittest.TestCase):
                             self.fail("unverified snapshot was yielded")
                 self.assertNotIn(self.shard, self.source._quick_check_cache)
 
+    def test_v4_thirteen_field_stamp_is_accepted_when_fresh(self):
+        with self.source.open(self.shard):
+            pass
+        snapshot = self.root / "cache" / self.shard.replace(os.sep, "__")
+        stamp = Path(str(snapshot) + ".stamp")
+        fields = stamp.read_text().split(",")
+        self.assertEqual(len(fields), 6)
+        v4_fields = ["4", *fields[1:6], "1", "0", "0", "-1", "0", "0", "shmfp"]
+        stamp.write_text(",".join(v4_fields))
+        old_ver = self.source._stamp_version
+        self.source._stamp_version = 4
+        try:
+            with patch.object(self.source.db, "_open", side_effect=lambda _: sqlite3.connect(snapshot)):
+                with self.source.open(self.shard) as conn:
+                    self.assertIsNotNone(conn)
+        finally:
+            self.source._stamp_version = old_ver
+
     def test_desktop_subprocess_checks_current_changed_and_unavailable_sources(self):
         source_id = "wxdb:" + hashlib.sha256(encoded(["fixture", "epoch-a", CHAT, self.shard, 1]).encode()).hexdigest()
         proof = dict(sourceEventId=source_id, sourceCursor=encoded(dict(shard=self.shard, localId=1)),
@@ -235,7 +240,30 @@ class SnapshotTests(unittest.TestCase):
                 with self.source.open(self.shard):
                     self.fail("same-size stale WAL must be rejected")
 
-    def test_unknown_dependency_bytes_fail_closed(self):
-        with patch("yuyu_transport.wechat_snapshots.PINNED_DB_SHA256", "different"):
-            with self.assertRaises(SourceUnavailable):
+
+class DriverTests(unittest.TestCase):
+    def test_default_accepts_compatible_driver_without_reading_hash_or_version(self):
+        driver = SimpleNamespace(WeChatDB=object, PAGE_SZ=4096, WeChatUIA=object)
+        with patch.dict(os.environ, YUYU_STRICT_WECHATAUTO_SHA256="0"), \
+                patch("importlib.import_module", return_value=driver):
+            self.assertEqual(pinned_module().PAGE_SZ, 4096)
+            self.assertIs(uia_module().WeChatUIA, object)
+
+    def test_unknown_dependency_bytes_fail_closed_only_in_strict_mode(self):
+        with patch.dict(os.environ, YUYU_STRICT_WECHATAUTO_SHA256="1"), \
+                patch("inspect.getfile", return_value=__file__), patch("importlib.import_module") as load:
+            load.return_value.PAGE_SZ = 4096
+            with self.assertRaisesRegex(SourceUnavailable, "bytes changed"):
                 pinned_module()
+            with self.assertRaisesRegex(UIBlocked, "bytes changed"):
+                uia_module()
+
+    def test_missing_package_and_incompatible_api_are_distinct(self):
+        with patch("importlib.import_module", side_effect=ModuleNotFoundError(name="wechatauto")):
+            with self.assertRaisesRegex(SourceUnavailable, "wechatauto-replica not installed"):
+                pinned_module()
+        with patch("importlib.import_module", return_value=object()):
+            with self.assertRaisesRegex(SourceUnavailable, "PAGE_SZ"):
+                pinned_module()
+            with self.assertRaisesRegex(UIBlocked, "WeChatUIA"):
+                uia_module()

@@ -1,7 +1,7 @@
 // 羽羽 Agent 扩展桥：将 ExtensionHost 的动态工具与瞬时实时上下文接入 DSH Agent。
 // 扩展热启停时，下一轮立即同步工具注册与可见性，无需重启 DSH。
 
-const BENIGN_SOURCES = new Set(['runtime-context', 'model-selection', 'repeat-tool-reminder']);
+const BENIGN_SOURCES = new Set(['runtime-context', 'model-selection', 'repeat-tool-reminder', 'ptc-mode', 'cua-activity', 'cua-held-inputs']);
 const isProactiveRpc = rpcId => typeof rpcId === 'string' && rpcId.startsWith('yuyu:proactive:');
 
 function activeTurnInputState(agent) {

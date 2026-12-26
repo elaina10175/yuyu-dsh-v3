@@ -278,11 +278,12 @@
       if(baseVerRef.current===null&&Number.isSafeInteger(d?.configVersion))baseVerRef.current=d.configVersion;
       setDraft({...form,...next});
     };
+    const showDesktop=hasCoopanionExt(d);
     const waitingOwnerUnified=!form.ownerUnified&&form.ownerRecentBridge;
     const fallbackScopes=()=>{
       const bridgeSet=new Set(bridgeChatsList);
       const bridgeModeLabel=form.trustedRecentBridgeMode==='overlap-only'?'保守模式（仅关键词重叠）':'自然模式（方案B）';
-      const list=[{
+      const list=showDesktop?[{
         kind:'desktop',
         label:'桌宠（Coopanion）',
         longTerm:form.ownerUnified?'主人非敏感长期记忆 + 跨端互通':'仅桌宠本端记忆',
@@ -291,7 +292,7 @@
           :'未开启',
         recentBridgeState:form.ownerRecentBridge?(form.ownerUnified?'active':'waiting'):'off',
         rule:form.ownerUnified?'主人域全通':'主人域全通（已关闭）',
-      }];
+      }]:[];
       for(const p of d?.peers??[]){
         if(!p?.chatId)continue;
         if(p.isMaster){
@@ -324,7 +325,7 @@
       return{hiddenOrdinaryCount:0,items:list};
     };
     const effective=sharing.effectiveScopes??fallbackScopes();
-    const scopeRows=Array.isArray(effective?.items)?effective.items:[];
+    const scopeRows=(Array.isArray(effective?.items)?effective.items:[]).filter(it=>showDesktop||it?.kind!=='desktop');
     return h(Card,{title:'跨端统一记忆',icon:'shield'},
       h('form',{onSubmit:async e=>{
         e.preventDefault();
@@ -338,7 +339,7 @@
         if(ok){baseVerRef.current=null;setDraft(null);}
       }},
         h('div',{className:'yuyu-setting-list'},
-          h(SwitchRow,{checked:form.ownerUnified,onChange:v=>patchDraft({ownerUnified:v}),label:'主人域全通（桌宠 ↔ 微信主人私聊 ↔ 群经历自动互通）'}),
+          h(SwitchRow,{checked:form.ownerUnified,onChange:v=>patchDraft({ownerUnified:v}),label:showDesktop?'主人域全通（桌宠 ↔ 微信主人私聊 ↔ 群经历自动互通）':'主人域全通（微信主人私聊 ↔ 群经历自动互通）'}),
           h(SwitchRow,{checked:form.ownerRecentBridge,onChange:v=>patchDraft({ownerRecentBridge:v}),
             label:'跨端近期动态桥接（自然接上另一端刚聊过的话题）',
             hint:waitingOwnerUnified?'等待开启主人域全通：已保留以下时间与条数，但暂不实际注入':null}),
@@ -358,7 +359,7 @@
               h(Tag,{tone:'warn'},'等待开启主人域全通'),
               h('span',{className:'yuyu-muted'},'近期桥接的时间（',form.ownerRecentHours,' 小时）和条数（',form.ownerRecentItems,' 条）已保留，打开「主人域全通」后自动生效。'))
           :null,
-        h('p',{className:'yuyu-muted',style:{margin:'8px 0 0'}},'仅对已绑定主人的桌宠与私聊生效；标为保密、密码口令与已撤回消息始终硬拦截。已信任会话（',trustedList.length,'）：',trustedNames.length?trustedNames.join('、'):'无','；其中开启主人在场近期桥接（',bridgeChatsList.length,' 群）：',bridgeNames.length?bridgeNames.join('、'):'无','。'),
+        h('p',{className:'yuyu-muted',style:{margin:'8px 0 0'}},showDesktop?'仅对已绑定主人的桌宠与私聊生效；标为保密、密码口令与已撤回消息始终硬拦截。已信任会话（':'仅对已绑定主人的私聊生效；标为保密、密码口令与已撤回消息始终硬拦截。已信任会话（',trustedList.length,'）：',trustedNames.length?trustedNames.join('、'):'无','；其中开启主人在场近期桥接（',bridgeChatsList.length,' 群）：',bridgeNames.length?bridgeNames.join('、'):'无','。'),
         !form.ownerUnified&&trustedList.length>0
           ?h('p',{className:'yuyu-warn yuyu-banner',style:{marginTop:8,marginBottom:0}},h(Icon,{name:'info',size:15}),'提示：虽然当前关闭了「主人域全通」，上面列出的已信任会话仍可读取主人非敏感长期记忆；如需彻底隔离，请到「会话与提醒」页逐个关闭。')
           :null,
@@ -511,20 +512,25 @@
       });
     },[rotation?.enabled,rotation?.maxTurns,rotation?.maxChars,rotation?.summaryEvery]);
 
-    const [catRaw,setCat]=React.useState('chat');
-    const cat=['chat','memory','hardware','media','system'].includes(catRaw)?catRaw:'chat';
+    const [catRaw,setCat]=React.useState('models');
+    const cat=['models','wechat-wizard','chat','memory','hardware','media','system'].includes(catRaw)?catRaw:'models';
 
     const jump=id=>{try{document.getElementById(id)?.scrollIntoView?.({behavior:'smooth',block:'start'});}catch{}};
+    const jumpSection=id=>{
+      if(id==='yuyu-sec-model-center')setCat('models');
+      else if(id==='yuyu-sec-wechat-wizard')setCat('wechat-wizard');
+      else if(id==='yuyu-sec-low-power')setCat('hardware');
+      else if(id==='yuyu-sec-gate')setCat('chat');
+      else if(id==='yuyu-sec-memory')setCat('memory');
+      else if(id==='yuyu-sec-vision'||id==='yuyu-sec-public-read')setCat('media');
+      else if(id==='yuyu-sec-system')setCat('system');
+      setTimeout(()=>jump(id),30);
+    };
     React.useEffect(()=>{
       const pending=props.pendingSectionRef?.current;
       if(pending){
         props.pendingSectionRef.current='';
-        if(pending==='yuyu-sec-low-power'||pending==='yuyu-sec-local-llm')setCat('hardware');
-        else if(pending==='yuyu-sec-gate')setCat('chat');
-        else if(pending==='yuyu-sec-memory')setCat('memory');
-        else if(pending==='yuyu-sec-vision'||pending==='yuyu-sec-public-read')setCat('media');
-        else if(pending==='yuyu-sec-system')setCat('system');
-        setTimeout(()=>jump(pending),30);
+        jumpSection(pending);
       }
     },[props.pendingSectionRef]);
 
@@ -766,19 +772,25 @@
       :null;
 
     const categories=[
+      ['models','模型中心','sparkle'],
+      ['wechat-wizard','微信一键接入','wechat'],
       ['chat','对话与群聊','wechat'],
       ['memory','记忆与上下文','shield'],
-      ['hardware','本地模型与低功耗','moon'],
+      ['hardware','低功耗与显示','moon'],
       ['media','识图与联网','eye'],
       ['system','诊断与备份','activity'],
     ];
 
-    // 5 个分类面板保持挂载并用 data-active 切换可见性，保护未保存草稿与跨卡 configVersion 冲突校验
+    // 7 个分类面板保持挂载并用 data-active 切换可见性，保护未保存草稿与跨卡 configVersion 冲突校验
     return h('div',{className:'yuyu-pane yuyu-settings-layout'},
       h('nav',{className:'yuyu-settings-rail','aria-label':'设置分类导航'},
         ...categories.map(([id,label,iconName])=>h('button',{key:id,type:'button',className:'yuyu-rail-btn','aria-current':cat===id?'true':undefined,onClick:()=>setCat(id)},
           h(Icon,{name:iconName,size:15}),label))),
       h('div',{style:{minWidth:0}},
+        h('div',{className:'yuyu-set-pane','data-active':cat==='models'?'true':'false'},
+          h(ModelCenterPanel,{data,onOpenSessions:props.onOpenSessions,onJumpSection:jumpSection,onRefresh:props.onRefresh})),
+        h('div',{className:'yuyu-set-pane','data-active':cat==='wechat-wizard'?'true':'false'},
+          h(WechatWizardPanel,{data,onRefresh:props.onRefresh})),
         h('div',{className:'yuyu-set-pane','data-active':cat==='chat'?'true':'false',id:'yuyu-sec-gate'},
           h(Card,{title:'群聊接话',icon:'wechat'},gateForm),
           h(NaturalChatCard,{data,busy:props.busy,onSave:props.onSaveNaturalChat}),
@@ -794,12 +806,10 @@
           h(Card,{title:'跨会话',icon:'users'},crossForm)),
         h('div',{className:'yuyu-set-pane','data-active':cat==='hardware'?'true':'false'},
           h('div',{id:'yuyu-sec-low-power'},
-            h(LowPowerSettingsCard,{data,busy:props.lowPowerBusy,onLowPowerAction:props.onLowPowerAction,onSaveLowPower:props.onSaveLowPower})),
-          h('div',{id:'yuyu-sec-local-llm'},
-            h(LocalLlmSettingsCard,{data,busy:props.localLlmBusy,onLocalLlmAction:props.onLocalLlmAction,onSaveLocalLlm:props.onSaveLocalLlm}))),
+            h(LowPowerSettingsCard,{data,busy:props.lowPowerBusy,onLowPowerAction:props.onLowPowerAction,onSaveLowPower:props.onSaveLowPower}))),
         h('div',{className:'yuyu-set-pane','data-active':cat==='media'?'true':'false'},
           h('div',{id:'yuyu-sec-vision'},
-            h(Card,{title:'识图',icon:'eye'},visionStats,visionForm)),
+            h(Card,{title:'识图',icon:'eye',right:h('button',{type:'button',className:'yuyu-btn','data-size':'sm',onClick:()=>jumpSection('yuyu-sec-model-center')},'在模型中心配置密钥与连通测试 →')},visionStats,visionForm)),
           h('div',{id:'yuyu-sec-public-read'},
             h(PublicReadCard,{capability:'webSearch',data,busy:props.publicReadBusy,onSaveCapability:props.onSaveCapability}))),
         h('div',{className:'yuyu-set-pane','data-active':cat==='system'?'true':'false',id:'yuyu-sec-system'},

@@ -131,7 +131,7 @@ const fixture = {
   stateSince: 1794000000000,
   lastProblem: null,
   memoryEnabled: true,
-  peers: [{ name: '示例主人', chatType: 'private' }, { name: '测试群', chatType: 'group' }],
+  peers: [{ name: '星辰旅人', chatType: 'private' }, { name: '测试群', chatType: 'group' }],
   health: {
     at: 1794000005000, lastReadOkAt: 1794000004000, lastReadOkAgeSec: 4,
     lastReadFailureCode: null, consecutiveReadFailures: 0, readAttempts: 120,
@@ -157,7 +157,7 @@ test('UI-A：面板渲染出六个分区和关键状态文案', () => {
   }
   assert.ok(html.includes('运行中'), '应显示运行状态');
   assert.ok(html.includes('暂停'), '运行中时应给出暂停主操作');
-  assert.ok(html.includes('示例主人'), '应列出已启用会话');
+  assert.ok(html.includes('星辰旅人'), '应列出已启用会话');
   assert.ok(html.includes('测试群'));
 });
 
@@ -297,14 +297,14 @@ test('UI-A：会话页按聊天列出会话，标出不回应的那些并给打�
   const withChats = {
     ...fixture,
     peers: [
-      { chatId: 'wxid_a', name: '示例主人', chatType: 'private', focusPolicy: 'foreground-allowed', replying: true, sessionId: 'session-a' },
+      { chatId: 'wxid_a', name: '星辰旅人', chatType: 'private', focusPolicy: 'foreground-allowed', replying: true, sessionId: 'session-a' },
       { chatId: '123@chatroom', name: '汽修二班交流群', chatType: 'group', focusPolicy: 'background-only', groupMode: 'regular', replying: false, sessionId: null },
     ],
     conversations: [{ session_id: 'session-a', chat_id: 'wxid_a', chat_type: 'private' }],
     dispatcher: { rebinds: [], registry: { enabled: true, total: 2, replying: 1 }, groupChat: { enabled: false, engagedMinutes: 6, freeChatChance: 0, cooldownSec: 0, maxRepliesPerMinute: 3, maxRepliesPerTenMinutes: 8, maxRepliesPerHour: 40, quiet: false } },
   };
   const html = renderPanel(withChats, 'sessions');
-  for (const label of ['全部聊天', '示例主人', '汽修二班交流群', '打开会话', '会话待建立', '关闭回应', '打开接话', '自动发现已开启']) {
+  for (const label of ['全部聊天', '星辰旅人', '汽修二班交流群', '打开会话', '会话待建立', '关闭回应', '打开接话', '自动发现已开启']) {
     assert.ok(html.includes(label), '会话页缺少：' + label);
   }
   assert.ok(html.includes('不回应（只记录）'), '关掉的聊天要明确写不回应而不是「所有消息」');
@@ -506,9 +506,15 @@ test('UI-B：侧栏使用统一线性 SVG 图标、顶部渲染嵌入头像，�
   };
 
   const sideTree = Sidebar();
-  const sideSvgs = findNodes(sideTree, n => n.type === 'svg');
-  assert.equal(sideSvgs.length, 1, '侧栏入口应渲染统一的 SVG 图标而非单字');
+  const sideImgs = findNodes(sideTree, n => n.type === 'img');
+  assert.equal(sideImgs.length, 1, '侧栏入口默认应渲染 avatar 槽位头像图片');
+  assert.equal(sideImgs[0].props?.src, '/api/yuyu/assets/avatar.webp');
+  assert.equal(typeof sideImgs[0].props?.onError, 'function', '侧栏头像加载失败时应提供回退回调');
   assert.equal(render(sideTree), '', '侧栏图标插槽不应回退为纯文字');
+  React.__seed(['/api/yuyu/assets/avatar.webp', true]);
+  const fallbackSideTree = Sidebar();
+  const sideSvgs = findNodes(fallbackSideTree, n => n.type === 'svg');
+  assert.equal(sideSvgs.length, 1, '侧栏头像失败时应回退为统一线性 SVG 鲸鱼图标');
 
   React.__seed([fixture, '', '', '', 'overview', '', null, '', null, null]);
   const panelTree = Panel({ uiWorkspace: { openSession() {} } });
@@ -2222,7 +2228,7 @@ test('3.7.6 会话页显示绑定模型徽标，设置页始终可见会话轮�
         modelSelection: { provider: 'google', model: 'gemini-3.8-flash', reasoningEffort: 'low' },
       },
       {
-        chatId: '10000000004@chatroom', name: '测试群', chatType: 'group', focusPolicy: 'background-only',
+        chatId: '56069324672@chatroom', name: '测试群', chatType: 'group', focusPolicy: 'background-only',
         groupMode: 'regular', isMaster: false, replying: true, sessionId: 's-group',
         modelSelection: { provider: 'google-free', model: 'gemini-3.5-flash-lite' },
       },
@@ -2470,9 +2476,9 @@ test('3.7.10 提醒部分送达、暂停提示、本地模型生效/待重启地
   assert.ok(proactiveHtml.includes('部分送达'), '部分送达提醒应标出「部分送达」');
   assert.ok(proactiveHtml.includes('定时提醒在恢复前不会自动发出'), '暂停时应明确提示提醒不会发出');
   const overviewHtml = renderPanel(richData, 'overview');
-  assert.ok(overviewHtml.includes('生效地址：127.0.0.1:8080') && overviewHtml.includes('待重启新地址：127.0.0.1:8081'));
+  assert.ok(!overviewHtml.includes('本地羽羽模型'), 'v5.0.0 公开版总览页不应渲染私用本地羽羽模型卡片');
   const settingsHtml = renderPanel(richData, 'settings');
-  assert.ok(settingsHtml.includes('http://127.0.0.1:8080/v1') && settingsHtml.includes('http://127.0.0.1:8081/v1'));
+  assert.ok(!settingsHtml.includes('本地羽羽模型服务（llama-server）'), 'v5.0.0 公开版设置页不应渲染私用 llama-server 卡片');
 
   // 1. 异步搜索乱序防覆盖 + configVersion 携带与 409 冲突提示
   let resolveFirstSearch;
@@ -2641,7 +2647,7 @@ test('3.8.0 首屏问答、四种核心状态、C2 五步脱敏诊断与记忆�
       id: 'trace00000001',
       at: 1794000009000,
       chatType: 'private',
-      chatName: '示例主人',
+      chatName: '星辰旅人',
       category: 'unknown',
       summary: '发送结果未知，请先对照微信聊天确认，严禁重发',
       canResend: false,
@@ -2685,9 +2691,7 @@ test('3.8.0 首屏问答、四种核心状态、C2 五步脱敏诊断与记忆�
   assert.ok(readyHtml.includes('羽羽现在能不能回消息') && readyHtml.includes('可以正常回复'), '就绪态首屏应回答可以正常回复');
   assert.ok(readyHtml.includes('deepseek / deepseek-chat') && readyHtml.includes('喝水提醒'), '首屏应展示当前聊天模型与下一条提醒');
   assert.ok(readyHtml.includes('重名或目标不符，已拦截发送') && !readyHtml.includes('blocked:target-mismatch'), 'C2 应翻译原因码且不泄原始 blocked 代码');
-  const summaryPos = readyHtml.indexOf('启动、显存与闲置休眠参数');
-  const gpuPos = readyHtml.indexOf('2048 / 8192 MiB');
-  assert.ok(summaryPos >= 0 && gpuPos > summaryPos, 'GPU 与显存细节应收敛到折叠详情中');
+  assert.ok(!readyHtml.includes('启动、显存与闲置休眠参数'), 'v5.0.0 公开版总览页已移除私用本地羽羽模型卡片');
 
   const partialHtml = renderPanel({
     ...readyData,
@@ -2723,7 +2727,7 @@ test('3.8.0 首屏问答、四种核心状态、C2 五步脱敏诊断与记忆�
     quote: '我平常只喝黑咖啡',
     saidAt: 1794000000000,
     updatedAt: 1794001000000,
-    sourceLabel: '私聊 · 示例主人',
+    sourceLabel: '私聊 · 星辰旅人',
     visibilityLabel: '主人私聊与桌宠可见',
     sourceKindLabel: '聊天原话',
     canCorrect: true,
@@ -2744,7 +2748,7 @@ test('3.8.0 首屏问答、四种核心状态、C2 五步脱敏诊断与记忆�
   });
   await app.flush();
 
-  assert.equal(app.find(n => n.type === 'details' && render(n).includes('2048 / 8192 MiB')).length, 1, 'VDOM 中 GPU 指标应位于 details 折叠节点内');
+  assert.equal(app.find(n => n.type === 'details' && render(n).includes('2048 / 8192 MiB')).length, 0, 'v5.0.0 公开版已移除私用本地模型 GPU 卡片');
 
   app.find(n => n.type === 'button' && n.props.role === 'tab' && render(n) === '记忆')[0].props.onClick();
   await app.flush();
@@ -2754,7 +2758,7 @@ test('3.8.0 首屏问答、四种核心状态、C2 五步脱敏诊断与记忆�
   await app.find(n => n.type === 'form' && render(n).includes('仅已授权私聊') && render(n).includes('搜索'))[0].props.onSubmit({ preventDefault() {} });
   await app.flush();
   const memText = app.text();
-  assert.ok(memText.includes('私聊 · 示例主人') && memText.includes('主人私聊与桌宠可见') && memText.includes('聊天原话') && memText.includes('最近更新'));
+  assert.ok(memText.includes('私聊 · 星辰旅人') && memText.includes('主人私聊与桌宠可见') && memText.includes('聊天原话') && memText.includes('最近更新'));
 
   await app.find(n => n.type === 'button' && render(n) === '更正')[0].props.onClick();
   await app.flush();
@@ -3090,7 +3094,7 @@ test('3.8.2 UI-C 设定集风格：2.5D 立绘心境联动、低功耗静谧态�
   // 7. 设置页展示 5 类左侧导航与低功耗月下横条，且成长卡使用有效 sparkle SVG 图标
   app.find(n => n.type === 'button' && n.props.role === 'tab' && render(n) === '设置')[0].props.onClick();
   await app.flush();
-  for (const label of ['对话与群聊', '记忆与上下文', '本地模型与低功耗', '识图与联网', '诊断与备份']) {
+  for (const label of ['对话与群聊', '记忆与上下文', '低功耗与显示', '识图与联网', '诊断与备份']) {
     assert.ok(app.text().includes(label), '设置侧栏缺少：' + label);
   }
   assert.ok(app.find(n => n.type === 'img' && n.props?.src === '/api/yuyu/assets/moon.webp').length === 1);
@@ -3116,7 +3120,7 @@ test('v3.10.0 羽羽的人物手帐支持活印象、私聊分层、DeepSeek 模
   ];
   const makeDetail = (uid, locked = false) => ({
     uid, canonicalUid: uid, aliasUids: ['alt-1'], remark: '阿灰', isOwner: true, scopes,
-    person: { uid, nickname: '示例主人', displayName: '阿灰', count: 2381, chats: ['private:owner', 'group:100@chatroom'] },
+    person: { uid, nickname: '星辰旅人', displayName: '阿灰', count: 2381, chats: ['private:owner', 'group:100@chatroom'] },
     dossier: {
       uid, status: 'ready', locked, revision: 2, familiarity: 'owner', familiarityLabel: '主人',
       summary: '嘴硬心软爱半夜打游戏的主人',
@@ -3754,8 +3758,8 @@ test('Phase 3：关闭 B 站扩展自动隐藏顶栏「B 站」并回退扩展�
     nativeBili: {
       ok: true, native: true,
       accounts: {
-        yuyu: { configured: true, mid: '20000002', name: '羽羽示例号', savedAt: '2026-12-25T10:00:00Z' },
-        owner: { configured: false, mid: '', name: '', configMid: '10000001', configName: '示例主人' },
+        yuyu: { configured: true, mid: '9000000000000001', name: '小鲸鱼测试号', savedAt: '2026-12-25T10:00:00Z' },
+        owner: { configured: false, mid: '', name: '', configMid: '9000000002', configName: '星辰旅人' },
       },
       actions: {
         counts: { confirmed: 3, unknown: 1, failed: 0 },
@@ -3763,8 +3767,145 @@ test('Phase 3：关闭 B 站扩展自动隐藏顶栏「B 站」并回退扩展�
       },
     },
   }, 'bili', { subTab: 'overview' });
-  for (const label of ['双身份扫码登录与站内动作账本', '羽羽公开号（发言/互动专用）', '羽羽示例号', '扫码登录羽羽号', '扫码登录主人号',
+  for (const label of ['双身份扫码登录与站内动作账本', '羽羽公开号（发言/互动专用）', '小鲸鱼测试号', '扫码登录羽羽号', '扫码登录主人号',
     'actions.sqlite', '向平台核查', '确认已发', '取消动作', 'B 站账号远控（原生扩展）', '原生扩展已连接']) {
     assert.ok(activeHtml.includes(label), 'B 站原生页缺少文案：' + label);
   }
+});
+
+test('v5.0.0 设置 → 模型中心：默认首子页渲染 4 大模型区、一键套用与可选向量说明', () => {
+  const settingsHtml = renderPanel({ ...fixture, state: 'disabled', peers: [] }, 'settings');
+  for (const label of [
+    '模型中心',
+    '统一模型中心',
+    '1 · 聊天主模型与单聊覆盖',
+    '2 · 识图模型（图片与长截图理解）',
+    '3 · 后台轻任务模型（4 项可一键统一配置）',
+    '一键套用同一轻量模型到全部 4 项',
+    '4 · 可选向量召回（Embedding）与 B 站拟稿模型',
+    '可选 · 不配也能正常启动',
+    '无需配置向量或识图即可直接启动与聊天',
+    '微信一键接入',
+    '微信一键接入向导（3 步零命令行）',
+    '第 1 步 · 准备 Python 环境与开源微信驱动',
+    '在线一键安装驱动（国内镜像优先）',
+    '或：离线一键导入本地驱动包（.whl / .zip）',
+    '第 2 步 · 扫描微信账号并一键连接（自动获取密钥）',
+    '一键自动连接已登录微信（自动读取密钥）',
+    '高级选项：手动导入已有 keys.json（文件 / 路径 / 粘贴 JSON）',
+    '第 3 步 · 勾选主人与授权聊天，保存并启动零焦点桥接',
+  ]) {
+    assert.ok(settingsHtml.includes(label), '设置页模型中心/微信向导缺少关键文案：' + label);
+  }
+  const overviewHtml = renderPanel({ ...fixture, state: 'disabled', peers: [] }, 'overview');
+  assert.ok(overviewHtml.includes('模型中心'), '总览页应提供直达模型中心入口');
+  assert.ok(overviewHtml.includes('微信一键接入向导'), '未配置微信时总览页应提供直达微信一键接入向导入口');
+
+  // 未安装 VDD 虚拟屏驱动的普通 Windows 电脑：总览页隐藏虚拟屏按钮，设置页展示 Plan A 下载引导、切回实体屏方法与免责声明
+  const noVddData = {
+    ...fixture,
+    lowPower: {
+      supported: true,
+      active: false,
+      blackoutRunning: false,
+      virtualScreenActive: false,
+      virtualDisplay: { installed: false, active: false, onlyVirtual: false, friendlyName: null },
+      displays: [{ deviceName: '\\\\.\\DISPLAY1', width: 1920, height: 1080, frequency: 60, primary: true, isVirtual: false }],
+      config: { preset: 'balanced', lowerRefreshRate: true, targetRefreshHz: 60, keepAwake: true, withVirtualScreen: false },
+    },
+  };
+  const noVddOverview = renderPanel(noVddData, 'overview');
+  assert.ok(!noVddOverview.includes('低功耗 + 虚拟屏真熄屏'), '未安装 VDD 时总览页不应展示虚拟屏切换按钮');
+  const noVddSettings = renderPanel(noVddData, 'settings');
+  for (const text of [
+    '未安装虚拟屏驱动（可选）',
+    '前往下载 Virtual Display Driver（GitHub 官方）',
+    '我已安装，重新检测',
+    '切回实体显示器的方法',
+    '3 次 Esc',
+    'Ctrl + Alt + 空格',
+    'Win + P',
+    'Win + Ctrl + Shift + B',
+    '免责声明',
+  ]) {
+    assert.ok(noVddSettings.includes(text), '未装 VDD 的设置页缺少关键引导/救砖/免责声明文案：' + text);
+  }
+
+  // 羽羽 → 人设与快照：渲染 10 槽位立绘与插画自定义替换卡片，并使用 panelAssets.urls 自定义缓存破坏地址
+  const customAssetsData = {
+    ...fixture,
+    panelAssets: {
+      items: [{ slot: 'avatar', fileName: 'avatar.webp', customized: true, mime: 'image/png', updatedAt: 1798000000000, url: '/api/yuyu/assets/avatar.webp?v=1798000000000' }],
+      urls: { avatar: '/api/yuyu/assets/avatar.webp?v=1798000000000', happy: '/api/yuyu/assets/happy.webp?v=1798000000000' },
+    },
+  };
+  const personaHtml = renderPanel(customAssetsData, 'persona');
+  for (const text of [
+    '立绘与面板插画自定义（支持 PNG / JPG / WebP / GIF）',
+    '头像与 5 套情绪立绘',
+    '4 张场景插画',
+    '已自定义 1 / 10',
+    '全部恢复默认',
+    '替换图片',
+    '记忆星砂瓶',
+  ]) {
+    assert.ok(personaHtml.includes(text), '人设与快照页缺少立绘自定义关键文案：' + text);
+  }
+});
+
+test('v5.0.0 复审修复回归：模型中心不覆盖 allowRemote、向导切号清选择与中文路径编码、卸载 VDD 不阻塞保存', () => {
+  // 1. 静态断言确保关键防回退代码存在于构建产物中
+  assert.ok(!source.includes('allowRemote:embDraft.allowRemote'), '模型中心保存向量配置时不应覆盖后端 allowRemote');
+  assert.ok(source.includes('?.hasKey?'), '模型中心向量密钥输入框应读取后端的 hasKey 字段');
+  assert.ok(source.includes("encodeURIComponent(selectedPython)"), '离线上传请求头应对 Python 路径做 URI 编码以支持中文用户名');
+  assert.ok(source.includes('withVirtualScreen:vddReady?form.withVirtualScreen:false'), '未安装 VDD 时保存低功耗应自动清除残留虚拟屏联动');
+  assert.ok(source.includes("st==='starting'||st==='connecting'"), '微信向导应根据实际 bridgeState 区分启动中与已就绪');
+  assert.ok(source.includes("if(!nextChecked&&chatId===ownerChatId)setOwnerChatId('')"), '取消勾选主人时应同步清空 ownerChatId');
+  assert.ok(source.includes('createImageBitmap'), '面板图片上传前应使用浏览器解码能力预检损坏文件');
+  assert.ok(source.includes("· 支持识图") && source.includes("authMode:v.authMode??'dsh-provider'"), '模型中心识图下拉应优先默认 DSH 多模态并标注支持识图');
+
+  // 2. 未装 VDD 但历史配置保留 withVirtualScreen=true 时，前端给出自动清除提示
+  const staleVddData = {
+    ...fixture,
+    lowPower: {
+      supported: true,
+      active: false,
+      blackoutRunning: false,
+      virtualScreenActive: false,
+      virtualDisplay: { installed: false, active: false, onlyVirtual: false, friendlyName: null },
+      displays: [{ deviceName: '\\\\.\\DISPLAY1', width: 1920, height: 1080, frequency: 60, primary: true, isVirtual: false }],
+      config: { preset: 'balanced', lowerRefreshRate: true, targetRefreshHz: 60, keepAwake: true, withVirtualScreen: true },
+    },
+  };
+  const staleVddHtml = renderPanel(staleVddData, 'settings');
+  assert.ok(staleVddHtml.includes('点击下方保存将自动清除原有虚拟屏联动'), '卸载 VDD 后残留虚拟屏联动应提示保存自动清除');
+
+  // 3. v5.0.0 机器人名字与称呼联动 + 桌宠扩展默认关闭时全界面隐藏桌宠字样
+  const customBotData = {
+    ...fixture,
+    coopanionActive: false,
+    personaIdentity: { botName: '小鲸鱼', ownerTitle: '老板' },
+    core: { state: 'ready', policyRevision: 'policy-1:1', adapters: { wechat: 'ready', coopanion: { state: 'disabled' } } },
+  };
+  const customOverview = renderPanel(customBotData, 'overview');
+  assert.ok(customOverview.includes('小鲸鱼现在能不能回消息'), '总览标题应联动自定义机器人名字');
+  assert.ok(customOverview.includes('小鲸鱼 Core'), 'Core 卡片标题应联动自定义机器人名字');
+  assert.ok(!customOverview.includes('桌宠'), '桌宠扩展关闭时总览不应显示桌宠项');
+
+  const customMemory = renderPanel(customBotData, 'memory', { subTab: 'search' });
+  assert.ok(!customMemory.includes('桌宠记忆'), '桌宠扩展关闭时记忆检索不应显示桌宠记忆选项');
+
+  const customPins = renderPanel(customBotData, 'memory', { subTab: 'pins' });
+  assert.ok(!customPins.includes('桌宠'), '桌宠扩展关闭时置顶筛选不应显示桌宠选项');
+
+  const customDiary = renderPanel(customBotData, 'diary');
+  assert.ok(customDiary.includes('小鲸鱼的日记'), '日记标题应联动自定义机器人名字');
+  assert.ok(customDiary.includes('公开群聊与日常记事') && !customDiary.includes('桌宠与公开群聊'), '桌宠扩展关闭时日记不应提桌宠');
+
+  const customPersona = renderPanel(customBotData, 'persona');
+  assert.ok(customPersona.includes('机器人名字') && customPersona.includes('对主人的称呼'), '人设页面应提供机器人名字与对主人的称呼编辑框');
+  assert.ok(!customPersona.includes('桌宠私聊'), '桌宠扩展关闭时人设场景应隐藏桌宠私聊');
+
+  const customSettings = renderPanel(customBotData, 'settings');
+  assert.ok(!customSettings.includes('桌宠（Coopanion）'), '桌宠扩展关闭时设置页不应显示桌宠（Coopanion）');
 });

@@ -17,11 +17,23 @@ function bounded(value, limit) {
   if (typeof value !== 'string' || [...value].length > limit) throw new Error('人设内容类型或长度无效');
   return value;
 }
+export function resolvePersonaIdentity(style) {
+  return {
+    botName: typeof style?.botName === 'string' && style.botName.trim() || '羽羽',
+    ownerTitle: typeof style?.ownerTitle === 'string' ? style.ownerTitle.trim() : '主人',
+  };
+}
 export function validateMaterials(value) {
   fields(value,keys);
   const {core,tone,style,scenes} = value;
   fields(scenes,PERSONA_SCENES);
   if (!object(style) || !bounded(core,20000).trim()) throw new Error('人设核心或风格无效');
+  for (const key of ['botName', 'ownerTitle']) {
+    const text = style[key];
+    if (text === undefined) continue;
+    if (typeof text !== 'string' || /[\x00-\x1f]/u.test(text) || [...text.trim()].length > 20 ||
+        (key === 'botName' && !text.trim())) throw new Error(`人设字段 ${key} 无效`);
+  }
   bounded(JSON.stringify(style),8000);
   return {core,tone:bounded(tone,12000),style:structuredClone(style),
     scenes:Object.fromEntries(PERSONA_SCENES.map(key=>[key,bounded(Object.hasOwn(scenes,key)?scenes[key]:'',12000)]))};

@@ -21,8 +21,12 @@
       pendingSettingsSection.current='yuyu-sec-low-power';
       setTab('settings');
     },[]);
-    const openLocalLlmSettings=React.useCallback(()=>{
-      pendingSettingsSection.current='yuyu-sec-local-llm';
+    const openModelCenter=React.useCallback(()=>{
+      pendingSettingsSection.current='yuyu-sec-model-center';
+      setTab('settings');
+    },[]);
+    const openWechatWizard=React.useCallback(()=>{
+      pendingSettingsSection.current='yuyu-sec-wechat-wizard';
       setTab('settings');
     },[]);
     const searchSeq=React.useRef(0);
@@ -222,17 +226,6 @@
       finally{setBusy('');}
     };
     const saveLowPower=async (values,expectedVersion)=>saveSettings('lowPowerConfig',{lowPower:values},expectedVersion);
-    const localLlmAction=async(op,values={})=>{
-      setBusy('localLlm');setActionError('');
-      try{
-        const next=await call('localLlm',{values:{op,...values}});
-        setData(current=>current?{...current,localLlm:next}:current);
-        await refresh();
-        return next;
-      }catch(error){setActionError(error.message);return null;}
-      finally{setBusy('');}
-    };
-    const saveLocalLlm=async (values,expectedVersion)=>saveSettings('localLlmConfig',{localLlm:values},expectedVersion);
 
     const extItems=Array.isArray(data?.extensions?.items)?data.extensions.items:null;
     const biliExtItem=extItems?extItems.find(it=>it&&it.id==='bilibili'):null;
@@ -245,7 +238,7 @@
       ['overview','总览','overview'],
       ['sessions','会话与提醒','sessions'],
       ['memory','记忆','memory'],
-      ['journal','羽羽','feather'],
+      ['journal',botNameOf(data),'feather'],
       ...(showBiliTab?[['bili','B 站','bili']]:[]),
       ...dynamicNavTabs.map(nt=>[nt.id,nt.label||nt.id,ICON_PATHS[nt.icon]?nt.icon:'puzzle']),
       ['extensions','扩展中心','puzzle'],
@@ -298,11 +291,6 @@
       else if(lp?.blackoutRunning)void lowPowerAction('stopBlackout');
       else void lowPowerAction('enable');
     };
-    const onLocalLlmToggle=()=>{
-      const llm=data?.localLlm;
-      if(llm?.running&&!llm?.managed){openLocalLlmSettings();return;}
-      void localLlmAction(llm?.running?'stop':'start');
-    };
     const openGallery=React.useCallback(view=>setGalleryTab(view||'sheet'),[]);
 
     const openSettings=React.useCallback(()=>setTab('settings'),[]);
@@ -324,13 +312,13 @@
 
     let body=null;
     if(activeTab==='overview'){
-      body=h(Overview,{data,onAction:control,busy:['pause','resume','pauseDesktop','resumeDesktop'].includes(busy),lowPowerBusy:busy,onLowPowerAction:lowPowerAction,onOpenLowPowerSettings:openLowPowerSettings,localLlmBusy:busy,onLocalLlmAction:localLlmAction,onSaveLocalLlm:saveLocalLlm,onOpenLocalLlmSettings:openLocalLlmSettings,onOpenSettings:openSettings,onOpenSessions:openSessions,onOpenBili:openBili,onRetryBiliSync:retryBiliSync,actionError:''});
+      body=h(Overview,{data,onAction:control,busy:['pause','resume','pauseDesktop','resumeDesktop'].includes(busy),lowPowerBusy:busy,onLowPowerAction:lowPowerAction,onOpenLowPowerSettings:openLowPowerSettings,onOpenSettings:openSettings,onOpenModelCenter:openModelCenter,onOpenWechatWizard:openWechatWizard,onOpenSessions:openSessions,onOpenBili:openBili,onRetryBiliSync:retryBiliSync,actionError:''});
     }else if(activeTab==='sessions'){
       body=h(Sessions,{data,uiWorkspace:props.uiWorkspace,busy,defaultSub:tab==='proactive'?'reminders':'chats',pendingSubRef:pendingSessionSub,onReplying:setReplying,onSetChatModel:setChatModel,onToggleTrustedChat:toggleTrustedChat,onToggleTrustedRecentBridge:toggleTrustedRecentBridge,onReset:resetSessions,onResetChat:resetChat,initialSearchRef:pendingSessionFilter,onSaveProactive:(values,expectedVersion)=>saveSettings('proactive',values,expectedVersion),onTriggerProactive:triggerProactive,onReminderCreate:createReminder,onReminderCancel:cancelReminder});
     }else if(activeTab==='memory'){
       body=h(Memory,{data,query,setQuery,items,onSearch:doSearch,onClearItems:clearSearchItems,onMemoryMutated:handleMemoryMutated,onOpenGallery:openGallery,busy:busy==='search'});
     }else if(activeTab==='journal'){
-      body=h(JournalHub,{data,defaultSub:tab==='growth'?'growth':(tab==='persona'?'persona':'diary'),onOpenGallery:openGallery});
+      body=h(JournalHub,{data,defaultSub:tab==='growth'?'growth':(tab==='persona'?'persona':'diary'),onOpenGallery:openGallery,onRefresh:refresh});
     }else if(activeTab==='bili'){
       body=h(BiliTab,{data,busy,onSaveCapability:saveCapability,onRefreshBili:refreshBili,onBiliAction:biliAction,
         onSaveProactive:(values,expectedVersion)=>saveSettings('proactive',values,expectedVersion),onTriggerProactive:triggerProactive,onRefresh:refresh});
@@ -339,19 +327,42 @@
     }else if(activeTab==='extensions'){
       body=h(ExtensionsTab,{data,onRefresh:refresh});
     }else{
-      body=h(Settings,{data,busy:busy==='vision'||busy==='groupChat'||busy==='groupContext'||busy==='crossTalk'||busy==='sessionRotation'||busy==='memoryGrowth'||busy==='naturalChat'||busy==='memorySharing',observerBusy:busy==='groupObserver',lowPowerBusy:busy,onLowPowerAction:lowPowerAction,onSaveLowPower:saveLowPower,localLlmBusy:busy,onLocalLlmAction:localLlmAction,onSaveLocalLlm:saveLocalLlm,pendingSectionRef:pendingSettingsSection,onAction:control,onInspectSession:inspectSession,onSaveVision:saveVision,onSaveGroupChat:saveGroupChat,onSaveGroupContext:saveGroupContext,onSaveCrossTalk:saveCrossTalk,onSaveSessionRotation:saveSessionRotation,onSaveMemoryGrowth:saveMemoryGrowth,onSaveNaturalChat:saveNaturalChat,onSaveGroupObserver:saveGroupObserver,onSaveMemorySharing:saveMemorySharing,publicReadBusy:busy,onSaveCapability:saveCapability,backupFolder});
+      body=h(Settings,{data,busy:busy==='vision'||busy==='groupChat'||busy==='groupContext'||busy==='crossTalk'||busy==='sessionRotation'||busy==='memoryGrowth'||busy==='naturalChat'||busy==='memorySharing',observerBusy:busy==='groupObserver',lowPowerBusy:busy,onLowPowerAction:lowPowerAction,onSaveLowPower:saveLowPower,pendingSectionRef:pendingSettingsSection,onAction:control,onInspectSession:inspectSession,onOpenSessions:openSessions,onRefresh:refresh,onSaveVision:saveVision,onSaveGroupChat:saveGroupChat,onSaveGroupContext:saveGroupContext,onSaveCrossTalk:saveCrossTalk,onSaveSessionRotation:saveSessionRotation,onSaveMemoryGrowth:saveMemoryGrowth,onSaveNaturalChat:saveNaturalChat,onSaveGroupObserver:saveGroupObserver,onSaveMemorySharing:saveMemorySharing,publicReadBusy:busy,onSaveCapability:saveCapability,backupFolder});
     }
+
+    React.useEffect(()=>{
+      const avatar=data?.panelAssets?.urls?.avatar;
+      if(!avatar)return;
+      try{window?.dispatchEvent?.(new CustomEvent('yuyu-panel-assets-updated',{detail:data.panelAssets}));}catch{}
+    },[data?.panelAssets?.urls?.avatar]);
 
     return h('main',{className:'yuyu-panel','data-calm':calmMode?'true':'false'},
       h('div',{className:'yuyu-inner'},
-        h(HeroStage,{data,headTone,headTag,verChip,sub,topBtn,calmMode,busy,onLowPowerToggle,onLocalLlmToggle,onOpenGallery:openGallery}),
+        h(HeroStage,{data,headTone,headTag,verChip,sub,topBtn,calmMode,busy,onLowPowerToggle,onOpenGallery:openGallery}),
         errorBanner,staleBanner,
         h('div',{className:'yuyu-tabs',role:'tablist','aria-label':'羽羽面板分区'},...tabButtons),
         online||data?body:h('p',{className:'yuyu-muted'},'正在连接面板…')),
-      galleryTab?h(GalleryModal,{initialTab:galleryTab,onClose:()=>setGalleryTab(null)}):null);
+      galleryTab?h(GalleryModal,{data,initialTab:galleryTab,onClose:()=>setGalleryTab(null)}):null);
+  };
+
+  const SidebarAvatar=()=>{
+    const [src,setSrc]=React.useState(ASSET_URL.avatar);
+    const [failed,setFailed]=React.useState(false);
+    React.useEffect(()=>{
+      const onUpdate=e=>{
+        const nextUrl=e?.detail?.urls?.avatar;
+        if(typeof nextUrl==='string'&&nextUrl){setFailed(false);setSrc(nextUrl);}
+      };
+      window?.addEventListener?.('yuyu-panel-assets-updated',onUpdate);
+      return()=>window?.removeEventListener?.('yuyu-panel-assets-updated',onUpdate);
+    },[]);
+    return h('span',{className:'yuyu-side-icon'},
+      failed
+        ?h(Icon,{name:'whale',size:18})
+        :h('img',{src,alt:'羽羽',onError:()=>setFailed(true),style:{width:18,height:18,borderRadius:'50%',objectFit:'cover',display:'block'}}));
   };
 
   return{inject:['slots','layout','uiWorkspace'],apply(ctx){
     ctx.slots.inject('main',()=>ctx.slots.register({name:'main',key:'yuyu',inject:()=>({uiWorkspace:ctx.uiWorkspace})},Panel));
-    ctx.slots.inject('sidebar.panellist',()=>ctx.slots.register({name:'sidebar.panellist',id:'yuyu',order:8,label:()=>'羽羽'},()=>h('span',{className:'yuyu-side-icon'},h(Icon,{name:'whale',size:18}))));
+    ctx.slots.inject('sidebar.panellist',()=>ctx.slots.register({name:'sidebar.panellist',id:'yuyu',order:8,label:()=>'羽羽'},SidebarAvatar));
   }};

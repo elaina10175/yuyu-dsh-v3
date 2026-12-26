@@ -21,6 +21,43 @@ function makeTempDir(prefix) {
   return mkdtempSync(path.join(tmpdir(), prefix));
 }
 
+test('无微信时低功耗设置独立保存、校验版本和字段，冷启动后保留', async t => {
+  const home = makeTempDir('yuyu-power-');
+  const cleanups = [];
+  t.after(async () => {
+    for (const stop of cleanups.reverse()) await stop();
+    rmSync(home, { recursive: true, force: true });
+  });
+  let service;
+  const boot = () => applyHost({
+    dshHomePath: (...parts) => path.join(home, ...parts),
+    workspaceRegistry: { create: async path => ({ id: 'w', path }) },
+    effect: fn => cleanups.push(fn()), on() {}, get: () => null,
+    provide(name, value) { if (name === 'yuyu') service = value; },
+  });
+  await boot();
+  const expectedConfigVersion = service.managementSnapshot().configVersion;
+  const patch = { lowPower: { preset: 'ultra' }, expectedConfigVersion };
+  const saved = await service.configure(patch);
+  assert.equal(saved.configApplied, true);
+  assert.equal(saved.restarted, false);
+  assert.equal(saved.configVersion, expectedConfigVersion + 1);
+  assert.equal(saved.lowPower.config.preset, 'ultra');
+  await assert.rejects(service.configure(patch), { code: 'config.version-conflict' });
+  await assert.rejects(service.configure({ ...patch, expectedConfigVersion: '1' }), /整数/);
+  await assert.rejects(service.configure({ lowPower: {}, mediaEnabled: true }), /私聊配置/);
+  for (const lowPower of [{ unknown: true }, { targetRefreshHz: 29 }, []])
+    await assert.rejects(service.configure({ lowPower }), /lowPower/);
+  const updated = await service.configure({ lowPower: { keepAwake: false } });
+  assert.equal(updated.configVersion, saved.configVersion + 1);
+  const disk = JSON.parse(readFileSync(path.join(home, 'yuyu-v3', 'low-power.config.json'), 'utf8'));
+  assert.equal(disk.preset, 'ultra');
+  assert.equal(disk.keepAwake, false);
+  for (const stop of cleanups.splice(0).reverse()) await stop();
+  await boot();
+  assert.deepEqual(service.managementSnapshot().capabilities.lowPower, disk);
+});
+
 test('Phase 4 (A21)：全新 DSH profile 在旧 SurfCore 目录缺失时默认 native 冷启动且零依赖', async t => {
   const home = makeTempDir('yuyu-v4-clean-missing-');
   const cleanups = [];
@@ -56,7 +93,11 @@ test('Phase 4 (A21)：全新 DSH profile 在旧 SurfCore 目录缺失时默认 n
   assert.ok(facade, '宿主必须完成注册');
 
   const snap = facade.managementSnapshot();
-  assert.equal(snap.version, '4.0.1');
+  assert.equal(snap.version, '5.0.0');
+  assert.equal(snap.memoryEnabled, true);
+  assert.equal(facade.memoryEnabled, true);
+  assert.equal(facade.growthEnabled, true);
+  assert.equal(facade.growthToolsEnabled, false);
   assert.equal(snap.migration.memoryBackend, 'native');
   assert.equal(snap.migration.state, 'fresh-install');
   assert.equal(snap.bili.control.native, true);
@@ -72,6 +113,19 @@ test('Phase 4 (A21)：全新 DSH profile 在旧 SurfCore 目录缺失时默认 n
   assert.ok(biliExt && sts2Ext, '应发现官方内置 bilibili 与 sts2 扩展');
   assert.equal(biliExt.active, false);
   assert.equal(sts2Ext.active, false);
+  const desk = exts.find(e => e.id === 'coopanion');
+  assert.equal(desk.enabled, false);
+  assert.equal(desk.active, false);
+  const desktop = op => facade.extensionsAdmin(op, { id: 'coopanion' });
+  await desktop('enable');
+  assert.equal((await desktop('panelData')).panels[0].data.state, 'waiting');
+  const dir = path.join(home, 'yuyu-v3', 'coopanion');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, 'registration.json'), '{}');
+  await desktop('reload');
+  assert.equal((await desktop('panelData')).panels[0].data.state, 'error');
+  await desktop('disable');
+  assert.deepEqual(facade.managementSnapshot().core.adapters.coopanion, { state: 'disabled', enabled: false });
 
   // 启用并停用 bilibili 扩展，期间零接触 SurfCore
   await facade.extensionsAdmin('enable', { id: 'bilibili' });
@@ -329,11 +383,11 @@ test('Phase 4 终审回归 P1-1 / P1-2 / P1-3：bridge 保护、任意目录名�
 
   // P1-3: 旧凭据缺 mid 时 readAccountSummary 不假报已登录，verifyCredentials 通过后自动回填 mid 使 getYuyuCredentials 生效
   st = createBiliStorage({ dataDir: path.join(root, 'bili-p13') });
-  st.saveSettings({ self: { mid: '20000002', name: '羽羽示例号' }, owner: { mid: '10000001', name: '示例主人' } });
+  st.saveSettings({ self: { mid: '9000000000000001', name: '小鲸鱼测试号' }, owner: { mid: '9000000002', name: '星辰旅人' } });
   writeFileSync(st.yuyuCredFile, JSON.stringify({ sessdata: 'legacy_sess', bili_jct: 'legacy_jct' }));
   auth = createBiliAuth({
     storage: st,
-    fetchImpl: async () => new Response(JSON.stringify({ code: 0, data: { isLogin: true, mid: 20000002, uname: '羽羽示例号' } }), { status: 200 }),
+    fetchImpl: async () => new Response(JSON.stringify({ code: 0, data: { isLogin: true, mid: 9000000000000001, uname: '小鲸鱼测试号' } }), { status: 200 }),
   });
   assert.equal(auth.getYuyuCredentials(), null);
   const beforeSummary = auth.readAccountSummary('yuyu');
@@ -342,7 +396,7 @@ test('Phase 4 终审回归 P1-1 / P1-2 / P1-3：bridge 保护、任意目录名�
 
   const verified = await auth.verifyCredentials('yuyu');
   assert.equal(verified.ok, true);
-  assert.equal(auth.getYuyuCredentials()?.mid, '20000002', 'verifyCredentials 必须自动回填 mid');
+  assert.equal(auth.getYuyuCredentials()?.mid, '9000000000000001', 'verifyCredentials 必须自动回填 mid');
   assert.equal(auth.readAccountSummary('yuyu').configured, true);
 });
 

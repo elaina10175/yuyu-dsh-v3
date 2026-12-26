@@ -359,7 +359,9 @@
       const bridgeOn=bridgeChats.has(p.chatId);
       const bridgeBtn=h('button',{className:'yuyu-btn','data-size':'sm','data-primary':bridgeOn,disabled:busy==='memorySharing'||!sharing,
         onClick:()=>props.onToggleTrustedRecentBridge?.(p,!bridgeOn),
-        title:'仅当主人在该信任群亲自说话时，才轻带主人私聊/桌宠近期非敏感动态（群友说话 0 注入）'},
+        title:hasCoopanionExt(data)
+          ?'仅当主人在该信任群亲自说话时，才轻带主人私聊/桌宠近期非敏感动态（群友说话 0 注入）'
+          :'仅当主人在该信任群亲自说话时，才轻带主人私聊近期非敏感动态（群友说话 0 注入）'},
         bridgeOn?'关闭近期桥接':'主人近期桥接');
       return [mainBtn,bridgeBtn];
     };

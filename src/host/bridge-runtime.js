@@ -21,7 +21,8 @@ import {createMemoryAdmin} from '../core/memory-admin.js';
 import {WechatMemoryBoundary,readWechatSource} from '../adapters/wechat/memory-boundary.js';
 import {MemoryEpisodes} from '../memory/episodes.js';
 import {LOADED_BUILD,diskBuild,transportFingerprint} from './build.js';
-import {createVision} from './vision.js';
+import {loadVision,readLegacyVisionKey} from './vision.js';
+export {loadVision};
 import {createWakeJudge} from '../harness/wake-judge.js';
 import {GroupObserver,normalizeGroupObserver} from '../harness/group-observer.js';
 import {streamDshText} from './dsh-models.js';
@@ -32,7 +33,6 @@ import {createBiliShare} from '../bili/bili-share.js';
 import {
   applyCapabilityConfig,
   DEFAULT_BILI_BRIDGE,
-  DEFAULT_LOCAL_LLM,
   DEFAULT_LOW_POWER,
   DEFAULT_PROACTIVE,
   DEFAULT_WEB_SEARCH,
@@ -42,7 +42,6 @@ import {
   normalizeGroupChat,
   normalizeGroupPolicy,
   normalizeLocalFilter,
-  normalizeLocalLlmConfig,
   normalizeLowPowerConfig,
   normalizeMemorySharing,
   normalizePrivateChatConfig,
@@ -55,7 +54,7 @@ import {TelemetryTracker} from './telemetry.js';
 import {createTokenUsageStore,recordChatTokenUsage} from './token-usage.js';
 
 export {normalizeCrossTalk,normalizeMemorySharing,applyCapabilityConfig,validateBridgeConfig};
-export {DEFAULT_BILI_BRIDGE,DEFAULT_LOCAL_LLM,DEFAULT_LOW_POWER,DEFAULT_PROACTIVE,DEFAULT_WEB_SEARCH,normalizeBiliBridgeConfig,normalizeLocalLlmConfig,normalizeLowPowerConfig,normalizeProactiveConfig,normalizeWebSearchConfig};
+export {DEFAULT_BILI_BRIDGE,DEFAULT_LOW_POWER,DEFAULT_PROACTIVE,DEFAULT_WEB_SEARCH,normalizeBiliBridgeConfig,normalizeLowPowerConfig,normalizeProactiveConfig,normalizeWebSearchConfig};
 export const configuredPeers=config=>config?[...config.peers,...(config.groups??[]),...(config.testGroup?[config.testGroup]:[])]:[];
 
 export function capabilitiesFromConfig(config){
@@ -74,7 +73,6 @@ export function capabilitiesFromConfig(config){
     biliBridge:normalizeBiliBridgeConfig(config.biliBridge),
     proactive:normalizeProactiveConfig(config.proactive),
     lowPower:normalizeLowPowerConfig(config.lowPower),
-    localLlm:normalizeLocalLlmConfig(config.localLlm),
     closure:normalizeClosureConfig(config.closure),
     groupPolicy:normalizeGroupPolicy(config.groupPolicy),
     moodEnabled:normalizeGroupChat(config.groupChat).moodEnabled,
@@ -86,45 +84,21 @@ export function capabilitiesFromConfig(config){
 
 // 子进程仅继承 Windows/本地 Python 运行所需环境，不继承模型服务凭据。
 export function workerEnvironment(env=process.env){
+  const strict=env.YUYU_STRICT_WECHATAUTO_SHA256==='1'?{YUYU_STRICT_WECHATAUTO_SHA256:'1'}:{};
   const names=new Set(['systemroot','windir','temp','tmp','userprofile','localappdata','appdata','programdata','programfiles','programfiles(x86)','commonprogramfiles','path','pathext','comspec']);
-  return {...Object.fromEntries(Object.entries(env).filter(([k])=>names.has(k.toLowerCase()))),PYTHONIOENCODING:'utf-8',PYTHONUTF8:'1',OPENBLAS_NUM_THREADS:'1',OMP_NUM_THREADS:'1',MKL_NUM_THREADS:'1'};
+  return {...strict,...Object.fromEntries(Object.entries(env).filter(([k])=>names.has(k.toLowerCase()))),PYTHONIOENCODING:'utf-8',PYTHONUTF8:'1',OPENBLAS_NUM_THREADS:'1',OMP_NUM_THREADS:'1',MKL_NUM_THREADS:'1'};
 }
 
 export async function readBridgeConfig(file){
   try{return validateBridgeConfig(JSON.parse(await readFile(file,'utf8')));}catch(error){if(error.code==='ENOENT')return null;throw error;}
 }
 
-// 识图凭据不进插件包、不进 status.json：只从本机私有配置或其指向的 key 文件读。
-// 优先级按实测：settings.json 的 visionApiKey(49 位) 在 DashScope 上是 401，apiKey/keys.qwen(sk-ws-…) 才是有效工作区 key。
-export async function loadVision(config){
-  if(!config)return createVision({});
-  let apiKey=config.apiKey??'';
-  if(!apiKey&&config.apiKeyFile){
-    try{
-      const raw=JSON.parse(await readFile(config.apiKeyFile,'utf8'));
-      const candidate=raw?.vision?.apiKey??raw?.apiKey??raw?.keys?.qwen??raw?.visionApiKey;
-      if(typeof candidate==='string')apiKey=candidate;
-    }catch{}
-  }
-  return createVision({...config,apiKey});
-}
-
-// dev.79：两段式闸门的模型段复用识图那把 key（同一家 dashscope、同一个 baseUrl）；
-// 3.2.17：宿主机运行在 DSH 内且已接入 llm 服务时优先直连 DSH 已配置模型，离线单测时保留原有直连回退。
 export async function loadWakeJudge(config,visionConfig,ctx=null){
   const judge=config?.groupChat?.wakeJudge??{};
   const enabled=judge.mode==='rules+model';
   if(!enabled)return null;
   const llmRunner=ctx?.get?.('llm')?(req=>streamDshText(ctx,req)):null;
-  let apiKey=visionConfig?.apiKey??'';
-  const keyFile=visionConfig?.apiKeyFile;
-  if(!apiKey&&keyFile){
-    try{
-      const raw=JSON.parse(await readFile(keyFile,'utf8'));
-      const candidate=raw?.vision?.apiKey??raw?.apiKey??raw?.keys?.qwen??raw?.visionApiKey;
-      if(typeof candidate==='string')apiKey=candidate;
-    }catch{}
-  }
+  const apiKey=llmRunner?'':await readLegacyVisionKey(visionConfig);
   return createWakeJudge({
     provider:judge.provider??'',
     apiKey,
@@ -196,7 +170,7 @@ async function startWechat(ctx,workspace,config,{dataDir,ownerDir,spawnWorker,co
   const memory=memoryStore?new MemoryCoordinator({store:memoryStore,ledger,sessions,workspace,accountId:config.accountId,generation:config.generation,
     signal:controller.signal,retrieval,growth,boundary,registry,memoryGroupEnabled:config.memoryGroupEnabled===true}):null;
   const admin=createMemoryAdmin({memoryStore,personDossier:core.personDossier,growth,groupLexicon,registry,config,retrieval,memory,indexer,embedding,episodes});
-  const vision=await loadVision(config.vision);
+  const vision=await loadVision(config.vision,{ctx});
   const wakeJudge=await loadWakeJudge(config,config.vision,ctx);
   const telemetry=new TelemetryTracker({file:path.join(dataDir,'telemetry.jsonl')});
   const privateChat=normalizePrivateChatConfig(config.privateChat);
@@ -589,7 +563,7 @@ async function startWechat(ctx,workspace,config,{dataDir,ownerDir,spawnWorker,co
   };
   child.stderr.on('data',pushStderrDiag);
   child.stdin.on('error',()=>{});
-  child.stdin.write(JSON.stringify({...config,groupCapture,dataDir,ownerDir,url:server.url,token})+'\n');
+  child.stdin.write(JSON.stringify({...config,vision:undefined,groupCapture,dataDir,ownerDir,url:server.url,token})+'\n');
   record('starting');
   // 心跳：即使状态不变，也把最近读取成功时间与积压写进 status.json，便于外部诊断。
   healthTimer=setInterval(()=>{if(!stopping)writeStatus();},10000);healthTimer.unref();
@@ -637,6 +611,7 @@ async function startWechat(ctx,workspace,config,{dataDir,ownerDir,spawnWorker,co
       }),
       health:healthSummary(),build:buildSummary(),
       vision:{enabled:vision.settings.enabled,model:vision.settings.model,
+        authMode:vision.settings.authMode,provider:vision.settings.provider,
         maxPerTurn:vision.settings.maxPerTurn,cacheMinutes:vision.settings.cacheMinutes,
         screenshotChars:vision.settings.screenshotChars,stats:{...vision.stats}},
       inbound:ledger.db.prepare('SELECT state,count(*) count FROM inbox GROUP BY state').all(),outbound:ledger.db.prepare('SELECT status,count(*) count FROM outbox GROUP BY status').all(),

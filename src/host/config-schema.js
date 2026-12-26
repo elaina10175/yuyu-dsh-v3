@@ -8,7 +8,6 @@ import { normalizeClosureConfig } from '../harness/conversation-closure.js';
 import { normalizeGroupObserver } from '../harness/group-observer.js';
 import { DEFAULT_MEMORY_SHARING, normalizeMemorySharing } from '../core/policy.js';
 import { DEFAULT_LOW_POWER, normalizeLowPowerConfig } from './low-power.js';
-import { DEFAULT_LOCAL_LLM, normalizeLocalLlmConfig } from './local-llm.js';
 
 export const DEFAULT_PRIVATE_CHAT = Object.freeze({
   toolReplies: true,
@@ -79,7 +78,7 @@ export function normalizeProactiveConfig(raw = {}) {
   return normalizeCapability('proactive', raw, DEFAULT_PROACTIVE, PROACTIVE_RANGES);
 }
 
-const VISION_KEYS = ['enabled', 'model', 'maxPerTurn', 'cacheMinutes', 'screenshotChars', 'compactChars', 'timeoutMs', 'backend', 'baseUrl'];
+const VISION_KEYS = ['enabled', 'authMode', 'provider', 'model', 'maxPerTurn', 'cacheMinutes', 'screenshotChars', 'compactChars', 'timeoutMs', 'backend', 'baseUrl'];
 const GROUP_CHAT_KEYS = [
   'continuous', 'enabled', 'quiet', 'engagedMinutes', 'freeChatChance', 'cooldownSec',
   'maxRepliesPerMinute', 'maxRepliesPerTenMinutes', 'maxRepliesPerHour',
@@ -148,7 +147,7 @@ export function applyCapabilityConfig(config, values) {
   if (!values || typeof values !== 'object' || Array.isArray(values)) throw new Error('配置内容无效');
   const allowedTop = [
     'mediaEnabled', 'discovery', 'vision', 'groupChat', 'groupObserver', 'crossTalk', 'memorySharing', 'sessionRotation',
-    'toolPrune', 'memoryGrowthEnabled', 'memoryGrowthToolsEnabled', 'privateChat', 'groupPolicy', 'localFilter', 'closure', 'webSearch', 'biliBridge', 'proactive', 'lowPower', 'localLlm',
+    'toolPrune', 'memoryGrowthEnabled', 'memoryGrowthToolsEnabled', 'privateChat', 'groupPolicy', 'localFilter', 'closure', 'webSearch', 'biliBridge', 'proactive', 'lowPower',
     ...EPISODE_KEYS, ...GROUP_MEMORY_KEYS,
   ];
   for (const key of Object.keys(values)) {
@@ -271,7 +270,6 @@ export function applyCapabilityConfig(config, values) {
     ...(values.biliBridge !== undefined ? { biliBridge: normalizeBiliBridgeConfig({ ...config.biliBridge, ...values.biliBridge }) } : {}),
     ...(values.proactive !== undefined ? { proactive: normalizeProactiveConfig({ ...config.proactive, ...values.proactive }) } : {}),
     ...(values.lowPower !== undefined ? { lowPower: normalizeLowPowerConfig({ ...(config.lowPower ?? {}), ...values.lowPower }) } : {}),
-    ...(values.localLlm !== undefined ? { localLlm: normalizeLocalLlmConfig({ ...(config.localLlm ?? {}), ...values.localLlm }) } : {}),
     ...(values.privateChat !== undefined
       ? { privateChat: normalizePrivateChatConfig({ ...(config.privateChat ?? {}), ...values.privateChat }) }
       : {}),
@@ -345,7 +343,6 @@ export function validateBridgeConfig(config) {
   const biliBridge = config.biliBridge === undefined ? undefined : normalizeBiliBridgeConfig(config.biliBridge);
   if (config.proactive !== undefined) normalizeProactiveConfig(config.proactive);
   if (config.lowPower !== undefined) normalizeLowPowerConfig(config.lowPower);
-  if (config.localLlm !== undefined) normalizeLocalLlmConfig(config.localLlm);
   if (config.groupPolicy !== undefined) normalizeGroupPolicy(config.groupPolicy);
   if (config.localFilter !== undefined) normalizeLocalFilter(config.localFilter);
   if (config.closure !== undefined) normalizeClosureConfig(config.closure);
@@ -417,4 +414,4 @@ export function validateBridgeConfig(config) {
   return biliBridge === undefined ? config : { ...config, biliBridge };
 }
 
-export { normalizeGroupChat, normalizeGroupObserver, normalizeSessionRotation, normalizeGroupPolicy, normalizeLocalFilter, normalizeClosureConfig, normalizeMemorySharing, DEFAULT_MEMORY_SHARING, DEFAULT_LOW_POWER, normalizeLowPowerConfig, DEFAULT_LOCAL_LLM, normalizeLocalLlmConfig };
+export { normalizeGroupChat, normalizeGroupObserver, normalizeSessionRotation, normalizeGroupPolicy, normalizeLocalFilter, normalizeClosureConfig, normalizeMemorySharing, DEFAULT_MEMORY_SHARING, DEFAULT_LOW_POWER, normalizeLowPowerConfig };

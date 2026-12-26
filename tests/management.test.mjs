@@ -54,10 +54,10 @@ test('面板能只重置一个聊天，缺参数或非法类型被拒绝',async 
  assert.equal((await post({action:'resetChat',values:{chatType:'all',chatId:'x'}})).status,400);
  assert.equal((await post({action:'resetChat'})).status,400);
  assert.deepEqual(calls,[]);
- const result=await post({action:'resetChat',values:{chatType:'group',chatId:'10000000001@chatroom'}});
+ const result=await post({action:'resetChat',values:{chatType:'group',chatId:'57455715849@chatroom'}});
  assert.equal(result.status,200);
- assert.deepEqual(await result.json(),{chatType:'group',chatId:'10000000001@chatroom',unbound:1,archived:1});
- assert.deepEqual(calls,[{chatType:'group',chatId:'10000000001@chatroom'}]);
+ assert.deepEqual(await result.json(),{chatType:'group',chatId:'57455715849@chatroom',unbound:1,archived:1});
+ assert.deepEqual(calls,[{chatType:'group',chatId:'57455715849@chatroom'}]);
 });
 test('管理端 HTTP：chatModel 参数校验严格并转发规范化默认模型',async t=>{
  const {post,calls}=await httpFixture(t);

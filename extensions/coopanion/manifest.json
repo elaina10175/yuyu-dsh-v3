@@ -1,0 +1,14 @@
+{
+  "id": "coopanion",
+  "name": "Coopanion 桌宠接入",
+  "version": "5.0.0",
+  "hostApiVersion": 2,
+  "kind": "builtin",
+  "entry": "./index.js",
+  "defaultEnabled": false,
+  "author": "羽羽官方",
+  "description": "可选官方扩展：接入 Coopanion 桌面宠物，支持桌宠私聊、跨端共享主人记忆与状态同步。未安装桌宠客户端时保持关闭即可。",
+  "capabilities": ["platforms", "panels"],
+  "scopes": ["owner-private", "desktop"],
+  "platforms": ["coopanion"]
+}

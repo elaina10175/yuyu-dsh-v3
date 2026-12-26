@@ -10,10 +10,15 @@ import {ChatRegistry} from '../src/delivery/chat-registry.js';
 test('宿主门面暴露逐聊天重置，与全局重置共用同一条控制链', async t => {
   const home = mkdtempSync(path.join(tmpdir(), 'yuyu-facade-'));
   let facade;
+  const cleanups=[];
+  t.after(async()=>{
+    for(const stop of cleanups.reverse())await stop();
+    rmSync(home,{recursive:true,force:true});
+  });
   const ctx = {
     dshHomePath: (...parts) => path.join(home, ...parts),
     workspaceRegistry: {create: async p => ({id: 'w1', path: p})},
-    effect: () => () => {},
+    effect: fn => cleanups.push(fn()),
     provide: (name, value) => { if(name==='yuyu')facade = value; },
     get: () => null,
     on: () => {},
@@ -24,10 +29,11 @@ test('宿主门面暴露逐聊天重置，与全局重置共用同一条控制�
   assert.equal(typeof facade.growthContext, 'function');
   assert.equal(typeof facade.growthForSession, 'function');
   assert.equal(typeof facade.growthAdmin, 'function');
-  assert.equal(facade.growthEnabled, false);
+  assert.equal(facade.memoryEnabled, true);
+  assert.equal(facade.growthEnabled, true);
   assert.equal(facade.growthContext('missing'), '');
-  assert.throws(() => facade.growthAdmin('list', {}), /未启用/);
-  assert.throws(() => facade.resetChat('group', '10000000001@chatroom'), /未启用/);
+  assert.deepEqual(facade.growthAdmin('list', {}).items, []);
+  assert.throws(() => facade.resetChat('group', '57455715849@chatroom'), /未启用/);
 });
 
 test('Bug 6 (3.2.6): 微信暂停冷启动时 managementSnapshot 与 configure 仍返回实时 capabilities 与完整 peers（含 chatId/isMaster 与已发现聊天）', async t => {

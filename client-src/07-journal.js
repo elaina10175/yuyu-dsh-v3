@@ -219,7 +219,7 @@
         h('p',{className:'yuyu-muted',style:{margin:0}},'她不会用成长记事改写姓名、主人身份或权限规则；私聊记事也不会出现在群里。')));
   };
 
-  const Diary=({onOpenGallery})=>{
+  const Diary=({data,onOpenGallery})=>{
     const [dateRaw,setDate]=React.useState('');
     const [bookRaw,setBook]=React.useState('public');
     const [view,setView]=React.useState(null);
@@ -379,15 +379,15 @@
 
     return h('div',null,
       h('div',{className:'yuyu-diary-banner','data-book':book,onClick:()=>onOpenGallery?.(book==='private'?'moon':'diary'),title:'点击查看高清原画'},
-        h('img',{className:'yuyu-db-pub',src:ASSET_URL.diary,alt:'午后窗边写手帐'}),
-        h('img',{className:'yuyu-db-prv',src:ASSET_URL.moon,alt:'满月白花海'}),
+        h('img',{className:'yuyu-db-pub',src:assetUrl(data,'diary'),alt:'午后窗边写手帐',onError:assetOnError('diary')}),
+        h('img',{className:'yuyu-db-prv',src:assetUrl(data,'moon'),alt:'满月白花海',onError:assetOnError('moon')}),
         h('div',{className:'yuyu-diary-banner-ov'},
           h('h2',{className:'yuyu-diary-banner-title'},book==='private'?'满月白花海 · 私密本夜话':'午后窗边的手帐本 · 公开本'),
-          h('span',{className:'yuyu-muted'},book==='private'?'含主人私聊与全部允许来源，仅供本机翻阅':'桌宠与公开群聊记事 · 切换「私密本」进入满月夜话画幅'))),
+          h('span',{className:'yuyu-muted'},book==='private'?'含主人私聊与全部允许来源，仅供本机翻阅':(hasCoopanionExt(data)?'桌宠与公开群聊记事 · 切换「私密本」进入满月夜话画幅':'公开群聊与日常记事 · 切换「私密本」进入满月夜话画幅')))),
       h('div',{className:curMonthStr?'yuyu-diary-layout':undefined},
         renderCalendar(),
         h('div',null,
-          h(Card,{title:'羽羽的日记',icon:'diary',
+          h(Card,{title:`${botNameOf(data)}的日记`,icon:'diary',
             right:h('div',{className:'yuyu-row'},
               !curMonthStr?h('input',{type:'date',className:'yuyu-input','aria-label':'日记日期',value:activeDate,max:view?.latest,disabled:!!busy,onChange:e=>pickDate(e.target.value)}):null,
               readyDates.length>1?h('button',{type:'button',className:'yuyu-btn','data-size':'sm',disabled:!!busy||readyIdx<=0,onClick:()=>{if(readyIdx>0)pickDate(readyDates[readyIdx-1]);}},'← 上一篇'):null,
@@ -429,7 +429,7 @@
                 h('button',{type:'button',className:'yuyu-btn','data-primary':true,'data-size':'sm',disabled:!!busy,onClick:()=>act('copyConfirm')},h(Icon,{name:'check',size:13}),busy==='copyConfirm'?'复制中…':'确认复制'),
                 h('button',{type:'button',className:'yuyu-btn','data-size':'sm',disabled:!!busy,onClick:()=>setCopyPreview(null)},'取消'))):null,
             h('p',{className:'yuyu-muted',style:{margin:'8px 0 0'}},book==='public'
-              ?'公开本使用桌宠与公开群聊原始记忆，不再自动脱敏（仅过滤密码口令与明确不记入日记的话）；点「复制公开本」分享前请先预览确认。'
+              ?'公开本使用'+(hasCoopanionExt(data)?'桌宠与公开群聊':'公开群聊与日常')+'原始记忆，不再自动脱敏（仅过滤密码口令与明确不记入日记的话）；点「复制公开本」分享前请先预览确认。'
               :'私密本使用全部允许来源的原始记忆（含敏感记忆与主人私聊，仅过滤密码口令与明确不记入日记的话），仅供本机翻阅。'),
             view?.retryableDates?.length?h('div',{style:{marginTop:14}},
               h('p',{className:'yuyu-muted',style:{margin:'0 0 6px'}},'最近待补写 / 重试记录：'),
@@ -501,7 +501,126 @@
     {id:'bili-public',scene:'wechat-group',label:'B 站公开评论互动',input:'这期视频的转场是怎么想出来的？'},
   ];
 
-  const PersonaStudio=({data})=>{
+  const PANEL_ASSET_GROUPS=[
+    {
+      title:'头像与 5 套情绪立绘',
+      slots:[
+        ['avatar','avatar','面板头像','用于侧栏与人物展示'],
+        ['happy','happy','开心立绘','日常好心情 / 欢迎态'],
+        ['proud','proud','得意立绘','自信吐槽 / 得意态'],
+        ['shy','shy','害羞立绘','被夸 / 别扭态'],
+        ['sleepy','sleepy','犯困立绘','低功耗挂机 / 深夜态'],
+        ['pout','pout','傲娇立绘','嘴硬 / 闹别扭态'],
+      ],
+    },
+    {
+      title:'4 张场景插画',
+      slots:[
+        ['sheet','sheet','设定三视图','设定画廊主图'],
+        ['diary','diary','公开日记横幅','午后手帐公开本插画'],
+        ['moon','moon','深夜与私密横幅','低功耗与私密日记插画'],
+        ['memory-jars','memoryJars','记忆星砂瓶','记忆页右侧明信片插画'],
+      ],
+    },
+  ];
+
+  const PanelAssetsCard=({data,onRefresh})=>{
+    const [assetsState,setAssetsState]=React.useState(null);
+    const [busySlot,setBusySlot]=React.useState('');
+    const [notice,setNotice]=React.useState('');
+    const [err,setErr]=React.useState('');
+
+    const items=Array.isArray(assetsState?.items)?assetsState.items:(Array.isArray(data?.panelAssets?.items)?data.panelAssets.items:[]);
+    const bySlot=new Map(items.map(it=>[it.slot,it]));
+    const customCount=items.filter(it=>it.customized).length;
+
+    const uploadAsset=async(slot,file)=>{
+      if(!file)return;
+      setBusySlot(slot);setErr('');setNotice('');
+      try{
+        if(file.size>8*1024*1024)throw new Error('图片大小不能超过 8 MiB');
+        if(typeof createImageBitmap==='function'){
+          try{
+            const bmp=await createImageBitmap(file);
+            bmp?.close?.();
+          }catch{
+            throw new Error('图片文件已损坏或无法解码，请更换有效的 PNG / JPG / WebP / GIF 图片');
+          }
+        }
+        const res=await fetch('/api/yuyu/asset-upload',{
+          method:'POST',
+          headers:{
+            'content-type':'application/octet-stream',
+            'x-yuyu-management':'1',
+            'x-yuyu-asset-slot':slot,
+          },
+          body:file,
+        });
+        const value=await res.json();
+        if(!res.ok||value?.ok===false)throw new Error(value?.error||'上传图片失败');
+        setAssetsState(value);
+        try{window?.dispatchEvent?.(new CustomEvent('yuyu-panel-assets-updated',{detail:value}));}catch{}
+        setNotice(`已替换「${slot}」图片，立即生效（无需重启 DSH）。`);
+        await onRefresh?.();
+      }catch(e){
+        setErr(e?.message||'上传图片失败');
+      }finally{
+        setBusySlot('');
+      }
+    };
+
+    const resetAsset=async slot=>{
+      setBusySlot(slot||'__all__');setErr('');setNotice('');
+      try{
+        const res=await call('panelAssets',{values:slot?{op:'reset',slot}:{op:'resetAll'}});
+        setAssetsState(res);
+        try{window?.dispatchEvent?.(new CustomEvent('yuyu-panel-assets-updated',{detail:res}));}catch{}
+        setNotice(slot?`已恢复「${slot}」为默认图片。`:'已全部恢复为默认图片。');
+        await onRefresh?.();
+      }catch(e){
+        setErr(e?.message||'恢复默认图片失败');
+      }finally{
+        setBusySlot('');
+      }
+    };
+
+    return h(Card,{title:'立绘与面板插画自定义（支持 PNG / JPG / WebP / GIF）',icon:'image',
+      right:h('div',{className:'yuyu-row'},
+        h(Tag,{tone:customCount>0?'ok':'idle'},customCount>0?`已自定义 ${customCount} / 10`:'全部默认'),
+        customCount>0?h('button',{type:'button',className:'yuyu-btn','data-size':'sm',disabled:!!busySlot,onClick:()=>void resetAsset(null)},
+          h(Icon,{name:'reset',size:12}),busySlot==='__all__'?'恢复中…':'全部恢复默认'):null)},
+      h('p',{className:'yuyu-muted',style:{margin:'0 0 10px'}},
+        '自定义图片保存在本机 ~/.dsh/yuyu-v3/assets/ 目录（单张 ≤ 8 MiB），升级插件不会丢失，替换后立即刷新全站立绘与插画。'),
+      notice?h('div',{className:'yuyu-banner',role:'status',style:{margin:'0 0 10px',background:'rgba(56,142,108,0.1)',borderColor:'rgba(56,142,108,0.35)'}},
+        h(Icon,{name:'check',size:14}),h('span',null,notice)):null,
+      err?h('div',{className:'yuyu-alert yuyu-banner',role:'alert',style:{margin:'0 0 10px'}},
+        h(Icon,{name:'alert',size:14}),h('span',null,err)):null,
+      ...PANEL_ASSET_GROUPS.map(group=>h('div',{key:group.title,style:{marginBottom:12}},
+        h('div',{style:{fontSize:12.5,fontWeight:600,marginBottom:8,color:'var(--yuyu-plum)'}},group.title),
+        h('div',{style:{display:'grid',gridTemplateColumns:'repeat(auto-fill,minmax(175px,1fr))',gap:10}},
+          ...group.slots.map(([slot,urlKey,label,hint])=>{
+            const info=bySlot.get(slot);
+            const src=info?.url??assetUrl(data,urlKey);
+            const isCustom=info?.customized===true;
+            const isBusy=busySlot===slot||busySlot==='__all__';
+            return h('div',{key:slot,className:'yuyu-subcard',style:{display:'flex',flexDirection:'column',gap:6,padding:10}},
+              h('div',{style:{height:96,borderRadius:8,overflow:'hidden',background:'rgba(0,0,0,0.04)',display:'flex',alignItems:'center',justifyContent:'center'}},
+                h('img',{src,alt:label,onError:assetOnError(urlKey),style:{maxWidth:'100%',maxHeight:'100%',objectFit:'contain'}})),
+              h('div',{className:'yuyu-row',style:{justifyContent:'space-between',gap:4}},
+                h('strong',{style:{fontSize:12.5}},label),
+                h(Tag,{tone:isCustom?'ok':'idle'},isCustom?'自定义':'默认')),
+              h('div',{className:'yuyu-muted',style:{fontSize:11}},hint),
+              h('div',{className:'yuyu-row',style:{gap:6,marginTop:'auto'}},
+                h('label',{className:'yuyu-btn','data-size':'sm',style:{cursor:isBusy?'wait':'pointer',flex:'1 1 auto',justifyContent:'center'}},
+                  h(Icon,{name:'download',size:12}),isBusy?'处理中…':'替换图片',
+                  h('input',{type:'file',accept:'image/png,image/jpeg,image/webp,image/gif',style:{display:'none'},disabled:!!busySlot,
+                    onChange:e=>{const f=e.target.files?.[0];e.target.value='';void uploadAsset(slot,f);}})),
+                isCustom?h('button',{type:'button',className:'yuyu-btn','data-size':'sm',disabled:!!busySlot,onClick:()=>void resetAsset(slot),title:'恢复默认图片'},
+                  h(Icon,{name:'reset',size:12}),'还原'):null));
+          })))));
+  };
+
+  const PersonaStudio=({data,onRefresh})=>{
     const [loaded,setLoaded]=React.useState(null);
     const [draft,setDraft]=React.useState(null);
     const [styleText,setStyleText]=React.useState('{}');
@@ -689,6 +808,7 @@
         }:prev);
         setNotice(`已发布新版本 ${res.version}（修订 ${String(res.editRevision||'').slice(0,8)}），下一轮对话立即生效。`);
         await loadAll({keepDraft:false,silentError:true});
+        await onRefresh?.();
       }catch(err){
         if(!mountedRef.current||seq!==loadSeq.current||signal.aborted)return;
         handleConflictError(err,'发布');
@@ -771,18 +891,31 @@
         setLoaded(prev=>prev?{...prev,currentVersion:res.version??prev.currentVersion,editRevision:res.editRevision??prev.editRevision}:prev);
         setNotice(`已从历史版本 ${version} 恢复并发布为新版本 ${res.version}。`);
         await loadAll({keepDraft:false,silentError:true});
+        await onRefresh?.();
       }catch(err){
         if(!mountedRef.current||seq!==loadSeq.current||signal.aborted)return;
         handleConflictError(err,'回滚');
       }finally{if(mountedRef.current&&seq===loadSeq.current)setBusy('');}
     };
 
+    const showDesktop=hasCoopanionExt(data);
+    const visibleScenes=Object.entries(PERSONA_SCENE_LABELS).filter(([k])=>showDesktop||k!=='desktop-private'||activeField==='scene:desktop-private');
     const fieldTabs=[
       ['core','核心人设',20000],
       ['tone','说话口吻',12000],
       ['style','风格参数',8000],
-      ...Object.entries(PERSONA_SCENE_LABELS).map(([k,label])=>['scene:'+k,label,12000]),
+      ...visibleScenes.map(([k,label])=>['scene:'+k,label,12000]),
     ];
+
+    const parsedStyleForIdentity=parseStyleDraft();
+    const styleObjForIdentity=parsedStyleForIdentity.ok?parsedStyleForIdentity.value:(draft?.style??{});
+    const draftBotName=typeof styleObjForIdentity.botName==='string'?styleObjForIdentity.botName:botNameOf(data);
+    const draftOwnerTitle=typeof styleObjForIdentity.ownerTitle==='string'?styleObjForIdentity.ownerTitle:ownerTitleOf(data);
+    const patchStyleIdentity=(key,val)=>{
+      const base=parsedStyleForIdentity.ok?{...parsedStyleForIdentity.value}:{...(draft?.style??{})};
+      base[key]=val;
+      setStyleText(JSON.stringify(base,null,2));
+    };
 
     const currentFieldVal=activeField==='core'
       ?(draft?.core??'')
@@ -824,6 +957,18 @@
             h('button',{type:'button',className:'yuyu-btn','data-size':'sm',disabled:Boolean(busy),onClick:()=>loadAll({keepDraft:true})},'同步最新修订号（保留草稿）'),
             h('button',{type:'button',className:'yuyu-btn','data-size':'sm',disabled:Boolean(busy),onClick:()=>loadAll({keepDraft:false})},'放弃草稿载入新版')):null):null,
         notice?h('div',{className:'yuyu-subcard',role:'status',style:{marginBottom:10,borderColor:'rgba(45,138,107,.35)',background:'var(--yuyu-ok-soft)',color:'#1F6B51'}},notice):null,
+        h('div',{className:'yuyu-subcard',style:{marginBottom:10}},
+          h('div',{className:'yuyu-row',style:{flexWrap:'wrap',gap:10}},
+            h('label',{className:'yuyu-num-field',style:{flex:'1 1 200px'}},
+              h('span',null,'机器人名字'),
+              h('input',{className:'yuyu-input','aria-label':'机器人名字',value:draftBotName,maxLength:20,disabled:!draft||busy==='save',
+                placeholder:'如：小鲸鱼 / 羽羽',onChange:e=>patchStyleIdentity('botName',e.target.value)})),
+            h('label',{className:'yuyu-num-field',style:{flex:'1 1 220px'}},
+              h('span',null,'对主人的称呼'),
+              h('input',{className:'yuyu-input','aria-label':'对主人的称呼',value:draftOwnerTitle,maxLength:20,disabled:!draft||busy==='save',
+                placeholder:'如：主人 / 老板（留空则按微信备注称呼）',onChange:e=>patchStyleIdentity('ownerTitle',e.target.value)}))),
+          h('p',{className:'yuyu-muted',style:{margin:'6px 0 0',fontSize:11.5}},
+            '保存在 style.json 中，点击下方「发布新版本」后立即同步更新面板显示与对话称呼（无需重启 DSH）。')),
         h('div',{className:'yuyu-seg',role:'group','aria-label':'人设编辑项',style:{marginBottom:10}},
           ...fieldTabs.map(([key,label])=>h('button',{key,type:'button',className:'yuyu-seg-btn','aria-pressed':activeField===key,onClick:()=>setActiveField(key)},label))),
         h('div',{className:'yuyu-row',style:{justifyContent:'space-between',marginBottom:6}},
@@ -852,7 +997,7 @@
           h('p',{className:'yuyu-muted',style:{margin:'0 0 8px'}},'查看任意场景在 6,000 字预算下的实际拼接顺序与截断情况（使用当前编辑草稿）。'),
           h('div',{className:'yuyu-row',style:{marginBottom:10}},
             h('select',{className:'yuyu-input','aria-label':'预览场景',value:previewScene,onChange:e=>setPreviewScene(e.target.value)},
-              ...Object.entries(PERSONA_SCENE_LABELS).map(([k,label])=>h('option',{key:k,value:k},label))),
+              ...visibleScenes.map(([k,label])=>h('option',{key:k,value:k},label))),
             h('select',{className:'yuyu-input','aria-label':'预览模式',value:previewMode,onChange:e=>setPreviewMode(e.target.value)},
               h('option',{value:'full'},'完整模式（full）'),
               h('option',{value:'compact'},'紧凑模式（compact）')),
@@ -922,10 +1067,11 @@
                     trialRes.draft?.route?h('div',{className:'yuyu-muted',style:{marginBottom:6}},trialRes.draft.route.provider,' / ',trialRes.draft.route.model):null,
                     h('p',{style:{margin:0,whiteSpace:'pre-wrap',lineHeight:1.6}},trialRes.draft?.text||'（无输出）'))
                 :null)
-          :null));
+          :null),
+      h(PanelAssetsCard,{data,onRefresh}));
   };
 
-  const JournalHub=({data,defaultSub='diary',onOpenGallery})=>{
+  const JournalHub=({data,defaultSub='diary',onOpenGallery,onRefresh})=>{
     const [subRaw,setSub]=React.useState(defaultSub);
     const sub=subRaw==='growth'?'growth':(subRaw==='persona'?'persona':'diary');
     return h('div',{className:'yuyu-pane'},
@@ -939,5 +1085,5 @@
           ['persona','人设与快照','feather'],
         ],
       }),
-      sub==='diary'?h(Diary,{onOpenGallery}):(sub==='growth'?h(Growth,{data}):h(PersonaStudio,{data})));
+      sub==='diary'?h(Diary,{data,onOpenGallery}):(sub==='growth'?h(Growth,{data}):h(PersonaStudio,{data,onRefresh})));
   };

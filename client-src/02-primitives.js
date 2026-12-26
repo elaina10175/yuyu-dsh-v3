@@ -48,7 +48,7 @@
     ...items.map(([id,label,iconName])=>h('button',{key:id,type:'button',className:'yuyu-seg-btn','aria-pressed':active===id,onClick:()=>onChange(id)},
       iconName?h(Icon,{name:iconName,size:13}):null,label)));
 
-  const HeroStage=({data,headTone,headTag,verChip,sub,topBtn,calmMode,busy,onLowPowerToggle,onLocalLlmToggle,onOpenGallery})=>{
+  const HeroStage=({data,headTone,headTag,verChip,sub,topBtn,calmMode,busy,onLowPowerToggle,onOpenGallery})=>{
     const [spriteOverride,setSpriteOverride]=React.useState(null);
     const stageRef=React.useRef(null);
     const sheenRef=React.useRef(null);
@@ -58,8 +58,6 @@
     const moodDetail=mood?.reason?` · ${mood.reason}`:(mood?.hint?` · ${mood.hint}`:'');
     const lp=data?.lowPower;
     const lpOn=Boolean(lp?.active||lp?.virtualScreenActive||lp?.blackoutRunning);
-    const llm=data?.localLlm;
-    const llmOn=llm?.running===true;
 
     const handleMove=e=>{
       if(calmMode||!stageRef.current)return;
@@ -90,7 +88,7 @@
         h('div',{className:'yuyu-hero-aura','aria-hidden':'true'}),
         h('div',{ref:sheenRef,className:'yuyu-hero-sheen','aria-hidden':'true'}),
         h('div',{className:'yuyu-hero-left'},
-          h('div',{className:'yuyu-head-title'},h('h1',null,'羽羽'),headTag,verChip),
+          h('div',{className:'yuyu-head-title'},h('h1',null,botNameOf(data)),headTag,verChip),
           h('button',{type:'button',className:'yuyu-mood-bubble',onClick:cycleSprite,title:'当前心境来自后端 mood-state；点击可切换预览 5 套高清立绘差分'},
             h('span',{className:'yuyu-mood-spark','aria-hidden':'true'},'✦'),
             h('span',{className:'yuyu-mood-name'},moodLabel),
@@ -100,8 +98,6 @@
             topBtn,
             lp&&lp.supported!==false?h('button',{type:'button',className:'yuyu-qcap','data-on':lpOn?'true':'false',disabled:busy==='lowPower',onClick:onLowPowerToggle},
               h('span',{className:'yuyu-qcap-dot'}),lpOn?(lp.virtualScreenActive?'低功耗 · 虚拟屏熄屏':'低功耗 · 静谧挂机'):'低功耗 · 满血中'):null,
-            llm?h('button',{type:'button',className:'yuyu-qcap','data-on':llmOn?'true':'false',disabled:busy==='localLlm'||(!llmOn&&(llm.filesReady?.serverBin===false||llm.filesReady?.modelPath===false)),onClick:onLocalLlmToggle},
-              h('span',{className:'yuyu-qcap-dot'}),llmOn?(llm.managed?(llm.gpu?.vramUsedMiB?`本地模型 · ${(llm.gpu.vramUsedMiB/1024).toFixed(1)} GiB`:'本地模型 · 运行中'):'本地模型 · 外部运行'):'本地模型 · 未启动'):null,
             h('button',{type:'button',className:'yuyu-btn','data-size':'sm',onClick:()=>onOpenGallery?.('sheet')},
               h(Icon,{name:'image',size:13}),'设定画廊')),
           h('div',{className:'yuyu-sprite-pills',role:'group','aria-label':'切换立绘差分'},
@@ -110,11 +106,11 @@
         h('div',{className:'yuyu-hero-portrait',onClick:()=>onOpenGallery?.('lineup'),title:'点击查看高清设定三视图与 5 套立绘差分'},
           h('div',{className:'yuyu-portrait-ring','aria-hidden':'true'}),
           h('div',{className:'yuyu-whale-float','aria-hidden':'true'},h(Icon,{name:'whale',size:18})),
-          h('img',{className:'yuyu-portrait-img',src:ASSET_URL[spriteKey],alt:'羽羽'}),
+          h('img',{className:'yuyu-portrait-img',src:assetUrl(data,spriteKey),alt:botNameOf(data),onError:assetOnError(spriteKey)}),
           h('span',{className:'yuyu-sheet-hint'},'✦ 设定图鉴'))));
   };
 
-  const GalleryModal=({initialTab,onClose})=>{
+  const GalleryModal=({data,initialTab,onClose})=>{
     const [viewKey,setViewKey]=React.useState(initialTab||'sheet');
     if(!initialTab)return null;
     const items=[
@@ -136,9 +132,9 @@
             viewKey==='lineup'
               ?h('div',{className:'yuyu-lineup'},
                   ...SPRITE_LABELS.map(([k,lbl])=>h('div',{key:k,className:'yuyu-lineup-cell'},
-                    h('img',{src:ASSET_URL[k],alt:lbl}),
+                    h('img',{src:assetUrl(data,k),alt:lbl,onError:assetOnError(k)}),
                     h('span',{className:'yuyu-muted',style:{fontSize:11}},lbl))))
-              :h('img',{className:'yuyu-gallery-img',src:ASSET_URL[viewKey],alt:current[2]})),
+              :h('img',{className:'yuyu-gallery-img',src:assetUrl(data,viewKey),alt:current[2],onError:assetOnError(viewKey)})),
           h('div',{className:'yuyu-row',style:{marginTop:10}},
             ...items.map(([k,label])=>h('button',{key:k,type:'button',className:'yuyu-pill','aria-pressed':viewKey===k,onClick:()=>setViewKey(k)},label))))));
   };

@@ -190,6 +190,9 @@ class Sender:
             self.ui.prepare(command['accountId'], target, command['focusPolicy'])
             mark('chatPrepared')
             baseline = self.evidence.baseline(command['chatId'])
+            deferred = isinstance(self.ui, ZeroFocusUI)
+            if deferred:
+                baseline['zeroFocus'] = True
             mark('baselineReady')
         except (UIBlocked, SourceUnavailable) as exc:
             # 只暴露适配器固定诊断，不把 SDK 路径、正文或凭据写入公共状态。
@@ -299,7 +302,6 @@ class Sender:
             except Exception:
                 return 'blocked:pre-send'
 
-        deferred = isinstance(self.ui, ZeroFocusUI)
         try:
             reason = authorization_error()
             if not reason:
@@ -333,7 +335,7 @@ class Sender:
                     'input-unreadable', 'encoding-unverified', 'draft-mismatch', 'chat-mismatch',
                     'chat-not-found', 'no-input-field', 'no-send-button', 'input-not-empty',
                     'tree-not-ready', 'gbk-unsupported', 'uipi-denied',
-                    'need-switch', 'no-window', 'minimized', 'empty',
+                    'need-switch', 'no-window', 'minimized', 'empty', 'empty-after-sanitize',
                 }:
                     return self._fail_before_click(command, 'blocked:zero-' + reason)
             # 可能残留输入或已经点击，只核对数据库回执。
