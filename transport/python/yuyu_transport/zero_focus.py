@@ -309,13 +309,13 @@ def _gate_pulse(hwnd, expected_pid=None):
             pass
 
 
-def _read_ui_live(hwnd, log=None, *, expected_pid=None, deadline=None, return_recovered=False):
+def _read_ui_live(hwnd, log=None, *, expected_pid=None, deadline=None):
     """微信 4.2.2 在 WM_SETFOCUS 后可能收起控件树，只在树塌缩时重新物化。"""
     info = read_ui(hwnd)
     if (info.get("edit") is not None or len(info.get("nodes") or ()) >= MIN_NODES
             or (deadline is not None and time.monotonic() >= deadline)
             or not _gate_pulse(hwnd, expected_pid=expected_pid)):
-        return (info, False) if return_recovered else info
+        return info
     for _ in range(6):
         if deadline is not None and time.monotonic() >= deadline:
             break
@@ -325,7 +325,7 @@ def _read_ui_live(hwnd, log=None, *, expected_pid=None, deadline=None, return_re
             if log:
                 log("后台通道：控件树塌缩后已重新物化（%d 个节点）" % len(info.get("nodes") or ()))
             break
-    return (info, True) if return_recovered else info
+    return info
 
 
 def _tree_ok(info, want_edit=False):
@@ -1262,11 +1262,9 @@ def send(text, chat=None, hwnd=0, log=None, char_gap=0.025,
                 return _read_ui_live(hwnd, log=log, expected_pid=expected_pid, deadline=deadline_typing)
 
             def checked_input(current, *, clearing=False, retry=False):
-                nonlocal recovered
                 diff = _same_input_reason(hwnd, initial, current, clearing=clearing)
                 if retry and (diff in ("edit-missing", "value-unreadable", "compare-error")
                               or (diff == "chat-name-changed" and not current.get("chat"))):
-                    recovered = True
                     time.sleep(0.15)
                     current = read_typing_ui()
                     diff = _same_input_reason(hwnd, initial, current, clearing=clearing)
@@ -1372,24 +1370,16 @@ def send(text, chat=None, hwnd=0, log=None, char_gap=0.025,
             mark('draftVerified')
 
             # 数据库核对期间窗口、草稿和按钮位置都可能改变。
-            for recheck in (False, True):
-                reason = before_click() if before_click else None
-                if reason:
-                    if reason != "chat_mismatch":
-                        _clear_input(hwnd, initial, draft, log=log)
-                    return False, reason
-                if recheck:
-                    current = checked_input(read_ui(hwnd))
-                else:
-                    current, recovered = _read_ui_live(hwnd, log=log, expected_pid=expected_pid,
-                                                       deadline=deadline_typing, return_recovered=True)
-                    current = checked_input(current, retry=True)
-                if current is None:
-                    return False, "chat_mismatch"
-                if current["value"] != draft:
-                    return False, "draft_mismatch"
-                if not (before_click and recovered):
-                    break
+            reason = before_click() if before_click else None
+            if reason:
+                if reason != "chat_mismatch":
+                    _clear_input(hwnd, initial, draft, log=log)
+                return False, reason
+            current = checked_input(read_typing_ui(), retry=True)
+            if current is None:
+                return False, "chat_mismatch"
+            if current["value"] != draft:
+                return False, "draft_mismatch"
             xy = current.get("send_xy")
             reason = authorization_error() if authorization_error else None
             if reason or xy is None:

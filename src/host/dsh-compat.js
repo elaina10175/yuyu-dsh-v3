@@ -1,13 +1,13 @@
 // Native DSH 0.3.0+ CUA isolation for Yuyu chat presets.
 // Keeps desktop/normal DSH sessions and `yuyu-work` CUA intact while preventing
 // global CUA (`cua_run_code` / `cua` / `computer-use:dsh-cua` / `ptc-mode` /
-// `cua-activity` / `cua-held-inputs`) from leaking into Yuyu WeChat/desktop chat presets.
+// `cua-activity` / `cua-held-inputs` / `cua-inputs-released`) from leaking into Yuyu chat presets.
 import { readOptionalService } from '../harness/sessions.js';
 
 export const YUYU_CHAT_PRESETS = Object.freeze(new Set(['yuyu-v3', 'yuyu-v3-group', 'yuyu-v3-group-test']));
 export const CUA_TOOL_NAMES = Object.freeze(new Set(['cua_run_code', 'cua']));
 export const CUA_PROMPT_SECTION = 'computer-use:dsh-cua';
-export const CUA_INJECTED_SOURCES = Object.freeze(new Set(['ptc-mode', 'cua-activity', 'cua-held-inputs']));
+export const CUA_INJECTED_SOURCES = Object.freeze(new Set(['ptc-mode', 'cua-activity', 'cua-held-inputs', 'cua-inputs-released']));
 
 // Cordis proxies can reject individual lookups for services outside the injection scope.
 function probe(read) {

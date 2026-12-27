@@ -383,11 +383,7 @@ class CharModeProbeTests(unittest.TestCase):
             state.update(next(recovered))
             return True
 
-        def before_click():
-            if state['edit'] is typed['edit']:
-                state.update(collapsed)
-            else:
-                state.update(send_xy=(5, 6))
+        before_click = Mock(side_effect=lambda: state.update(collapsed))
 
         self._patch('_gate_pulse', Mock(side_effect=pulse))
         sender.type_text.side_effect = type_text
@@ -399,13 +395,14 @@ class CharModeProbeTests(unittest.TestCase):
             result = self.z.send('晚安', 'A', hwnd=123, char_mode='utf16', allow_switch=False,
                                  unhide=False, before_click=before_click)
         self.assertEqual(result, (True, 'sent'))
+        before_click.assert_called_once_with()
         self.assertEqual(self.z._gate_pulse.call_count, 2)
         compare.assert_any_call(initial['edit'].Element, typed['edit'].Element)
         compare.assert_any_call(initial['edit'].Element, ready['edit'].Element)
-        sender.click_screen.assert_called_once_with(5, 6)
+        sender.click_screen.assert_called_once_with(3, 4)
         self.z._clear_input.assert_not_called()
 
-    def test_before_click_revoked_after_recovery(self):
+    def test_send_stops_if_authorization_revoked_during_pre_click_recovery(self):
         from contextlib import nullcontext
         self._patch('_WriteGuard', nullcontext)
         self._patch('time', Mock())
@@ -419,13 +416,14 @@ class CharModeProbeTests(unittest.TestCase):
         sender = Mock()
         sender.type_text.return_value = (True, [])
         self._patch('WeChatSender', lambda _: sender)
-        check = Mock(side_effect=[None, 'blocked:authorization-revoked'])
+        before_click = Mock(return_value=None)
         result = self.z.send('晚安', 'A', hwnd=123, char_mode='utf16', allow_switch=False,
-                             expected_pid=42, before_click=check)
-        self.assertEqual(result, (False, 'blocked:authorization-revoked'))
-        self.assertEqual(check.call_count, 2)
+                             expected_pid=42, before_click=before_click,
+                             authorization_error=lambda: 'stopped' if self.z._gate_pulse.called else None)
+        self.assertEqual(result, (False, 'stopped'))
+        before_click.assert_called_once_with()
         self.z._gate_pulse.assert_called_once_with(123, expected_pid=42)
-        self.z._clear_input.assert_called_once()
+        self.z._clear_input.assert_called_once_with(123, initial, '晚安', log=self.z._noop)
         sender.click_screen.assert_not_called()
 
     def test_send_stops_if_collapsed_tree_does_not_recover(self):
@@ -475,16 +473,15 @@ class CharModeProbeTests(unittest.TestCase):
                 sender = Mock()
                 sender.type_text.return_value = (True, [])
                 self._patch('WeChatSender', lambda _: sender)
-                retry_ok = len(reads) == 2 and not failure
-                read = Mock(side_effect=[initial, initial, draft, *reads] + ([reads[-1]] if retry_ok else []))
+                read = Mock(side_effect=[initial, initial, draft, *reads])
                 self._patch('read_ui', read)
                 before_click = Mock(return_value=None)
 
                 mark, log = Mock(), Mock()
                 result = self.z.send('晚安', 'A', hwnd=123, char_mode='utf16', allow_switch=False,
                                      before_click=before_click, verify=False, mark=mark, log=log)
-                self.assertEqual(before_click.call_count, 2 if retry_ok else 1)
-                self.assertEqual(read.call_count, 3 + len(reads) + int(retry_ok))
+                before_click.assert_called_once_with()
+                self.assertEqual(read.call_count, 3 + len(reads))
                 self.assertEqual(sum(c.args == (0.15,) for c in self.z.time.sleep.call_args_list), len(reads) - 1)
                 if failure:
                     self.assertEqual(result, (False, 'chat_mismatch'))

@@ -207,16 +207,17 @@ test('DSH 0.3.0 CUA isolation: blocks CUA tools/prompt/pre-step for Yuyu chat pr
   ]);
 
   // pre-step strips CUA sources for Yuyu agent (both before and after next()), leaves work agent untouched
+  const released = { source: { kind: 'cua-inputs-released' } };
   const yuyuPayload = {
     agent: { ctx: yuyuPresetCtx, session: { header: { agentPreset: 'yuyu-v3' } } },
-    messages: [{ source: { kind: 'user', rpcId: 'r1' } }, { source: { kind: 'ptc-mode' } }],
+    messages: [{ source: { kind: 'user', rpcId: 'r1' } }, { source: { kind: 'ptc-mode' } }, released],
   };
   let seenInNext;
   const yuyuDecision = await preStepHooks[0](yuyuPayload, async () => {
     seenInNext = [...yuyuPayload.messages];
     return {
       kind: 'enter',
-      messages: [...yuyuPayload.messages, { source: { kind: 'cua-activity' } }, { source: { kind: 'cua-held-inputs' } }],
+      messages: [...yuyuPayload.messages, { source: { kind: 'cua-activity' } }, { source: { kind: 'cua-held-inputs' } }, released],
     };
   });
   assert.equal(seenInNext.length, 1);
@@ -224,13 +225,13 @@ test('DSH 0.3.0 CUA isolation: blocks CUA tools/prompt/pre-step for Yuyu chat pr
 
   const workPayload = {
     agent: { ctx: workPresetCtx, session: { header: { agentPreset: 'yuyu-work' } } },
-    messages: [{ source: { kind: 'user', rpcId: 'r2' } }, { source: { kind: 'ptc-mode' } }],
+    messages: [{ source: { kind: 'user', rpcId: 'r2' } }, { source: { kind: 'ptc-mode' } }, released],
   };
   const workDecision = await preStepHooks[0](workPayload, async () => ({
     kind: 'enter',
     messages: [...workPayload.messages],
   }));
-  assert.deepEqual(workDecision.messages.map(m => m.source.kind), ['user', 'ptc-mode']);
+  assert.deepEqual(workDecision.messages.map(m => m.source.kind), ['user', 'ptc-mode', 'cua-inputs-released']);
 
   // Cleanup restores original methods cleanly
   for (const fn of cleanups) fn?.();

@@ -93,7 +93,7 @@ test('Phase 4 (A21)：全新 DSH profile 在旧 SurfCore 目录缺失时默认 n
   assert.ok(facade, '宿主必须完成注册');
 
   const snap = facade.managementSnapshot();
-  assert.equal(snap.version, '5.0.1');
+  assert.equal(snap.version, '5.1.0');
   assert.equal(snap.memoryEnabled, true);
   assert.equal(facade.memoryEnabled, true);
   assert.equal(facade.growthEnabled, true);
@@ -383,11 +383,11 @@ test('Phase 4 终审回归 P1-1 / P1-2 / P1-3：bridge 保护、任意目录名�
 
   // P1-3: 旧凭据缺 mid 时 readAccountSummary 不假报已登录，verifyCredentials 通过后自动回填 mid 使 getYuyuCredentials 生效
   st = createBiliStorage({ dataDir: path.join(root, 'bili-p13') });
-  st.saveSettings({ self: { mid: '9000000000000001', name: '小鲸鱼测试号' }, owner: { mid: '9000000002', name: '星辰旅人' } });
+  st.saveSettings({ self: { mid: '3546795374283235', name: '羽羽不爱营业' }, owner: { mid: '1850342402', name: '示例好友' } });
   writeFileSync(st.yuyuCredFile, JSON.stringify({ sessdata: 'legacy_sess', bili_jct: 'legacy_jct' }));
   auth = createBiliAuth({
     storage: st,
-    fetchImpl: async () => new Response(JSON.stringify({ code: 0, data: { isLogin: true, mid: 9000000000000001, uname: '小鲸鱼测试号' } }), { status: 200 }),
+    fetchImpl: async () => new Response(JSON.stringify({ code: 0, data: { isLogin: true, mid: 3546795374283235, uname: '羽羽不爱营业' } }), { status: 200 }),
   });
   assert.equal(auth.getYuyuCredentials(), null);
   const beforeSummary = auth.readAccountSummary('yuyu');
@@ -396,7 +396,7 @@ test('Phase 4 终审回归 P1-1 / P1-2 / P1-3：bridge 保护、任意目录名�
 
   const verified = await auth.verifyCredentials('yuyu');
   assert.equal(verified.ok, true);
-  assert.equal(auth.getYuyuCredentials()?.mid, '9000000000000001', 'verifyCredentials 必须自动回填 mid');
+  assert.equal(auth.getYuyuCredentials()?.mid, '3546795374283235', 'verifyCredentials 必须自动回填 mid');
   assert.equal(auth.readAccountSummary('yuyu').configured, true);
 });
 

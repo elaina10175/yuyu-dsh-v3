@@ -1,6 +1,6 @@
 import {modelCenterAdmin as runModelCenter,saveVisionSecret} from './model-center.js';
 import {redactDiagnostic} from '../text/redact.js';
-import { mkdir,readFile } from 'node:fs/promises';
+import { mkdir,readFile,realpath } from 'node:fs/promises';
 import { writeFileDurableAtomic } from './atomic-file.js';
 import {createWechatWizard} from './wechat-wizard.js';
 import {fileURLToPath} from 'node:url';
@@ -48,6 +48,7 @@ export async function apply(ctx,config={}) {
   const workspacePath=path.resolve(config.workspacePath??ctx.dshHomePath('yuyu-v3','workspace'));
   await mkdir(workspacePath,{recursive:true});
   const workspace=await ctx.workspaceRegistry.create(workspacePath,'羽羽');
+  const resolvedWorkspacePath=typeof workspace?.path==='string'&&workspace.path?workspace.path:await realpath(workspacePath).catch(()=>workspacePath);
   const stopped=new AbortController();
   let runtime,desktop,desktopError,configured=await readBridgeConfig(ctx.dshHomePath('yuyu-v3','bridge.local.json')),controls=Promise.resolve();
   const hostSessionId=randomUUID();
@@ -653,7 +654,7 @@ export async function apply(ctx,config={}) {
       });
       return controls;
     },
-    workspaceId:workspace.id,workspacePath:workspace.path,
+    workspaceId:workspace.id,workspacePath:resolvedWorkspacePath,
     get delivery(){return runtime?.state??(configured?.paused?'stopped':'disabled');},
     get memoryEnabled(){return memoryEnabled();},
     get growthEnabled(){return growthEnabled();},

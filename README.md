@@ -1,4 +1,4 @@
-# 羽羽 (Yuyu / `yuyu-dsh-v3`) · v5.0.1
+# 羽羽 (Yuyu / `yuyu-dsh-v3`) · v5.1.0
 
 <p align="center">
   <strong>开箱即用、本地优先、零焦点不抢前台的跨端 AI 伴侣 DeepSeek Harness (DSH) 原生插件</strong><br/>
@@ -6,8 +6,8 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-v5.0.1-6d3b54?style=flat-square" />
-  <img alt="DSH" src="https://img.shields.io/badge/DSH-%3E%3D0.3.0--rc.5-3b6e8c?style=flat-square" />
+  <img alt="Version" src="https://img.shields.io/badge/version-v5.1.0-6d3b54?style=flat-square" />
+  <img alt="DSH" src="https://img.shields.io/badge/DSH-0.3.0--rc.5%20%7C%200.4.x-3b6e8c?style=flat-square" />
   <img alt="Node" src="https://img.shields.io/badge/Node.js-%3E%3D24.0-2e7d32?style=flat-square" />
   <img alt="Tests" src="https://img.shields.io/badge/offline%20tests-1%2C307%20passed-2e7d32?style=flat-square" />
   <img alt="License" src="https://img.shields.io/badge/license-MIT-555555?style=flat-square" />
@@ -15,7 +15,9 @@
 
 > *An out-of-the-box, local-first AI companion plugin for DeepSeek Harness (DSH >= `0.3.0-rc.5`), featuring native SQLite memory with optional multi-provider hybrid vector retrieval, living person dossiers & dual diaries, a Unified Model Center (including zero-API-key DSH multimodal vision), a 3-step no-CLI WeChat setup wizard decoupled from `wechatauto-replica` (Apache-2.0), a fail-closed zero-focus Windows UIA transport compatible with WeChat `4.1.x`–`4.2.2+` Redesign UI that never steals focus or touches user drafts, customizable bot name / owner title / 10-slot sprites, Extension Host v2 (Bilibili, Coopanion Desktop Pet, Slay the Spire template), and human-like multi-bubble pacing — verified by 1,307 automated Node & Python offline tests.*
 
-> **v5.0.1 重点更新**：全面兼容最新微信 **`4.2.2.13 / 4.2.2.14+` 新版重绘聊天页（`mmui::RedesignChatInputField`）**，彻底解决微信 4.2.2 收到伪焦点 `WM_SETFOCUS` 后控件树自动塌缩导致“字打进输入框却不点发送”的问题（同时 100% 向下兼容 `4.1.x` / `4.2.0` / `4.2.1` 老版本），并补齐面板 5 阶段排障条的全部中文拦截原因与升级回执兼容。
+> **v5.1.0 重点更新**：
+> 1. **双版本兼容 DeepSeek Harness `0.3.0-rc.5` 与最新 `0.4.0-rc.1`（`>=0.3.0-rc.5 <0.5.0-0`）**：适配 `0.4.0` 多目录工作区（`workspace.path` 兼容兜底）、`yuyu-work` 预设移除已下线的 `workflow-ptc / tool-workflow`、并新增 `cua-inputs-released` 隔离；已通过真实 DSH `0.3.0-rc.5` 与 `0.4.0-rc.1` 双版本无头启动实测验证；
+> 2. **彻底修复微信 `4.2.2.13 / 4.2.2.14+` 在较慢磁盘电脑上发消息卡 `edit-missing` 的问题**：移除 `v5.0.1` 中多余的二次 `before_click()` + 裸 `read_ui()` 循环（避免撞上微信 4.2.2 的 4 秒 UIA 自塌缩周期），同时完整保留新版 `mmui::RedesignChatInputField` 识别、UIA 塌缩自愈与老版本 `4.1.x / 4.2.1` 100% 向下兼容。
 
 ---
 
@@ -195,19 +197,19 @@
 ## 3 分钟快速安装与上手指南
 
 > **运行环境要求**：
-> - **DeepSeek Harness Desktop**：`>= 0.3.0-rc.5 < 0.4.0`
+> - **DeepSeek Harness Desktop**：`>= 0.3.0-rc.5 < 0.5.0`（同时兼容 `0.3.0-rc.5` 与最新 `0.4.0-rc.1`）
 > - **Node.js**：`>= 24.0.0`（DSH 已内置，普通用户无需额外安装）
 > - **操作系统**：DSH 原生日常聊天跨平台可用；如需 **微信零焦点桥接** 或 **Windows 低功耗/虚拟屏** 需 **Windows 10/11 + 微信 4.x 桌面端**
 
 ### 方式 1：安装 GitHub Release 发行包（推荐所有用户）
 
-1. 前往本仓库 [Releases](https://github.com/elaina10175/yuyu-dsh-v3/releases) 下载最新 **`yvyv-dsh-plugin-yuyu-5.0.1.tgz`**。
+1. 前往本仓库 [Releases](https://github.com/elaina10175/yuyu-dsh-v3/releases) 下载最新 **`yvyv-dsh-plugin-yuyu-5.1.0.tgz`**。
 2. **完全退出**正在运行的 DeepSeek Harness Desktop（右键托盘图标彻底退出，确保进程不在后台残留）。
 3. 打开 PowerShell 执行以下命令（将 `C:/path/to/...` 替换为你的实际 `.tgz` 路径）：
 
 ```powershell
 $dsh = Join-Path $env:LOCALAPPDATA "Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd"
-& $dsh plugin --profile desktop install "file:C:/path/to/yvyv-dsh-plugin-yuyu-5.0.1.tgz"
+& $dsh plugin --profile desktop install "file:C:/path/to/yvyv-dsh-plugin-yuyu-5.1.0.tgz"
 ```
 
 4. 重新启动 DeepSeek Harness Desktop：
