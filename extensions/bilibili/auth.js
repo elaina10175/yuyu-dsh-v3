@@ -104,6 +104,7 @@ export function validateQrAccount({
 
 export function createBiliAuth({ storage, fetchImpl = globalThis.fetch, now = Date.now } = {}) {
   const sessions = new Map();
+  const credGeneration = { owner: 0, yuyu: 0 };
 
   function credFileOf(target) {
     return target === 'owner' ? storage.ownerCredFile : storage.yuyuCredFile;
@@ -206,7 +207,8 @@ export function createBiliAuth({ storage, fetchImpl = globalThis.fetch, now = Da
       savedAt: new Date(now()).toISOString(),
     };
     const file = credFileOf(target);
-    writeFileDurableAtomicSync(file, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
+    writeFileDurableAtomicSync(file, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600, ownerOnly: true });
+    credGeneration[payload.target]++;
     try {
       if (target === 'owner') {
         storage.saveSettings({ owner: { mid: payload.mid, name: payload.name } });
@@ -224,6 +226,7 @@ export function createBiliAuth({ storage, fetchImpl = globalThis.fetch, now = Da
     if (!cred) {
       return { ok: false, code: 'bili.no-credentials', error: `${label}账号尚未扫码登录` };
     }
+    const generation = credGeneration[who];
     const nav = await fetchNav(cred, signal);
     if (!nav) {
       return { ok: false, code: 'bili.cookie-expired', error: `${label}账号登录态已过期或网络不可达，请重新扫码` };
@@ -247,7 +250,7 @@ export function createBiliAuth({ storage, fetchImpl = globalThis.fetch, now = Da
       return { ok: false, code: 'bili.wrong-account', error: verdict.error };
     }
     // 兼容旧 SurfCore 迁入的缺 mid 凭据：核验通过后自动原子回填 mid 与用户名
-    if (!cred.mid || (!cred.name && nav.name)) {
+    if (generation === credGeneration[who] && (!cred.mid || (!cred.name && nav.name))) {
       writeCredentials(who, cred, nav);
     }
     return { ok: true, target: who, account: { mid: nav.mid, name: nav.name }, savedAt: cred.savedAt };
@@ -255,6 +258,8 @@ export function createBiliAuth({ storage, fetchImpl = globalThis.fetch, now = Da
 
   function clearCredentials(target = 'yuyu') {
     const who = target === 'owner' ? 'owner' : 'yuyu';
+    credGeneration[who]++;
+    invalidateLogins(who);
     const file = credFileOf(who);
     if (existsSync(file)) rmSync(file, { force: true });
     return { ok: true, target: who, cleared: true };
@@ -267,13 +272,22 @@ export function createBiliAuth({ storage, fetchImpl = globalThis.fetch, now = Da
     if (s.timer) clearTimeout(s.timer);
   }
 
+  const loginIds = new Map();
+  function invalidateLogins(target) {
+    loginIds.delete(target);
+    for (const [id, session] of sessions) if (session.target === target) cleanupSession(id);
+  }
+
   function closeAllSessions() {
+    loginIds.clear();
     for (const id of [...sessions.keys()]) cleanupSession(id);
   }
 
   async function startQrLogin({ target = 'yuyu', expectedMid = '', expectedName = '', allowSameAsOwner = false, signal } = {}) {
-    closeAllSessions();
     const who = target === 'owner' ? 'owner' : 'yuyu';
+    invalidateLogins(who);
+    const id = `qr_${randomUUID()}`;
+    loginIds.set(who, id);
     const deadline = AbortSignal.timeout(10_000);
     const merged = signal ? AbortSignal.any([signal, deadline]) : deadline;
     const res = await fetchImpl(PASSPORT_GENERATE, {
@@ -288,8 +302,8 @@ export function createBiliAuth({ storage, fetchImpl = globalThis.fetch, now = Da
     if (body?.code !== 0 || !qrUrl || !qrcodeKey) {
       throw new Error(`B 站二维码接口返回异常：${body?.message || body?.code || '未知错误'}`);
     }
+    if (loginIds.get(who) !== id) return { ok: false, status: 'expired' };
     const image = generateQrSvgDataUri(qrUrl);
-    const id = `qr_${randomUUID()}`;
     const expiresAt = now() + SESSION_TTL_MS;
     const timer = setTimeout(() => cleanupSession(id), SESSION_TTL_MS + 3000);
     timer.unref?.();
@@ -384,6 +398,7 @@ export function createBiliAuth({ storage, fetchImpl = globalThis.fetch, now = Da
               error: verdict.error,
             };
           }
+          if (sessions.get(id) !== session) return { ok: false, status: 'expired' };
           const saved = writeCredentials(session.target, cookies, account);
           cleanupSession(id);
           return { ok: true, status: 'confirmed', target: session.target, account: saved };

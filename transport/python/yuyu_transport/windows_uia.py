@@ -444,7 +444,7 @@ class ZeroFocusUI(WindowsUI):
     def prepare_private(self, account_id, peer, focus_policy):
         root = self._account_window()
         zero = self._zero_module()
-        info = zero['_ensure_tree'](root.NativeWindowHandle)
+        info = zero['_ensure_tree'](root.NativeWindowHandle, expected_pid=root.ProcessId)
         if len(info['nodes']) < zero['MIN_NODES']:
             raise UIBlocked('WeChat UIA tree unavailable')
         self._reject_duplicates(info, peer)
@@ -453,7 +453,7 @@ class ZeroFocusUI(WindowsUI):
         same, _ = zero['_chat_is_target'](info.get('chat'), [peer['displayName']], exact=True)
         if not same or peer.get('proactiveOrigin') is True:
             if not zero['open_chat'](zero['WeChatSender'](root.NativeWindowHandle),
-                                     [peer['displayName']], exact=True):
+                                     [peer['displayName']], exact=True, expected_pid=root.ProcessId):
                 raise UIBlocked('private chat could not be opened')
             time.sleep(0.4)
             info = zero['read_ui'](root.NativeWindowHandle)
@@ -485,7 +485,7 @@ class ZeroFocusUI(WindowsUI):
     def prepare_group(self, account_id, peer, focus_policy):
         root = self._account_window()
         zero = self._zero_module()
-        info = zero['_ensure_tree'](root.NativeWindowHandle)
+        info = zero['_ensure_tree'](root.NativeWindowHandle, expected_pid=root.ProcessId)
         if len(info['nodes']) < zero['MIN_NODES']:
             raise UIBlocked('WeChat UIA tree unavailable')
         # 用 read_ui 校验当前是否已在目标群；不在就点会话列表行切过去（不碰搜索框、
@@ -496,7 +496,7 @@ class ZeroFocusUI(WindowsUI):
         same, _ = zero['_chat_is_target'](info.get('chat'), [peer['displayName']], exact=True)
         if not same or peer.get('proactiveOrigin') is True:
             if not zero['open_chat'](zero['WeChatSender'](root.NativeWindowHandle),
-                                     [peer['displayName']], exact=True):
+                                     [peer['displayName']], exact=True, expected_pid=root.ProcessId):
                 raise UIBlocked('test group chat could not be opened')
             time.sleep(0.4)
             info = zero['read_ui'](root.NativeWindowHandle)

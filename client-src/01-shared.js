@@ -68,6 +68,14 @@
     }
     return true;
   };
+  const hasBiliExt=data=>{
+    const items=Array.isArray(data?.extensions?.items)?data.extensions.items:null;
+    if(items){
+      const item=items.find(it=>it&&it.id==='bilibili');
+      if(item)return item.active===true;
+    }
+    return Boolean(data?.nativeBili||data?.bili?.control?.available);
+  };
 
   const SPRITE_LABELS=[
     ['happy','比心 · 开心'],

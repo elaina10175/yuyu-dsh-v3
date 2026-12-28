@@ -130,6 +130,10 @@ export async function modelCenterAdmin(op,values,signal,host){
   const legacyKey=changedOrigin?undefined:current.apiKey;
   delete next.apiKey;
   if(changedOrigin)delete next.apiKeyFile;
+  if(key&&next.authMode==='file'){
+    next.authMode='local-key';
+    delete next.apiKeyFile;
+  }
   if(op==='testVision'){
     const start=Date.now();
     const vision=await loadVision({...next,enabled:true,timeoutMs:15000,apiKey:key||legacyKey},

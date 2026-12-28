@@ -25,7 +25,7 @@ function talkRank(mode) {
 
 function effectiveTalkMode(talk, chatId = null) {
   if (chatId && talk?.perChat?.[chatId]?.mode !== undefined) return talk.perChat[chatId].mode;
-  return talk?.perChat?.['*']?.mode ?? talk?.mode ?? 'off';
+  return talk?.perChat?.['*']?.mode ?? talk?.mode ?? 'all';
 }
 
 function crossTalkTightened(prev, next) {

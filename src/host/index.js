@@ -1,3 +1,4 @@
+import {DEFAULT_VISION_BASE_URL,originOf} from './vision.js';
 import {modelCenterAdmin as runModelCenter,saveVisionSecret} from './model-center.js';
 import {redactDiagnostic} from '../text/redact.js';
 import { mkdir,readFile,realpath } from 'node:fs/promises';
@@ -475,7 +476,7 @@ export async function apply(ctx,config={}) {
     })});
   core.diary=diary;
   const hostDbFile=path.join(dataDir,'host.sqlite');
-  const personDossier=openPersonDossier({...backgroundOptions,hostDbFile,
+  const personDossier=openPersonDossier({...backgroundOptions,hostDbFile,botName:()=>personaIdentity().botName,
     withAuthorizedChats:run=>withWechatRegistry(hostDbFile,configured,registry=>
       run({config:configured??{},chats:registry.list()}))});
   core.personDossier=personDossier;
@@ -611,6 +612,10 @@ export async function apply(ctx,config={}) {
   },'羽羽 Core lifecycle');
   async function configureBridge(bridge,values){
     const next=applyCapabilityConfig(bridge,values);
+    if(originOf(bridge.vision?.baseUrl||DEFAULT_VISION_BASE_URL)!==originOf(next.vision?.baseUrl||DEFAULT_VISION_BASE_URL)){
+      delete next.vision.apiKeyFile;
+      delete next.vision.apiKey;
+    }
     const peersChanged=JSON.stringify(configured?.peers)!==JSON.stringify(next.peers);
     await saveConfig(next);
     const liveOnly=!peersChanged&&Object.keys(values).every(key=>['webSearch','biliBridge','proactive','lowPower'].includes(key));
@@ -637,6 +642,12 @@ export async function apply(ctx,config={}) {
       runtime=undefined;
       core.updateWechatPolicy(next);
       seedOwner(next);
+      const {accountId,generation}=next;
+      const selected=new Set(configuredPeers(next).map(chat=>[chat.chatType,chat.chatId].join(':')));
+      for(const chat of ledger.listChats(accountId,generation)){
+        const replying=selected.has([chat.chat_type,chat.chat_id].join(':'));
+        if(replying!==Boolean(chat.replying))ledger.setReplying(accountId,generation,chat.chat_type,chat.chat_id,replying);
+      }
       stopped.signal.throwIfAborted();
       if(!next.paused)runtime=await boot(next);
       queueExports();
@@ -707,11 +718,11 @@ export async function apply(ctx,config={}) {
       if(action==='alignmentsList')return syncStatus('alignments');
       if(!biliExtensionActive())throw new Error('B 站扩展当前已停用，请先在扩展中心启用后再操作');
       switch(action){
-        case 'controlPause':return controlBili('pause');
-        case 'controlResume':return controlBili('resume');
-        case 'controlWake':return controlBili('wakeNow',values.force===undefined?{}:{force:values.force});
-        case 'controlListen':return controlBili('listenNow',values.force===undefined?{}:{force:values.force});
-        case 'controlPeakOffload':return controlBili('setPeakOffload',{enabled:values.enabled});
+        case 'controlPause':return controlBili('pause',{},{localPanel:true});
+        case 'controlResume':return controlBili('resume',{},{localPanel:true});
+        case 'controlWake':return controlBili('wakeNow',values.force===undefined?{}:{force:values.force},{localPanel:true});
+        case 'controlListen':return controlBili('listenNow',values.force===undefined?{}:{force:values.force},{localPanel:true});
+        case 'controlPeakOffload':return controlBili('setPeakOffload',{enabled:values.enabled},{localPanel:true});
       }
       stopped.signal.throwIfAborted();
       if(backupInProgress)throw new Error('正在备份羽羽数据，请稍后重试');
@@ -866,7 +877,7 @@ export async function apply(ctx,config={}) {
       const capabilities=effectiveScopes
         ?{...bridge.capabilities,memorySharing:{...bridge.capabilities.memorySharing,effectiveScopes}}
         :bridge.capabilities;
-      return{version,...bridge,configVersion,hostSessionId,capabilities:{webSearch:webSearchConfig(),biliBridge:biliBridgeConfig(),proactive:proactiveConfig(),...capabilities,lowPower:lowPowerConfig()},
+      return{version,...bridge,hasWechatConfig:Boolean(configured),configVersion,hostSessionId,capabilities:{webSearch:webSearchConfig(),biliBridge:biliBridgeConfig(),proactive:proactiveConfig(),...capabilities,lowPower:lowPowerConfig()},
         webSearch:{stats:{...webSearchStats}},tokenUsage:bridge.tokenUsage??tokenUsageStore.summary({surfcoreDir}),
         lowPower:lowPower.snapshot(),
         panelAssets:panelAssets.list(),

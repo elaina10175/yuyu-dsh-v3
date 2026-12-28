@@ -6,7 +6,7 @@ import { INJECTED_TITLES } from './injected-context.js';
 
 const rules = {
   'proxy-stream-error': PROXY_STREAM_ERROR,
-  'system-block': /<system(?:\s[^>\n]*)?>[\s\S]*?<\/system\s*>/iu,
+  'system-block': /<system(?:\s[^>\n]*)?>[\s\S]*?(?:<\/system\s*>|$)/iu,
   'wechat-id': /\bwxid_[a-zA-Z0-9_-]{4,}\b|\b\d{6,}@chatroom\b/iu,
   'local-path': /[A-Za-z]:[\\/]Users[\\/][^\s"'<>]+|\/Users\/[^\s"'<>]+|\.dsh[\\/](?:yuyu-v3|surfcore|profiles)/iu,
   'secret-token': /\bsk-(?:proj-|ant-|live-)?[A-Za-z0-9_-]{16,}\b|\bBearer\s+[A-Za-z0-9._-]{20,}\b|\b(?:SESSDATA|bili_jct|ac_time_value)=(?:"[^"\s]+"|'[^'\s]+'|[^\s;"',，。；<>]+)/iu,
@@ -16,8 +16,8 @@ export const LEAK_REASONS = Object.freeze([...Object.keys(rules), 'injected-cont
 
 const listTitles = Object.values(INJECTED_TITLES).concat(['跨端近期动态[^】]*', '刚(?:才)?在别处聊过[^】]*', '本会话成长记事[^】]*']);
 const paragraphTitles = '近期记忆[^】]*|本轮上下文|群内关系|系统提示|当前气氛偏严肃[^】]*|外部网页(?:搜索摘要|正文摘要)[^】]*|跨平台(?:认人|身份)[^】]*|成长记事[^】]*|群聊现场|群聊话题梗概|(?:本群)?相关(?:记忆|旧事)[^】]*|本群旧事[^】]*|别处刚聊到的|你这几天的日记印象[^】]*|被引用的原文|当前群消息|发送人[:：][^】]*';
-const injectedLine = new RegExp(`^\\s*(?:>\\s*)?(?:[-*#]\\s+)?(?:\\*\\*|\\x60)?【(?:(${listTitles.join('|')})|${paragraphTitles})】(.*)$`, 'iu');
-const labelOnly = tail => !tail.replace(/^[\s*\x60]+/u, '');
+const injectedLine = new RegExp(`^\\s*(?:>\\s*)?(?:[-*#]\\s+)?[*_\\x60]*【(?:(${listTitles.join('|')})|${paragraphTitles})】(.*)$`, 'iu');
+const labelOnly = tail => /^[\s*_\x60]*(?:（.*）|\(.*\))?[\s*_\x60]*$/u.test(tail);
 const continuation = /^(?:[ \t]+\S|(?:>\s*)?(?:[-*•]\s+|\[\d{1,2}:\d{2}\s)|>\s*\S)/u;
 
 function injectedBlockLine(line, state) {

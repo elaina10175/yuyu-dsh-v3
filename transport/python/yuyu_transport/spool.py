@@ -332,8 +332,8 @@ class Spool:
                 if row["hash"] != digest:
                     raise ValueError("command identity conflict")
                 if row["lease_id"] != command["leaseId"]:
-                    if row["state"] != "received" or row["lease_until"] > now:
-                        raise ValueError("cannot replace live/executed lease")
+                    if row["state"] != "received":
+                        raise ValueError("cannot replace executed or settled lease")
                     if min(command["leaseUntil"], command["expiresAt"]) <= now:
                         raise ValueError("replacement lease already expired")
                     self.db.execute("UPDATE commands SET payload=?,lease_id=?,lease_until=? WHERE command_id=?", (payload, command["leaseId"], command["leaseUntil"], command["commandId"]))
@@ -359,9 +359,6 @@ class Spool:
                 raise ValueError("not executable")
             # 确定从未执行且已过业务期限的旧命令不永久阻塞后续命令。
             self.db.execute(f"UPDATE commands SET state='expired' WHERE state='received' AND {_ACTIVE_COMMANDS} AND command_id<>? AND json_extract(payload,'$.expiresAt')<=?", (command_id, now))
-            # 崩溃/重启会留下 received 但租约已过的命令。它既不会被 claim 接管，
-            # 又会像 unknown 一样挡住同会话后续消息；租约过期后必须放行。
-            self.db.execute(f"UPDATE commands SET state='expired' WHERE state='received' AND {_ACTIVE_COMMANDS} AND command_id<>? AND lease_until<=?", (command_id, now))
             if self.db.execute(f"SELECT 1 FROM commands WHERE state='executing' AND {_ACTIVE_COMMANDS}").fetchone():
                 raise ValueError("account action already executing")
             if self.db.execute(f"SELECT 1 FROM commands WHERE chat_id=? AND seq<? AND {_ACTIVE_COMMANDS}", (row["chat_id"], row["seq"])).fetchone():

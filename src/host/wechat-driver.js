@@ -73,12 +73,18 @@ export function runPython(python, args, { cwd, timeout = 30000, progress, signal
 function offlinePackage(values, upload) {
   const { filePath, fileName, base64 } = values;
   const data = upload ?? (typeof base64 === 'string' ? Buffer.from(base64, 'base64') : null);
-  const name = data ? fileName : filePath;
+  let name = data ? fileName : filePath;
   if (typeof name !== 'string' || !/\.(whl|zip)$/i.test(name) || /[\0\r\n]/.test(name)) {
     throw Error('仅支持 .whl 或 .zip 离线包');
   }
   if (data) {
-    if (!data.length || data.length > uploadLimit || !/^[\w.+-]+\.(whl|zip)$/i.test(name)) throw Error('上传文件名或大小无效');
+    if (!data.length || data.length > uploadLimit) throw Error('上传文件名或大小无效');
+    if (/\.zip$/i.test(name)) {
+      if (/[\\/]/.test(name)) throw Error('上传文件名或大小无效');
+      name = 'offline-bundle.zip';
+    } else if (!/^[\w.+-]+\.whl$/i.test(name)) {
+      throw Error('上传文件名或大小无效');
+    }
   } else if (!path.isAbsolute(name) || /^(?:\\\\|\/\/)/.test(name)) throw Error('请填写本机离线包的完整路径');
   return { name, data };
 }
@@ -119,7 +125,14 @@ export function createDriverManager({ home, run = runPython, candidates = python
   const ready = info => info.workerCompatible !== false && info.installed && info.dbImportable && info.uiaImportable;
   const preferred = list => list.find(ready) ?? list.find(p => p.workerCompatible !== false && p.canCreateVenv) ?? list[0];
 
-  async function select(selected, forWorker = false) {
+  async function select(selected, forWorker = false, { preferManaged = false } = {}) {
+    if (preferManaged && !forWorker) {
+      if (await stat(pythonPath).then(s => s.isFile(), () => false)) {
+        const explicit = selected && (await probe(selected)).find(ready);
+        if (explicit) return explicit.pythonPath;
+        if ((await probe(pythonPath)).some(ready)) return pythonPath;
+      }
+    }
     if (selected && selected !== 'python' && !forWorker) return pythonCommand(selected);
     const list = await probe(selected);
     let info = preferred(list);
@@ -187,42 +200,12 @@ export function createDriverManager({ home, run = runPython, candidates = python
           progress('安装离线 wheel 依赖包');
           await execute(pythonPath, [...pip, '--no-index', '--find-links', temp, '--only-binary=:all:', '-r', requirements]);
         } else {
-          // 单 .whl 文件导入：先尝试从同目录离线全量安装；若缺失外部依赖则通过镜像补装运行依赖后离线安装单 .whl；纯无网时直接 --no-deps 安装并交由 probe 核验。
-          const localDir = path.dirname(file);
-          let installedSingle = false;
+          progress('安装离线 wheel');
           try {
-            progress('安装离线 wheel');
-            await execute(pythonPath, [...pip, '--no-index', '--find-links', localDir, '--only-binary=:all:', '-r', requirements, file]);
-            installedSingle = true;
+            await execute(pythonPath, [...pip, '--no-index', '--find-links', path.dirname(file), '--only-binary=:all:', '-r', requirements, file]);
           } catch {
-            // 优先只装本地单包（如果 venv 已装齐依赖即可零联网完成），否则通过镜像补装公共依赖后再装本地 .whl
-            try {
-              progress('离线安装本地驱动 wheel');
-              await execute(pythonPath, [...pip, '--no-index', '--no-deps', '--force-reinstall', file]);
-              const preCheck = await invoke(pythonPath, 'probe').catch(() => null);
-              if (preCheck?.ok && ready(preCheck)) installedSingle = true;
-            } catch {}
-            if (!installedSingle) {
-              const { readFile } = await import('node:fs/promises');
-              const reqText = await readFile(requirements, 'utf8').catch(() => '');
-              const depLines = reqText.split(/\r?\n/).filter(l => l.trim() && !l.trim().startsWith('#') && !/^wechatauto-replica\b/i.test(l.trim()));
-              const depsFile = path.join(temp, 'deps-only.txt');
-              await writeFile(depsFile, depLines.join('\n') + '\n', 'utf8');
-              let depsOk = false;
-              for (const mirror of mirrors) {
-                progress('补装公共依赖 ' + new URL(mirror).hostname);
-                try {
-                  await execute(pythonPath, [...pip, '--retries', '1', '--timeout', '15', '--index-url', mirror, '-r', depsFile]);
-                  depsOk = true;
-                  break;
-                } catch {
-                  signal?.throwIfAborted();
-                }
-              }
-              if (!depsOk) throw new InstallError('单个 .whl 缺少运行依赖且当前无法联网补装，请上传含全部依赖的离线 .zip 包');
-              progress('安装本地驱动 wheel');
-              await execute(pythonPath, [...pip, '--no-index', '--no-deps', '--force-reinstall', file]);
-            }
+            signal?.throwIfAborted();
+            throw new InstallError('单个 .whl 离线安装失败，请上传含全部依赖的离线 .zip 包或使用在线安装');
           }
         }
       } else {
@@ -240,7 +223,9 @@ export function createDriverManager({ home, run = runPython, candidates = python
       }
       progress('验证驱动接口');
       const info = await invoke(pythonPath, 'probe');
-      if (!info.ok || !ready(info)) throw new InstallError('请检查 Python 3.12 位数、驱动接口与严格哈希校验设置');
+      if (!info.ok || !ready(info)) throw new InstallError(file && /\.whl$/i.test(file)
+        ? '单个 .whl 未通过驱动核验，请上传含全部依赖的离线 .zip 包或使用在线安装'
+        : '请检查 Python 3.12 位数、驱动接口与严格哈希校验设置');
     } finally {
       await rm(temp, { recursive: true, force: true });
     }

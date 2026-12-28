@@ -557,11 +557,23 @@ class SpoolTests(unittest.TestCase):
             self.spool.begin(b["commandId"], authorization(b), 2000)
         self.spool.begin(other["commandId"], authorization(other), 2000)
 
+    def test_restart_can_replace_only_received_lease(self):
+        c = command()
+        self.spool.accept_command(c, 1000)
+        replacement = dict(c, leaseId="lease-b", leaseUntil=15000)
+        self.spool.accept_command(replacement, 1500)
+        with self.assertRaises(ValueError):
+            self.spool.begin(c["commandId"], authorization(c), 1501)
+        self.spool.begin(c["commandId"], authorization(replacement), 1502)
+        with self.assertRaises(ValueError):
+            self.spool.accept_command(c, 1503)
+        self.spool.complete(c["commandId"], "unknown")
+        with self.assertRaises(ValueError):
+            self.spool.accept_command(c, 1504)
+
     def test_expired_unexecuted_lease_replacement_preserves_command_identity(self):
         c = command(until=2000); self.spool.accept_command(c, 1000)
         replacement = dict(c, leaseId="lease-b", leaseUntil=5000)
-        with self.assertRaises(ValueError):
-            self.spool.accept_command(replacement, 1500)
         self.spool.accept_command(replacement, 2500)
         with self.assertRaises(ValueError):
             self.spool.begin(c["commandId"], authorization(c), 2500)
@@ -611,9 +623,19 @@ class SpoolTests(unittest.TestCase):
         self.assertEqual(released, [a["commandId"]])
         self.spool.begin(b["commandId"], authorization(b), a["expiresAt"] + 2)
 
-    def test_stale_received_command_does_not_block_chat(self):
-        """崩溃留下的 received 命令租约已过，不能再挡住同会话后续消息。"""
-        stale = command("stale", until=3000)
+    def test_other_chat_begin_does_not_expire_a_renewable_lease(self):
+        first = dict(command(until=30000), expiresAt=120000)
+        other = dict(command("other", chat="chat-b", until=60000), expiresAt=120000)
+        self.spool.accept_command(first, 1000)
+        self.spool.accept_command(other, 35000)
+        self.spool.begin("other", authorization(other), 36000)
+        self.spool.complete("other", "unknown")
+        renewed = dict(first, leaseId="renewed", leaseUntil=67000)
+        self.assertEqual(self.spool.accept_command(renewed, 37000), "received")
+        self.assertEqual(self.spool.begin("c1", authorization(renewed), 38000), renewed)
+
+    def test_expired_received_command_does_not_block_chat(self):
+        stale = dict(command("stale", until=2000), expiresAt=3001)
         fresh = dict(command("fresh"), leaseUntil=10**12, expiresAt=10**12)
         self.spool.accept_command(stale, 1000)
         self.spool.accept_command(fresh, 1000)

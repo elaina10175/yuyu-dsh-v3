@@ -30,6 +30,7 @@
     const vddReady=Boolean(vd?.installed);
     const vddExtraShown=Boolean(vddReady&&vd?.active&&!vd?.onlyVirtual);
     const restoreFailed=lp.restoreFailed===true;
+    const isVirtualFail=Boolean(lp.virtualScreenActive||!lp.lastError||/物理显示器|实体屏|虚拟屏/.test(String(lp.lastError)));
     const testRemainSec=virtualOn?remainingSecOf(lp.virtualTestUntil):0;
     const acting=busy==='lowPower';
     const schemeName=lp.activeScheme?.name==='Yuyu Low Power'?'羽羽低功耗挂机':(lp.activeScheme?.name??(active?'羽羽低功耗挂机':'默认电源方案'));
@@ -50,7 +51,7 @@
               h(Tag,{tone:active?'ok':'idle'},active?'低功耗运行中':'正常满血'),
               virtualOn?h(Tag,{tone:'info'},'虚拟屏真熄屏中'):null,
               testRemainSec>0?h(Tag,{tone:'info'},`试用剩余 ${testRemainSec}s`):null,
-              restoreFailed?h(Tag,{tone:'err'},'恢复实体屏失败'):null,
+              restoreFailed?h(Tag,{tone:'err'},isVirtualFail?'恢复实体屏失败':'部分状态待恢复'):null,
               blackout?h(Tag,{tone:'info'},'黑屏遮罩中'):null,
               vddReady&&!virtualOn?h(Tag,{tone:'ok'},'虚拟屏就绪'):null,
               !supported?h(Tag,{tone:'warn'},'仅支持 Windows'):null),
@@ -78,10 +79,10 @@
       restoreFailed?h('div',{className:'yuyu-alert yuyu-banner',role:'alert',style:{marginTop:8,marginBottom:0,justifyContent:'space-between'}},
         h('span',{className:'yuyu-row',style:{gap:8}},
           h(Icon,{name:'alert',size:14}),
-          h('span',null,'实体显示器恢复失败：已保留原显示布局与唤醒热键（也可按 Win+P 切回实体屏）。',lp.lastError?`（${lp.lastError}）`:'')),
+          h('span',null,isVirtualFail?'实体显示器恢复失败：已保留原显示布局与唤醒热键（也可按 Win+P 切回实体屏）。':'部分硬件状态未自动恢复（已保留原配置，可点击右侧重试）。',lp.lastError?`（${lp.lastError}）`:'')),
         supported?h('button',{className:'yuyu-btn','data-size':'sm','data-tone':'danger',type:'button',disabled:acting,
           onClick:()=>onLowPowerAction?.('forceRestore')},
-          h(Icon,{name:'reset',size:13}),'重试恢复实体屏'):null):null,
+          h(Icon,{name:'reset',size:13}),isVirtualFail?'重试恢复实体屏':'重试恢复'):null):null,
       (!restoreFailed&&lp.lastError)?h('div',{className:'yuyu-warn yuyu-banner',role:'status',style:{marginTop:8,marginBottom:0}},
         h(Icon,{name:'alert',size:14}),h('span',null,lp.lastError)):null);
   };
@@ -97,6 +98,7 @@
     const blackout=lp?.blackoutRunning===true;
     const virtualOn=lp?.virtualScreenActive===true;
     const restoreFailed=lp?.restoreFailed===true;
+    const isVirtualFail=Boolean(lp?.virtualScreenActive||!lp?.lastError||/物理显示器|实体屏|虚拟屏/.test(String(lp?.lastError)));
     const testRemainSec=virtualOn?remainingSecOf(lp?.virtualTestUntil):0;
     const vd=lp?.virtualDisplay;
     const vddReady=Boolean(vd?.installed);
@@ -135,7 +137,7 @@
         h(Tag,{tone:active?'ok':'idle'},active?'低功耗运行中':'正常满血'),
         virtualOn?h(Tag,{tone:'info'},'虚拟屏真熄屏中'):null,
         testRemainSec>0?h(Tag,{tone:'info'},`试用剩余 ${testRemainSec}s`):null,
-        restoreFailed?h(Tag,{tone:'err'},'恢复实体屏失败'):null,
+        restoreFailed?h(Tag,{tone:'err'},isVirtualFail?'恢复实体屏失败':'部分状态待恢复'):null,
         blackout?h(Tag,{tone:'info'},'黑屏遮罩中'):null)},
       h('div',{className:'yuyu-moon-strip'},
         h('img',{src:assetUrl(data,'moon'),alt:'深夜挂机意境',onError:assetOnError('moon')}),
@@ -157,10 +159,10 @@
         restoreFailed?h('div',{className:'yuyu-alert yuyu-banner',role:'alert',style:{marginTop:8,marginBottom:0,justifyContent:'space-between'}},
           h('span',{className:'yuyu-row',style:{gap:8}},
             h(Icon,{name:'alert',size:14}),
-            h('span',null,'实体显示器恢复失败：已保留原显示布局与唤醒热键（也可按 Win+P 切回实体屏）。',lp?.lastError?`（${lp.lastError}）`:'')),
+            h('span',null,isVirtualFail?'实体显示器恢复失败：已保留原显示布局与唤醒热键（也可按 Win+P 切回实体屏）。':'部分硬件状态未自动恢复（已保留原配置，可点击右侧重试）。',lp?.lastError?`（${lp.lastError}）`:'')),
           supported?h('button',{className:'yuyu-btn','data-size':'sm','data-tone':'danger',type:'button',disabled:acting||saving,
             onClick:()=>onLowPowerAction?.('forceRestore')},
-            h(Icon,{name:'reset',size:13}),'重试恢复实体屏'):null):null,
+            h(Icon,{name:'reset',size:13}),isVirtualFail?'重试恢复实体屏':'重试恢复'):null):null,
         (!restoreFailed&&lp?.lastError)?h('div',{className:'yuyu-warn yuyu-banner',role:'status',style:{marginTop:8,marginBottom:0}},
           h(Icon,{name:'alert',size:14}),h('span',null,lp.lastError)):null,
         h('div',{className:'yuyu-row',style:{marginTop:10}},

@@ -23,6 +23,7 @@ test('同轮 UI 输入或后台 followup 混入时拒绝自动交付，运行上
  for(const extraSource of [{kind:'user',rpcId:'unbound-ui'},{kind:'plugin:meow-memory'}]){
   assert.equal(selectFinalReply(transcript({extraSource}),'trusted',lastChunk).reason,'mixed-input-sources');
  }
+ assert.equal(selectFinalReply(transcript({extraSource:{kind:'cua-inputs-released'}}),'trusted',lastChunk).status,'ready');
  assert.equal(selectFinalReply(transcript({extraSource:{kind:'runtime-context'}}),'trusted',lastChunk).status,'ready');
  assert.equal(selectFinalReply(transcript({extraSource:{kind:'repeat-tool-reminder'}}),'trusted',lastChunk).status,'ready');
  assert.equal(selectFinalReply(transcript(),'unbound-ui',lastChunk).status,'absent');
@@ -48,12 +49,12 @@ test('模型用量耗尽与用户取消分开记录',()=>{
 });
 
 test('工具循环后的半句推理残片不能当回复发出去',()=>{
- // 2026-11-10 08:05 群里实发「群友在@Mr.盘」：同轮反复调 growth_observe 后被重复工具提醒，
+ // 示例回归：同轮反复调 growth_observe 后被重复工具提醒，
  // 模型退化，只剩推理句的一截，被当成正文。
- const fragment=selectFinalReply(transcript({extraSource:{kind:'repeat-tool-reminder'},reasoning:'群聊里群友在@Mr.盘友，说“the many”，没人@我，不接话',text:'群友在@Mr.盘'}),'trusted',lastChunk);
+ const fragment=selectFinalReply(transcript({extraSource:{kind:'repeat-tool-reminder'},reasoning:'群聊里群友在@某群友，说“the many”，没人@我，不接话',text:'群友在@某群友'}),'trusted',lastChunk);
  assert.equal(fragment.status,'rejected');
  assert.equal(fragment.reason,'degenerate-fragment');
- const normal=selectFinalReply(transcript({extraSource:{kind:'repeat-tool-reminder'},reasoning:'群聊里群友在@Mr.盘友',text:'我在呢'}),'trusted',lastChunk);
+ const normal=selectFinalReply(transcript({extraSource:{kind:'repeat-tool-reminder'},reasoning:'群聊里群友在@某群友',text:'我在呢'}),'trusted',lastChunk);
  assert.equal(normal.status,'ready');
 });
 

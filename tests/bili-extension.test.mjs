@@ -56,17 +56,17 @@ test('Phase 3：纯 JS QR 码生成 + 双身份扫码隔离（主人凭据绝不
   const storage = createBiliStorage({ dataDir: dir });
   cleanups.push(() => storage.close());
   storage.saveSettings({
-    self: { mid: '9000000000000001', name: '小鲸鱼测试号' },
-    owner: { mid: '9000000002', name: '星辰旅人' },
+    self: { mid: '3546795374283235', name: '羽羽不爱营业' },
+    owner: { mid: '1850342402', name: '示例好友' },
   });
 
   // 校验防串号纯函数
-  assert.equal(validateQrAccount({ target: 'yuyu', account: { mid: '9000000002', name: '星辰旅人' }, selfMid: '9000000000000001', ownerMid: '9000000002' }).status, 'wrong-account');
-  assert.equal(validateQrAccount({ target: 'owner', account: { mid: '9000000000000001', name: '小鲸鱼测试号' }, selfMid: '9000000000000001', ownerMid: '9000000002' }).status, 'wrong-account');
-  assert.equal(validateQrAccount({ target: 'yuyu', account: { mid: '9000000000000001', name: '小鲸鱼测试号' }, selfMid: '9000000000000001', ownerMid: '9000000002' }).ok, true);
+  assert.equal(validateQrAccount({ target: 'yuyu', account: { mid: '1850342402', name: '示例好友' }, selfMid: '3546795374283235', ownerMid: '1850342402' }).status, 'wrong-account');
+  assert.equal(validateQrAccount({ target: 'owner', account: { mid: '3546795374283235', name: '羽羽不爱营业' }, selfMid: '3546795374283235', ownerMid: '1850342402' }).status, 'wrong-account');
+  assert.equal(validateQrAccount({ target: 'yuyu', account: { mid: '3546795374283235', name: '羽羽不爱营业' }, selfMid: '3546795374283235', ownerMid: '1850342402' }).ok, true);
 
   let pollStage = 'waiting';
-  let navAccount = { mid: '9000000002', uname: '星辰旅人' };
+  let navAccount = { mid: '1850342402', uname: '示例好友' };
   const fetchImpl = async (url) => {
     const u = String(url);
     if (u.includes('/qrcode/generate')) {
@@ -119,20 +119,36 @@ test('Phase 3：纯 JS QR 码生成 + 双身份扫码隔离（主人凭据绝不
   assert.equal(blocked.reason, 'not-logged-in');
 
   // 3. 扫羽羽号进 yuyu 槽位 -> 成功且 status() 绝不泄漏 SESSDATA / bili_jct
-  navAccount = { mid: '9000000000000001', uname: '小鲸鱼测试号' };
+  navAccount = { mid: '3546795374283235', uname: '羽羽不爱营业' };
   const qrYuyu = await auth.startQrLogin({ target: 'yuyu' });
   const yuyuOk = await auth.pollQrLogin(qrYuyu.id);
   assert.equal(yuyuOk.ok, true);
-  assert.equal(yuyuOk.account.mid, '9000000000000001');
+  assert.equal(yuyuOk.account.mid, '3546795374283235');
+  if (process.platform === 'win32') {
+    const { execFileSync } = await import('node:child_process');
+    const acl = execFileSync(path.join(process.env.SystemRoot, 'System32', 'icacls.exe'), [storage.yuyuCredFile], { encoding: 'utf8' });
+    assert.doesNotMatch(acl, /\(I\)/);
+    assert.equal(acl.match(/\(F\)/g)?.length, 1);
+  }
   const summaryJson = JSON.stringify(auth.status());
   assert.doesNotMatch(summaryJson, /secret_sess_token|secret_csrf_token/);
 
   // 4. verifyCredentials & clearCredentials
   const verified = await auth.verifyCredentials('yuyu');
   assert.equal(verified.ok, true);
-  assert.equal(verified.account.mid, '9000000000000001');
+  assert.equal(verified.account.mid, '3546795374283235');
   auth.clearCredentials('owner');
   assert.equal(auth.getOwnerCredentials(), null);
+  for (const operation of ['cancel', 'replace', 'clear']) {
+    auth.clearCredentials('yuyu');
+    const qr = await auth.startQrLogin();
+    const polling = auth.pollQrLogin(qr.id);
+    if (operation === 'cancel') auth.cancelQrLogin(qr.id);
+    if (operation === 'replace') await auth.startQrLogin();
+    if (operation === 'clear') auth.clearCredentials('yuyu');
+    assert.equal((await polling).status, 'expired');
+    assert.equal(auth.getYuyuCredentials(), null);
+  }
 });
 
 test('Phase 3：actions.sqlite 站内防重发账本（幂等去重、超时置 unknown 禁盲重发、平台核查核销与鱼群聚拢）', async t => {
@@ -140,10 +156,10 @@ test('Phase 3：actions.sqlite 站内防重发账本（幂等去重、超时置 
   const storage = createBiliStorage({ dataDir: dir });
   cleanups.push(() => storage.close());
   writeFileSync(storage.yuyuCredFile, JSON.stringify({
-    sessdata: 'yuyu_sess', bili_jct: 'yuyu_csrf', buvid3: 'b3', mid: '9000000000000001', name: '小鲸鱼测试号',
+    sessdata: 'yuyu_sess', bili_jct: 'yuyu_csrf', buvid3: 'b3', mid: '3546795374283235', name: '羽羽不爱营业',
   }));
   storage.saveSettings({
-    self: { mid: '9000000000000001', name: '小鲸鱼测试号' },
+    self: { mid: '3546795374283235', name: '羽羽不爱营业' },
     limits: { globalMin: 0, perVideoMin: 0, perUpMin: 0, daily: 30 },
     fishGuard: { enabled: true, maxFishTopLevel: 2, gatherEnabled: true },
   });
@@ -159,7 +175,7 @@ test('Phase 3：actions.sqlite 站内防重发账本（幂等去重、超时置 
       if (postMode === 'reject') return { ok: true, json: async () => ({ code: 12002, message: '评论区已关闭' }) };
       const params = new URLSearchParams(String(init?.body ?? ''));
       const rpid = `90000${postCount}`;
-      postedReplies.push({ rpid, mid: '9000000000000001', msg: params.get('message'), root: params.get('root') });
+      postedReplies.push({ rpid, mid: '3546795374283235', msg: params.get('message'), root: params.get('root') });
       return { ok: true, json: async () => ({ code: 0, data: { rpid_str: rpid } }) };
     }
     if (u.includes('/x/v2/reply/reply')) {
@@ -169,7 +185,7 @@ test('Phase 3：actions.sqlite 站内防重发账本（幂等去重、超时置 
           code: 0,
           data: {
             replies: postedReplies.map(r => ({
-              rpid_str: r.rpid, member: { mid: r.mid, uname: '小鲸鱼测试号' }, content: { message: r.msg },
+              rpid_str: r.rpid, member: { mid: r.mid, uname: '羽羽不爱营业' }, content: { message: r.msg },
             })),
           },
         }),
@@ -222,7 +238,7 @@ test('Phase 3：actions.sqlite 站内防重发账本（幂等去重、超时置 
   assert.equal(postCount, 2, '存在 unknown 动作时绝不盲目重发');
 
   // 3. 向平台核查：假设平台实际落地了这条回复 -> 自动转为 confirmed
-  postedReplies.push({ rpid: '999888', mid: '9000000000000001', msg: '我也觉得很有意思', root: '8001' });
+  postedReplies.push({ rpid: '999888', mid: '3546795374283235', msg: '我也觉得很有意思', root: '8001' });
   const verified = await tools.verifyUnknownAction(amb.action.id);
   assert.equal(verified.ok, true);
   assert.equal(verified.found, true);
@@ -383,7 +399,12 @@ test('Phase 3：官方内置 bilibili 扩展生命周期、路由、主人私聊
   assert.equal(biliTool.when({ agent: { id: 'sess-group' } }), false);
   assert.equal(biliTool.when({ agent: { id: 'sess-desktop' } }), false);
 
-  const okExec = await biliTool.tool.execute({ action: 'status' }, { agent: { id: 'sess-owner' } });
+  const session = { ownEvents: () => [
+    { type: 'turn/start', data: { turn: 't1' } },
+    { type: 'user/message', data: { source: { kind: 'user' } } },
+    { type: 'user/message', data: { source: { kind: 'cua-inputs-released' } } },
+  ] };
+  const okExec = await biliTool.tool.execute({ action: 'status' }, { agent: { id: 'sess-owner', session } });
   assert.equal(okExec.ok, true);
   assert.match(okExec.text, /B 站扩展/);
 
@@ -488,16 +509,16 @@ test('Phase 3：3 处 B 站过度防御松绑回归（bili-feed / interest-sync 
   });
   const alignRes = await align.upsert({
     wechatId: 'wxid_owner_same',
-    wechatName: '星辰旅人',
-    biliMid: '9000000002',
-    biliName: '星辰旅人',
-    label: '星辰旅人',
+    wechatName: '示例好友',
+    biliMid: '1850342402',
+    biliName: '示例好友',
+    label: '示例好友',
     note: '主人公开账号',
     isOwner: true,
   });
   assert.equal(alignRes.syncState, 'synced');
   const alignMd = readFileSync(path.join(dir, 'align.md'), 'utf8');
-  assert.match(alignMd, /星辰旅人/);
+  assert.match(alignMd, /示例好友/);
   assert.doesNotMatch(alignMd, /wxid_owner_same|主人公开账号/);
 });
 
@@ -505,10 +526,10 @@ test('Phase 3：migrate-from-surfcore 迁移 B 站配置、双凭据、状态文
   const { dir } = makeTempDir(t, 'v4-bili-mig-');
   const sample = await createSurfcoreSample(dir);
   // 补充 SurfCore B 站配置、双凭据、角色 B 站状态文件及 5 份羽羽 runtime B 站文件
-  writeFileSync(path.join(sample.source, 'bili.config.json'), JSON.stringify({ self: { mid: '9000000000000001', name: '小鲸鱼测试号' } }));
+  writeFileSync(path.join(sample.source, 'bili.config.json'), JSON.stringify({ self: { mid: '3546795374283235', name: '羽羽不爱营业' } }));
   mkdirSync(path.join(sample.source, 'bili'), { recursive: true });
-  writeFileSync(path.join(sample.source, 'bili', 'credentials.json'), JSON.stringify({ sessdata: 'yuyu_tok', bili_jct: 'jct', mid: '9000000000000001' }));
-  writeFileSync(path.join(sample.source, 'bili', 'owner-credentials.json'), JSON.stringify({ sessdata: 'owner_tok', bili_jct: 'jct2', mid: '9000000002' }));
+  writeFileSync(path.join(sample.source, 'bili', 'credentials.json'), JSON.stringify({ sessdata: 'yuyu_tok', bili_jct: 'jct', mid: '3546795374283235' }));
+  writeFileSync(path.join(sample.source, 'bili', 'owner-credentials.json'), JSON.stringify({ sessdata: 'owner_tok', bili_jct: 'jct2', mid: '1850342402' }));
   mkdirSync(path.join(sample.source, 'characters', 'yuyu', 'bili'), { recursive: true });
   writeFileSync(path.join(sample.source, 'characters', 'yuyu', 'bili', 'quota.json'), JSON.stringify({ log: [] }));
   writeFileSync(path.join(sample.source, 'characters', 'yuyu', 'bili', 'scores.json'), JSON.stringify({}));
@@ -589,7 +610,7 @@ test('Phase 3 对抗复审回归 P0-1~P0-4 + P1-1~P1-4 + P2-1~P2-3 全覆盖', a
   assert.match(noMidRes.error, /mid 缺失/);
 
   // 写入正确 mid 后，旧 ctime（早于 createdAt - 60s）与已被 confirmed 占用的 rpid 均不得误认
-  writeFileSync(st2.yuyuCredFile, JSON.stringify({ sessdata: 's', bili_jct: 'c', mid: '9000000000000001' }));
+  writeFileSync(st2.yuyuCredFile, JSON.stringify({ sessdata: 's', bili_jct: 'c', mid: '3546795374283235' }));
   const toolsCheck = createBiliTools({
     storage: st2,
     auth: createBiliAuth({ storage: st2 }),
@@ -600,8 +621,8 @@ test('Phase 3 对抗复审回归 P0-1~P0-4 + P1-1~P1-4 + P2-1~P2-3 全覆盖', a
         code: 0,
         data: {
           replies: [
-            { rpid_str: 'rpid_old_1', member: { mid: '9000000000000001' }, content: { message: '测试' }, ctime: 1_700_000_005 },
-            { rpid_str: 'rpid_ancient', member: { mid: '9000000000000001' }, content: { message: '测试' }, ctime: 1_699_000_000 },
+            { rpid_str: 'rpid_old_1', member: { mid: '3546795374283235' }, content: { message: '测试' }, ctime: 1_700_000_005 },
+            { rpid_str: 'rpid_ancient', member: { mid: '3546795374283235' }, content: { message: '测试' }, ctime: 1_699_000_000 },
           ],
         },
       }),
@@ -639,7 +660,7 @@ test('Phase 3 对抗复审回归 P0-1~P0-4 + P1-1~P1-4 + P2-1~P2-3 全覆盖', a
   // listenNow 3 条未读消息：第 1 轮只消费第 1 条，后 2 条不被吞掉
   const stListen = createBiliStorage({ dataDir: path.join(dir, 'listen-st') });
   cleanups.push(() => stListen.close());
-  writeFileSync(stListen.yuyuCredFile, JSON.stringify({ sessdata: 's', bili_jct: 'c', mid: '9000000000000001' }));
+  writeFileSync(stListen.yuyuCredFile, JSON.stringify({ sessdata: 's', bili_jct: 'c', mid: '3546795374283235' }));
   let inboxItems = [
     { id: 'm1', kind: 'reply', atSec: 100, who: '甲', mid: '1', source: '第一条', business: 1, oid: '10', root: '1', parent: '1' },
     { id: 'm2', kind: 'reply', atSec: 200, who: '乙', mid: '2', source: '第二条', business: 1, oid: '10', root: '2', parent: '2' },
@@ -667,7 +688,7 @@ test('Phase 3 对抗复审回归 P0-1~P0-4 + P1-1~P1-4 + P2-1~P2-3 全覆盖', a
   // --- P1-3: selfMid 为空时 yuyu 凭据缺 mid 或等于 ownerMid 必须拒用；pollQrLogin 并发锁与瞬断保活 ---
   const stAuth = createBiliStorage({ dataDir: path.join(dir, 'auth-st') });
   cleanups.push(() => stAuth.close());
-  stAuth.saveSettings({ self: { mid: '', name: '' }, owner: { mid: '9000000002', name: '主人' } });
+  stAuth.saveSettings({ self: { mid: '', name: '' }, owner: { mid: '1850342402', name: '主人' } });
   writeFileSync(stAuth.yuyuCredFile, JSON.stringify({ sessdata: 'tok', bili_jct: 'jct' })); // 无 mid
   let pollCalls = 0;
   let transientErr = true;
@@ -694,10 +715,10 @@ test('Phase 3 对抗复审回归 P0-1~P0-4 + P1-1~P1-4 + P2-1~P2-3 全覆盖', a
   assert.equal(pollCalls, 2, '并发双 poll 必须命中互斥锁复用同一请求');
 
   // --- P0-2: sanitizePublicPersona 剥离高光语感与唯一偏爱/主人名；validatePublicDraft 拒主人名 ---
-  const rawDirty = '# 人设\n傲娇话痨。\n唯一偏爱：星辰旅人（你的主人）\n【羽羽近期高光语感参考】\n- [微信私聊] 上文：私聊秘密 → 羽羽：偷偷说';
-  const cleanP = sanitizePublicPersona(rawDirty, { ownerName: '星辰旅人' });
-  assert.doesNotMatch(cleanP, /星辰旅人|唯一偏爱|高光语感|私聊秘密/);
-  assert.equal(validatePublicDraft('星辰旅人今天也在看这个', { ownerName: '星辰旅人' }).ok, false);
+  const rawDirty = '# 人设\n傲娇话痨。\n唯一偏爱：示例好友（你的主人）\n【羽羽近期高光语感参考】\n- [微信私聊] 上文：私聊秘密 → 羽羽：偷偷说';
+  const cleanP = sanitizePublicPersona(rawDirty, { ownerName: '示例好友' });
+  assert.doesNotMatch(cleanP, /示例好友|唯一偏爱|高光语感|私聊秘密/);
+  assert.equal(validatePublicDraft('示例好友今天也在看这个', { ownerName: '示例好友' }).ok, false);
 
   // --- P0-3 + P2-2 + P2-3: bili_control 受 ownerControlEnabled / 混合输入 / 60s 冷却约束；control.status() 保留 native；/config 400 白名单 ---
   let ownerCtrlEnabled = true;
@@ -766,7 +787,7 @@ test('Phase 3 对抗复审回归 P0-1~P0-4 + P1-1~P1-4 + P2-1~P2-3 全覆盖', a
   const uBase = `http://127.0.0.1:${srv.address().port}/api/yuyu/ext/bilibili`;
   const badJsonRes = await fetch(`${uBase}/config`, { method: 'POST', headers: { 'x-yuyu-management': '1' }, body: '{bad-json' });
   assert.equal(badJsonRes.status, 400);
-  const badKeyRes = await fetch(`${uBase}/config`, { method: 'POST', headers: { 'x-yuyu-management': '1', 'content-type': 'application/json' }, body: JSON.stringify({ self: { mid: '9000000002' } }) });
+  const badKeyRes = await fetch(`${uBase}/config`, { method: 'POST', headers: { 'x-yuyu-management': '1', 'content-type': 'application/json' }, body: JSON.stringify({ self: { mid: '1850342402' } }) });
   assert.equal(badKeyRes.status, 400, '禁止通过 /config 覆盖 self/owner 身份段');
 
   // --- P1-4: 迁移遇到已有 ext-data/sts2 不失败且保留其他扩展、过滤 dm-*.json、损坏凭据不自动启用 ---
@@ -822,7 +843,7 @@ test('Phase 3 对抗复审回归 P0-1~P0-4 + P1-1~P1-4 + P2-1~P2-3 全覆盖', a
     userDir: path.join(dir, 'u-p01'),
     extDataDir: path.join(dir, 'ed-p01'),
     recordTokenUsage: entry => tokStoreP01.record(entry),
-    getPublicPersona: () => '羽羽公开性格。唯一偏爱：星辰旅人\n【羽羽近期高光语感参考】\n- 私聊秘闻',
+    getPublicPersona: () => '羽羽公开性格。唯一偏爱：示例好友\n【羽羽近期高光语感参考】\n- 私聊秘闻',
     llmRunner: async req => {
       const result = await streamDshText(mockLlmCtx, {
         system: req?.system ?? '',
@@ -845,13 +866,13 @@ test('Phase 3 对抗复审回归 P0-1~P0-4 + P1-1~P1-4 + P2-1~P2-3 全覆盖', a
   await hostP01.boot();
   await hostP01.enable('bilibili');
   const rtP01 = hostP01.getService('bilibili.runtime');
-  rtP01.storage.saveSettings({ owner: { mid: '9000000002', name: '星辰旅人' } });
+  rtP01.storage.saveSettings({ owner: { mid: '1850342402', name: '示例好友' } });
   const draftOk = await rtP01.boundary.draftPublicReply({ kind: 'reply', untrustedMaterial: '路人：这个太强了' });
   assert.equal(draftOk.ok, true);
   assert.equal(draftOk.text, '这期讲解太清晰啦');
   assert.equal(llmCalls.length, 1);
   assert.match(llmCalls[0].messages[0].content[0].text, /路人：这个太强了/, 'streamDshText 必须收到非空 userText');
-  assert.doesNotMatch(llmCalls[0].system, /星辰旅人|私聊秘闻|高光语感/, '公开人设绝不能含主人名或私聊高光');
+  assert.doesNotMatch(llmCalls[0].system, /示例好友|私聊秘闻|高光语感/, '公开人设绝不能含主人名或私聊高光');
   const p01Sum = tokStoreP01.summary({ surfcoreDir: null });
   assert.equal(p01Sum.today.background.totalTokens, 0, '单点记账：background 桶必须为 0，不能双重计费');
   assert.equal(p01Sum.bili.tokens, 100, '单点记账：仅记入 bili 桶 100 token');
@@ -895,4 +916,84 @@ test('Phase 3 对抗复审回归 P0-1~P0-4 + P1-1~P1-4 + P2-1~P2-3 全覆盖', a
   for (let i = 0; i < 40 && readFileSync(expFile, 'utf8').trim() !== ''; i++) await new Promise(r => setTimeout(r, 25));
   assert.equal(readFileSync(expFile, 'utf8'), '', '关闭 bilibili 扩展后必须自动清空已导出的公开兴趣文件');
   assert.equal(facade.managementSnapshot().nativeBili, null);
+});
+
+test('核验期间退出登录不回填旧凭据，两个账号互不影响', async t => {
+  const { dir, cleanups } = makeTempDir(t);
+  const storage = createBiliStorage({ dataDir: dir });
+  cleanups.push(() => storage.close());
+  storage.saveSettings({ self: { mid: '7' }, owner: { mid: '8' } });
+  const auth = createBiliAuth({ storage, fetchImpl: async () => ({
+    ok: true, json: async () => ({ data: { isLogin: true, mid: 7, uname: 'fixture' } }),
+  }) });
+  for (const target of ['yuyu', 'owner']) {
+    writeFileSync(storage.yuyuCredFile, JSON.stringify({ sessdata: 'legacy', bili_jct: 'csrf' }));
+    const verifying = auth.verifyCredentials('yuyu');
+    auth.clearCredentials(target);
+    await verifying;
+    if (target === 'yuyu') assert.equal(existsSync(storage.yuyuCredFile), false);
+    else assert.equal(JSON.parse(readFileSync(storage.yuyuCredFile, 'utf8')).mid, '7');
+  }
+});
+
+test('监听拟稿中暂停、中止、关闭监听或互动、切号均不发评论，未消费项保留', async t => {
+  const { dir, cleanups } = makeTempDir(t);
+  const storage = createBiliStorage({ dataDir: dir });
+  cleanups.push(() => storage.close());
+  for (const action of ['pause', 'abort', 'switch', 'listen', 'interact']) {
+    storage.saveSettings({ listen: { comment: true }, interact: { enabled: true } });
+    const controller = new AbortController();
+    let mid = '1', posts = 0, drafts = 0;
+    const scheduler = createBiliScheduler({
+      storage, tickIntervalMs: 0, signal: controller.signal,
+      auth: { getYuyuCredentials: () => ({ mid }), readAccountSummary: () => ({ configured: true }) },
+      tools: {
+        quotaToday: () => ({}),
+        fetchCommentInbox: async () => ({ ok: true, items: [{ id: 'same', kind: 'reply', business: 1, oid: '1', atSec: 20 }] }),
+        postComment: async () => { posts++; return { ok: true }; },
+      },
+      boundary: { async draftPublicReply() {
+        drafts++;
+        if (action === 'pause') await scheduler.pause();
+        if (action === 'abort') controller.abort();
+        if (action === 'switch') mid = '2';
+        if (action === 'listen') storage.saveSettings({ listen: { comment: false } });
+        if (action === 'interact') storage.saveSettings({ interact: { enabled: false } });
+        return { ok: true, text: '你好' };
+      } },
+    });
+    await scheduler.listenNow({ force: true });
+    assert.equal(drafts, 1);
+    assert.equal(posts, 0);
+    await scheduler.stop();
+  }
+});
+
+test('回复和提及独立推进游标，同 ID 不互吞，保留旧版去重记录', async t => {
+  const { dir, cleanups } = makeTempDir(t);
+  const storage = createBiliStorage({ dataDir: dir });
+  cleanups.push(() => storage.close());
+  storage.writeState('whale-listen.json', { lastCursorSec: 10, seenIds: ['old'] });
+  const auth = { getYuyuCredentials: () => ({ mid: '5' }), readAccountSummary: () => ({ configured: true }) };
+  let failAt = true;
+  const tools = createBiliTools({ storage, auth, fetchImpl: async url => {
+    const at = url.pathname.endsWith('/at');
+    if (failAt && at) return { ok: false, status: 503 };
+    return { ok: true, json: async () => ({ code: 0, data: { items: [
+      { id: 'same', reply_time: at ? 20 : 30 }, { id: 'old', reply_time: 15 }, { id: 'past', reply_time: 5 },
+    ] } }) };
+  } });
+  const scheduler = createBiliScheduler({ storage, auth, tools, tickIntervalMs: 0, getExtConfig: () => ({ interactEnabled: false }) });
+  const listen = () => scheduler.listenNow({ force: true });
+  const state = () => storage.readState('whale-listen.json');
+  assert.equal((await listen()).checked, 1);
+  assert.equal(state().replyCursorSec, 30);
+  assert.equal(state().atCursorSec, 10);
+  failAt = false;
+  assert.equal((await tools.fetchCommentInbox({ stopBeforeSec: 15 })).items.length, 2);
+  assert.equal((await listen()).mentions, 1);
+  assert.deepEqual(state().seenIds, ['old', 'reply:same', 'at:same']);
+  assert.equal(state().atCursorSec, 20);
+  assert.equal((await listen()).checked, 0);
+  await scheduler.stop();
 });

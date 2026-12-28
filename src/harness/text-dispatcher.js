@@ -733,7 +733,7 @@ export class TextDispatcher {
     }
   }
 
-  async turnText(event, base, { anchorIds } = {}) {
+  async turnText(event, base, { anchorIds, sourceIds } = {}) {
     const continuousVision = Boolean(this.groupGate.settings().continuous && this.groupObserverConfig?.retroactiveVision !== false);
     if (this.vision && event.chatType === 'group' && event.kind === 'text' && (event.mentionedSelf === true || event.quoteToSelf === true || continuousVision)) {
       const budget = this.vision.settings?.maxPerTurn ?? 3;
@@ -743,6 +743,7 @@ export class TextDispatcher {
             WHERE json_extract(payload,'$.accountId')=? AND json_extract(payload,'$.generation')=?
               AND json_extract(payload,'$.chatId')=? AND json_extract(payload,'$.chatType')='group'
               AND json_extract(payload,'$.kind') IN ('image','sticker')
+              AND state<>'cancelled' AND NOT EXISTS (SELECT 1 FROM wechat_revocations r WHERE r.source_id=inbox.event_id)
               AND json_extract(payload,'$.groupTrigger')='context'
               AND json_extract(payload,'$.groupAnchorId') IN (SELECT value FROM json_each(?))
               AND NOT (json_extract(payload,'$.kind')='sticker' AND json_extract(payload,'$.media.path') IS NULL)
@@ -758,6 +759,7 @@ export class TextDispatcher {
           WHERE json_extract(payload,'$.accountId')=? AND json_extract(payload,'$.generation')=?
             AND json_extract(payload,'$.chatId')=? AND json_extract(payload,'$.chatType')='group'
             AND json_extract(payload,'$.kind')='image'
+            AND state<>'cancelled' AND NOT EXISTS (SELECT 1 FROM wechat_revocations r WHERE r.source_id=inbox.event_id)
             AND json_extract(payload,'$.media.path') IS NOT NULL
             AND json_extract(payload,'$.sentAt')>=? AND json_extract(payload,'$.sentAt')<=?
           ORDER BY json_extract(payload,'$.sentAt') DESC LIMIT ?`)
@@ -783,8 +785,9 @@ export class TextDispatcher {
       const descriptions = [];
       for (const image of ordered) {
         if ((this._visionUsed ?? 0) >= budget || descriptions.length >= budget) break;
+        if (this.boundary?.sourceRevoked?.(image.eventId)) continue;
         const header = `【群聊图片发送人：${this.memberName(this.chatOf(event.chatId), image.senderId) ?? '群友'}】`;
-        const described = await this.turnText(image, header);
+        const described = await this.turnText(image, header, { sourceIds });
         if (described !== header) descriptions.push({ sentAt: Number(image.sentAt ?? 0), text: described });
       }
       if (descriptions.length) {
@@ -795,10 +798,14 @@ export class TextDispatcher {
     if (!this.vision || (event.kind !== 'image' && event.kind !== 'sticker')) return base;
     const budget = this.vision.settings?.maxPerTurn ?? 3;
     this._visionUsed = this._visionUsed ?? 0;
-    if (this._visionUsed >= budget) return base;
+    if (this._visionUsed >= budget || this.boundary?.sourceRevoked?.(event.eventId)) return base;
     const result = await this.vision.augment(event);
     if (result != null && result.error !== 'unreadable') this._visionUsed++;
     if (!result?.text) return base;
+    if (this.boundary?.sourceRevoked?.(event.eventId) || this.ledger.db.prepare(
+      "SELECT 1 FROM wechat_revocations WHERE source_id=? UNION ALL SELECT 1 FROM inbox WHERE event_id=? AND state='cancelled'"
+    ).get(event.eventId, event.eventId)) return base;
+    sourceIds?.add(event.eventId);
     const label = event.kind === 'sticker' ? '个表情' : '张图片';
     return `【对方发来一${label}：${result.text}】\n${base}`;
   }
@@ -824,6 +831,7 @@ export class TextDispatcher {
         AND ${inboundOriginSql}
         AND json_extract(payload,'$.chatType')='group' AND json_extract(payload,'$.chatId')=?
         AND json_extract(payload,'$.kind')='text' AND json_extract(payload,'$.senderId')<>?
+        AND state<>'cancelled' AND NOT EXISTS (SELECT 1 FROM wechat_revocations r WHERE r.source_id=inbox.event_id)
         AND trim(json_extract(payload,'$.text'))<>''
         AND (? IS NULL OR event_id<>?)
         AND (? IS NULL OR sentAt>=?)
@@ -2080,8 +2088,12 @@ export class TextDispatcher {
   }
 
   groupCrossTalk(event, sourceIds) {
-    const perChat = this.crossTalk.perChat?.[event.chatId] ?? this.crossTalk.perChat?.['*'];
-    const mode = perChat?.mode ?? this.crossTalk.mode;
+    if (!this.boundary) return null;
+    const chat = this.crossTalk.perChat[event.chatId];
+    const fallback = this.crossTalk.perChat['*'];
+    const mode = chat?.mode ?? fallback?.mode ?? this.crossTalk.mode;
+    const messages = chat?.messages ?? fallback?.messages ?? this.crossTalk.messages;
+    const chars = chat?.chars ?? fallback?.chars ?? this.crossTalk.chars;
     if (!mode || mode === 'off') return null;
     if (event.chatType === 'group' && mode !== 'all') return null;
     const rows = this.ledger.db.prepare(`SELECT rowid AS rid,event_id AS eventId,
@@ -2094,21 +2106,22 @@ export class TextDispatcher {
       WHERE json_extract(payload,'$.accountId')=? AND json_extract(payload,'$.generation')=?
         AND ${inboundOriginSql}
         AND json_extract(payload,'$.chatId')<>? AND json_extract(payload,'$.sentAt')<=?
+        AND state<>'cancelled' AND NOT EXISTS (SELECT 1 FROM wechat_revocations r WHERE r.source_id=inbox.event_id)
         AND (?<>'private-sees-groups' OR json_extract(payload,'$.chatType')='group')
         ${this.groupCaptureScope}
       ORDER BY rowid DESC LIMIT 40`).all(this.accountId, this.generation, event.chatId, event.sentAt, mode);
     const lines = [];
     for (const row of rows) {
-      if (lines.length >= this.crossTalk.messages) break;
+      if (lines.length >= messages) break;
       if (row.kind !== 'text' || !row.chatId || row.chatId === event.chatId) continue;
       if (row.senderId && row.senderId === row.chatId) continue;
-      if (this.boundary && !this.boundary.canRead(event, { ...row, accountId: this.accountId, generation: this.generation }, { mode })) continue;
+      if (!this.boundary.canRead(event, { ...row, accountId: this.accountId, generation: this.generation }, { mode })) continue;
       const body = String(row.text ?? '').replace(/\s+/gu, ' ').trim();
       if (!body || isProxyToolNudge(body) || PROXY_STREAM_ERROR.test(body)) continue;
       const peer = this.chatOf(row.chatId);
       const name = this.memberName(peer, row.senderId) ?? row.senderId ?? '群友';
       const where = peer?.displayName ?? row.chatId;
-      const text = body.length > this.crossTalk.chars ? body.slice(0, this.crossTalk.chars - 1) + '…' : body;
+      const text = body.length > chars ? body.slice(0, chars - 1) + '…' : body;
       lines.push(`${name}（${where}）：${text}`);
       sourceIds?.add(row.eventId);
     }
@@ -2906,9 +2919,8 @@ export class TextDispatcher {
     return quiet?.until_at > this.now();
   }
 
-  async #repairHistory(sessionId, sessions, event) {
+  async #repairHistory(sessionId, sessions, event, plan = this.boundary.repairPlan(sessionId)) {
     const revision = this.boundary.revision;
-    const plan = this.boundary.repairPlan(sessionId);
     const retained = await sessions.repairHistory(sessionId, plan, this.signal);
     this.boundary.finishRepair(sessionId, plan, retained, revision);
     this.injectedTopicSummaries.delete(sessionId);
@@ -2933,11 +2945,26 @@ export class TextDispatcher {
         const sessions = this.sessionsFor(peer ?? { chatType: row.chat_type });
         if (!sessions) continue;
         const revision = this.boundary.revision;
+        const plan = this.boundary.repairPlan(row.session_id);
         try {
-          await this.#repairHistory(row.session_id, sessions, { chatType: row.chat_type, chatId: row.chat_id });
+          await this.#repairHistory(row.session_id, sessions, { chatType: row.chat_type, chatId: row.chat_id }, plan);
         } catch (error) {
           this.signal.throwIfAborted();
-          if (revision === this.boundary.revision) throw error;
+          if (revision !== this.boundary.revision) continue;
+          if (error?.code !== 'session/not-found' && error?.code !== 'session/preset-mismatch' &&
+              !/不属于羽羽 preset|preset mismatch/iu.test(error?.message)) throw error;
+          const bindingKey = key([this.accountId, this.generation, row.chat_type, row.chat_id]);
+          this.boundary.finishRepair(row.session_id, { ...plan, preserve: false }, [], revision);
+          this.ledger.tx(() => {
+            const removed = this.ledger.db.prepare('DELETE FROM conversation_bindings WHERE binding_key=? AND session_id=?')
+              .run(bindingKey, row.session_id);
+            if (removed.changes) {
+              this.ledger.clearClosure(bindingKey);
+              this.replays.delete(row.chat_id);
+            }
+          });
+          this.injectedTopicSummaries.delete(row.session_id);
+          console.warn('[yuyu] 失效会话已解除绑定，跳过历史修复', row.session_id);
         }
       }
       this.#cancelStaleGroupDrafts();
@@ -3413,7 +3440,10 @@ export class TextDispatcher {
             if (regular && mergedList.length) {
               this.groupWaitedMessages.set(event.eventId, new Map(incoming.map(msg => [msg.eventId, msg])));
             }
-            inputText = await this.turnText(event, body, { anchorIds });
+            // 图片只追踪撤回，不加入需要文本哈希的核验清单。
+            const imageSources = new Set();
+            inputText = await this.turnText(event, body, { anchorIds, sourceIds: imageSources });
+            if (imageSources.size) this.boundary?.trackRevocationSources?.(event.eventId, imageSources);
             if (this.boundary && (revision !== this.boundary.revision || !this.boundary.canReply(event.eventId))) {
               this.ledger.tx(() => {
                 this.ledger.db.prepare('DELETE FROM event_work WHERE event_id=? AND request_id=?').run(event.eventId, workReqId);
@@ -3483,7 +3513,9 @@ export class TextDispatcher {
                   speakerLines: group ? recoverySpeakers : null, batchSpeakers: group ? recoveryBatchSpeakers : null,
                 });
                 const anchorIds = [...new Set([event.eventId, ...msgs.map(msg => msg.eventId)])];
-                inputText = await this.turnText(event, body, { anchorIds });
+                const imageSources = new Set();
+                inputText = await this.turnText(event, body, { anchorIds, sourceIds: imageSources });
+                if (imageSources.size) this.boundary?.trackRevocationSources?.(event.eventId, imageSources);
               }
               if (this.boundary && !this.boundary.canReply(event.eventId)) {
                 this.fail(event.eventId, 'memory-policy-changed', event.chatType);

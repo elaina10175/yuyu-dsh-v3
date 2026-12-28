@@ -277,7 +277,8 @@ export function createBiliScheduler({
     if (listening) return { ok: true, skipped: true, reason: 'busy' };
     const cfg = effectiveConfig();
     if (!cfg.commentListenEnabled && !force) return { ok: true, skipped: true, reason: 'disabled' };
-    if (!auth.getYuyuCredentials()) return { ok: true, skipped: true, reason: 'not-logged-in' };
+    const botMid = auth.getYuyuCredentials()?.mid;
+    if (!botMid) return { ok: true, skipped: true, reason: 'not-logged-in' };
     const peakNow = isPeakHourNow({ startHour: cfg.peakStartHour, endHour: cfg.peakEndHour }, now());
     if (!force && cfg.peakOffload && peakNow) return { ok: true, skipped: true, reason: 'peak-offload' };
     if (!force && checkLegacyMutex && dshHome) {
@@ -295,19 +296,20 @@ export function createBiliScheduler({
         const prev = storage.readState('whale-listen.json', { lastCursorSec: 0, seenIds: [] }) ?? {};
         // 兼容旧版 SurfCore v2 结构（{ version: 2, lastSeen, sources: { reply: { lastSeen, seenIds }, at: { lastSeen, seenIds } } }）
         const legacySources = prev.sources && typeof prev.sources === 'object' ? Object.values(prev.sources) : [];
-        const legacyCursorSec = Math.max(
-          Number(prev.lastSeen) || 0,
-          ...legacySources.map(s => Number(s?.lastSeen) || 0),
-        );
-        const initialCursorSec = Number(prev.lastCursorSec) > 0 ? Number(prev.lastCursorSec) : legacyCursorSec;
+        const legacyCursor = kind => Number(prev.sources?.[kind]?.lastSeen ?? (prev.lastCursorSec || prev.lastSeen)) || 0;
         const legacySeenIds = legacySources.flatMap(s => Array.isArray(s?.seenIds) ? s.seenIds.map(String) : []);
         const seen = new Set([
           ...(Array.isArray(prev.seenIds) ? prev.seenIds.map(String) : []),
           ...legacySeenIds,
         ].filter(Boolean));
+        const cursors = {
+          replyCursorSec: prev.replyCursorSec ?? legacyCursor('reply'),
+          atCursorSec: prev.atCursorSec ?? legacyCursor('at'),
+        };
         const res = await tools.fetchCommentInbox({
           kinds: ['reply', 'at'],
-          stopBeforeSec: initialCursorSec,
+          ...cursors,
+          stopBeforeSec: Math.min(cursors.replyCursorSec, cursors.atCursorSec),
           reqSignal: signal,
         });
         if (!res.ok && !res.items?.length) {
@@ -316,21 +318,24 @@ export function createBiliScheduler({
         }
         // 按时间正序处理；仅标记本轮真正消费/跳过的条目，避免 fresh[1..N] 被永久吞掉
         const fresh = (res.items ?? [])
-          .filter(item => item.id && !seen.has(item.id))
+          .filter(item => item.id && !seen.has(item.id) && !seen.has(`${item.kind}:${item.id}`))
           .sort((a, b) => (a.atSec || 0) - (b.atSec || 0));
         let replies = 0;
         let mentions = 0;
-        let cursorSec = initialCursorSec;
+        function consume(item, advance = true) {
+          seen.add(`${item.kind}:${item.id}`);
+          const key = item.kind === 'at' ? 'atCursorSec' : 'replyCursorSec';
+          if (advance && !res.errors?.some(e => e.kind === item.kind) && item.atSec > cursors[key]) cursors[key] = item.atSec;
+        }
         const supportedTypes = new Set([1, 11, 17]);
         const hasPendingUnknown = storage.actions.counts().unknown > 0;
 
         if (!cfg.interactEnabled || !boundary) {
           // 沉默逛或无拟稿能力：只读记录已见游标，不外发
           for (const item of fresh) {
-            seen.add(item.id);
+            consume(item);
             if (item.kind === 'at') mentions++;
             else replies++;
-            if (item.atSec > cursorSec) cursorSec = item.atSec;
           }
         } else if (fresh.length > 0 && !hasPendingUnknown) {
           // 每次最多处理 1 条，剩余条留待下一轮继续（不推进游标越过未处理条目）
@@ -351,6 +356,13 @@ export function createBiliScheduler({
             if (draft?.ok && draft.skipped) {
               handled = true;
             } else if (draft?.ok && draft.text) {
+              if (!running || paused || suspended || signal?.aborted || auth.getYuyuCredentials()?.mid !== botMid) {
+                return { ok: true, skipped: true, reason: 'stopped-or-account-changed' };
+              }
+              const latest = effectiveConfig();
+              if (!latest.commentListenEnabled || !latest.interactEnabled) {
+                return { ok: true, skipped: true, reason: 'disabled' };
+              }
               const posted = await tools.postComment({
                 oid: item.oid,
                 type: bizType,
@@ -370,12 +382,12 @@ export function createBiliScheduler({
             }
           }
           if (handled) {
-            seen.add(item.id);
-            if (fresh.length === 1 && item.atSec > cursorSec) cursorSec = item.atSec;
+            consume(item, !fresh.slice(1).some(other => other.kind === item.kind && other.atSec === item.atSec));
           }
         }
         storage.writeState('whale-listen.json', {
-          lastCursorSec: cursorSec,
+          ...cursors,
+          lastCursorSec: Math.min(cursors.replyCursorSec, cursors.atCursorSec),
           lastListenAt: new Date(at).toISOString(),
           seenIds: [...seen].slice(-300),
         });

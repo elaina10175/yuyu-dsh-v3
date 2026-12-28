@@ -901,3 +901,52 @@ test('无入站的群观察撤回后会话需修复，依赖该来源的草稿�
   assert.equal(ledger.status(commandId).status,'cancelled');
   assert.equal(ledger.receive([{...anchor,eventId:id}])[0].ignored,true);
 });
+
+test('向导默认跨聊切换到 off 只收紧一次策略',async t=>{
+  const directory=mkdtempSync(path.join(tmpdir(),'yuyu-talk-default-'));
+  const config={accountId:'bot',generation:'epoch',peers:[]};
+  const core=await openMemoryEngine({directory,config,index:false});
+  t.after(async()=>{await core.stop();rmSync(directory,{recursive:true,force:true});});
+  const initial=core.policy.revision;
+  core.updateWechatPolicy({...config,crossTalk:{mode:'off'}});
+  const tightened=core.policy.revision;
+  assert.notEqual(tightened,initial);
+  core.updateWechatPolicy({...config,crossTalk:{mode:'off'}});
+  assert.equal(core.policy.revision,tightened);
+});
+
+test('历史修复仅隔离不存在或 preset 不符的会话，保留其他绑定和待发',async t=>{
+  const ledger=new Ledger(':memory:');
+  t.after(()=>ledger.close());
+  const scope={ledger,accountId:'bot',generation:'epoch'};
+  const boundary=new WechatMemoryBoundary({...scope,policy:{revision:'1',sourceIsRevoked:id=>id==='obsolete'}});
+  const peers=['missing','mismatch','valid'].map(chatId=>({chatId,chatType:'private',displayName:chatId}));
+  const repaired=[];
+  let count=0;
+  const sessions={createInWorkspace:async()=>peers[count++]?.chatId??'replacement',async repairHistory(id,plan){
+    repaired.push(id);
+    if(id==='missing')throw Object.assign(Error(),{code:'session/not-found'});
+    if(id==='mismatch')throw Error('绑定会话不属于羽羽 preset');
+    return plan.requests.flatMap(r=>r.requestIds);
+  }};
+  const dispatcher=new TextDispatcher({...scope,boundary,peers,sessions,workspace:{id:'ws'},signal:new AbortController().signal,now:()=>100});
+  for(const peer of peers){
+    const id=peer.chatId,eventId='wxdb:'+id;
+    await dispatcher.ensureSession(peer);
+    ledger.receive([{...peer,version:1,accountId:'bot',generation:'epoch',eventId,senderId:id,kind:'text',text:'你好',sentAt:1,sourceCursor:'{"shard":"test","localId":1}'}]);
+    boundary.recordTurn(eventId,'1');
+    ledger.db.prepare('INSERT INTO core_wechat_session_revocation_sources VALUES (?,?)').run(id,'obsolete');
+    ledger.enqueue({eventId,sessionId:id,turnId:id,texts:['好'],expiresAt:99999});
+  }
+  const repair=sessions.repairHistory;
+  sessions.repairHistory=async()=>{throw Error('temporary disconnect');};
+  await assert.rejects(dispatcher.tick(),/temporary disconnect/);
+  assert.equal(boundary.pendingRepairs().length,3);
+  sessions.repairHistory=repair;
+  await dispatcher.tick();
+  assert.deepEqual(repaired.sort(),['mismatch','missing','valid']);
+  assert.deepEqual(ledger.db.prepare('SELECT session_id FROM conversation_bindings').all().map(r=>r.session_id),['valid']);
+  assert.deepEqual(ledger.db.prepare('SELECT status FROM outbox ORDER BY seq').all().map(r=>r.status),['cancelled','cancelled','pending']);
+  assert.equal((await dispatcher.ensureSession(peers[0])).session_id,'replacement');
+  assert.deepEqual(boundary.pendingRepairs(),[]);
+});

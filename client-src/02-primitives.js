@@ -113,15 +113,16 @@
   const GalleryModal=({data,initialTab,onClose})=>{
     const [viewKey,setViewKey]=React.useState(initialTab||'sheet');
     if(!initialTab)return null;
+    const bn=botNameOf(data);
     const items=[
-      ['sheet','三视图设定稿','羽羽 · 设定三视图（FRONT / SIDE / BACK）'],
+      ['sheet','三视图设定稿',`${bn} · 设定三视图（FRONT / SIDE / BACK）`],
       ['lineup','5 套立绘差分','5 套高清情绪立绘一览'],
       ['diary','午后手帐','午后窗边写手帐 · 公开本插画'],
       ['moon','满月白花海','满月白花海 · 私密本与深夜挂机'],
       ['memoryJars','记忆星砂瓶','记忆星砂玻璃瓶 · 分会话隔离意象'],
     ];
     const current=items.find(it=>it[0]===viewKey)??items[0];
-    return h('div',{className:'yuyu-modal-bg',role:'dialog','aria-modal':'true','aria-label':'羽羽高清设定画廊',
+    return h('div',{className:'yuyu-modal-bg',role:'dialog','aria-modal':'true','aria-label':`${bn}高清设定画廊`,
       onClick:e=>{if(e.target===e.currentTarget)onClose?.();}},
       h('div',{className:'yuyu-modal-stage'},
         h('div',{className:'yuyu-modal-card'},

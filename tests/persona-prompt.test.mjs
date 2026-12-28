@@ -91,7 +91,7 @@ test('本地小鲸鱼人设包含十节正文，无占位符，语气文件为�
   const voice = readFileSync(new URL('../persona/voice.md', import.meta.url), 'utf8');
   assert.equal(voice, '', '旧版说话规则应清空，避免和正文格式铁律冲突');
   const style = JSON.parse(readFileSync(new URL('../persona/style.json', import.meta.url), 'utf8'));
-  assert.deepEqual(style, { botName: '小鲸鱼', ownerTitle: '主人', emojiLevel: '关', privateMaxChars: 100, groupMaxChars: 60 });
+  assert.deepEqual(style, { botName: '羽羽', ownerTitle: '主人', emojiLevel: '关', privateMaxChars: 100, groupMaxChars: 60 });
 });
 
 test('旧字符串签名仍可用，缺文件时不会挂空段落', () => {

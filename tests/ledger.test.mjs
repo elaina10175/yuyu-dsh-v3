@@ -558,3 +558,15 @@ test('多个独立连接同时初始化空库和 v1 旧库，只执行一次版�
     l.close();
   }
 });
+
+test('零焦点回执同时保留原命令与观测正文',t=>{
+ const l=fixture(t), text='晚安🌙';
+ l.receive([event('emoji')]);
+ const [id]=l.enqueue(reply('emoji',[text]));
+ const claim=l.claim('account-a',1,30000);
+ l.executing(id,claim.lease_id,2);
+ const evidence={kind:'observed-self-message',messageId:'wx-emoji',accountId:'account-a',generation:'epoch-a',
+   chatType:'group',chatId:'chat-a',text,observedText:'晚安',observedAt:23002};
+ l.result({commandId:id,leaseId:claim.lease_id,status:'confirmed',evidence},23003);
+ assert.deepEqual(JSON.parse(l.db.prepare('SELECT result FROM outbox WHERE command_id=?').get(id).result).evidence,evidence);
+});

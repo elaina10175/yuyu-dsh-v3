@@ -712,14 +712,15 @@
     const saveDossierEdit=async event=>{
       event.preventDefault();
       if(!canSubmit||!dossierEdit)return;
+      const flat=v=>String(v??'').replace(/[\r\n\t]+/gu,' ').trim();
       const payload={
         uid:selectedUid,
-        summary:String(dossierEdit.summary??'').trim(),
-        impression:String(dossierEdit.impression??'').trim(),
+        summary:flat(dossierEdit.summary),
+        impression:flat(dossierEdit.impression),
         lock:dossierEdit.lock!==false,
         ...expectedConcurrency(),
       };
-      if(detail?.isOwner)payload.privateImpression=String(dossierEdit.privateImpression??'').trim();
+      if(detail?.isOwner)payload.privateImpression=flat(dossierEdit.privateImpression);
       const res=await runMemoryOp('dossierEdit',payload,'已保存手写印象并按设定锁定。');
       if(res)setDossierEdit(null);
     };
@@ -781,12 +782,13 @@
     const dossierReady=dossier?.status==='ready'&&!dossierInvalidated&&Boolean(dossier?.impression);
     const isRunning=dossierStatus?.running===true;
 
-    return h(Card,{title:'羽羽的人物手帐（活人物档案）',icon:'users',
+    const bn=botNameOf(data);
+    return h(Card,{title:`${bn}的人物手帐（活人物档案）`,icon:'users',
       right:h('div',{className:'yuyu-row'},
         people.length>0?h(Tag,{tone:'info'},`有档案 ${profiledCount} / 共见过 ${people.length} 人`):null,
         dossierCount>0?h(Tag,{tone:'ok'},`活印象 ${dossierCount}`):null,
         h('button',{type:'button',className:'yuyu-btn','data-size':'sm',disabled:busy,onClick:()=>{setError('');setNotice('');void refreshPerson();}},h(Icon,{name:'refresh',size:12}),'刷新'))},
-      h('p',{className:'yuyu-muted',style:{margin:'0 0 10px'}},'一人一档记录羽羽对 TA 的第一人称活印象。主人与已开回应联系人的主印象跨群聊与私聊自然打通，未开回应的私聊不参与整理；密码/保密内容严格过滤，主人专属「私下小默契」仍绝不进群。'),
+      h('p',{className:'yuyu-muted',style:{margin:'0 0 10px'}},`一人一档记录${bn}对 TA 的第一人称活印象。主人与已开回应联系人的主印象跨群聊与私聊自然打通，未开回应的私聊不参与整理；密码/保密内容严格过滤，主人专属「私下小默契」仍绝不进群。`),
       dossierStatus?h('div',{className:'yuyu-subcard',style:{marginTop:0,marginBottom:12}},
         h('div',{className:'yuyu-row',style:{justifyContent:'space-between',gap:10,flexWrap:'wrap'}},
           h('div',{className:'yuyu-row',style:{gap:8,flexWrap:'wrap'}},
@@ -890,7 +892,7 @@
 
                   h('div',{className:'yuyu-subcard',style:{marginTop:0,marginBottom:12,background:'linear-gradient(180deg,#FFFDF9,#FAF4F8)'}},
                     h('div',{className:'yuyu-subcard-head',style:{flexWrap:'wrap',gap:8}},
-                      h('span',{className:'yuyu-subcard-title'},'羽羽对 TA 的活印象（第一人称手帐）'),
+                      h('span',{className:'yuyu-subcard-title'},`${bn}对 TA 的活印象（第一人称手帐）`),
                       h('div',{className:'yuyu-row',style:{gap:5,flexWrap:'wrap'}},
                         dossier?.locked?h(Tag,{tone:'gold'},'已锁定'):null,
                         dossierInvalidated?h(Tag,{tone:'warn'},dossier?.sourceRevoked?'来源已撤回':'待重算'):null,
@@ -898,8 +900,9 @@
                         dossier?.pendingNewMessages>0?h(Tag,{tone:'info'},`待融合 +${dossier.pendingNewMessages}`):null)),
                     dossierEdit
                       ?h('form',{onSubmit:saveDossierEdit,style:{display:'flex',flexDirection:'column',gap:8}},
-                          h('input',{className:'yuyu-input','aria-label':'一句话印象',maxLength:36,value:dossierEdit.summary,placeholder:'一句话印象（4–36 字）',onChange:e=>setDossierEdit({...dossierEdit,summary:e.target.value})}),
-                          h('textarea',{className:'yuyu-input','aria-label':'跨群活印象正文',maxLength:220,rows:3,value:dossierEdit.impression,placeholder:'羽羽第一人称共享活印象（4–220 字，勿写密码、保密内容、私密称呼或群号）',onChange:e=>setDossierEdit({...dossierEdit,impression:e.target.value})}),
+                          h('input',{className:'yuyu-input','aria-label':'一句话印象',maxLength:50,value:dossierEdit.summary,placeholder:'一句话印象（4–50 字）',onChange:e=>setDossierEdit({...dossierEdit,summary:e.target.value})}),
+                          h('span',{className:'yuyu-muted',style:{fontSize:11.5,marginTop:-4}},`一句话摘要 ${[...String(dossierEdit.summary??'').replace(/[\r\n\t]+/gu,' ').trim()].length} / 50 字（至少 4 字）`),
+                          h('textarea',{className:'yuyu-input','aria-label':'跨群活印象正文',maxLength:220,rows:3,value:dossierEdit.impression,placeholder:`${bn}第一人称共享活印象（4–220 字，勿写密码、保密内容、私密称呼或群号）`,onChange:e=>setDossierEdit({...dossierEdit,impression:e.target.value})}),
                           detail.isOwner
                             ?h('textarea',{className:'yuyu-input','aria-label':'私聊专属印象',maxLength:180,rows:2,value:dossierEdit.privateImpression,placeholder:'主人私聊/桌宠专属印象（可选，0–180 字，绝不进群）',onChange:e=>setDossierEdit({...dossierEdit,privateImpression:e.target.value})})
                             :null,
@@ -908,7 +911,7 @@
                               h('input',{type:'checkbox',checked:dossierEdit.lock!==false,onChange:e=>setDossierEdit({...dossierEdit,lock:e.target.checked})}),
                               '保存后锁定（防止后台覆盖）'),
                             h('div',{className:'yuyu-row',style:{gap:6}},
-                              h('button',{type:'submit',className:'yuyu-btn','data-size':'sm','data-primary':true,disabled:busy||String(dossierEdit.summary??'').trim().length<4||String(dossierEdit.impression??'').trim().length<4},'保存印象'),
+                              h('button',{type:'submit',className:'yuyu-btn','data-size':'sm','data-primary':true,disabled:busy||[...String(dossierEdit.summary??'').replace(/[\r\n\t]+/gu,' ').trim()].length<4||[...String(dossierEdit.impression??'').replace(/[\r\n\t]+/gu,' ').trim()].length<4},'保存印象'),
                               h('button',{type:'button',className:'yuyu-btn','data-size':'sm',onClick:()=>setDossierEdit(null)},'取消'))))
                       :h('div',null,
                           dossierInvalidated?h('div',{className:'yuyu-alert yuyu-banner',role:'alert',style:{marginBottom:8}},h(Icon,{name:'alert',size:14}),dossier?.sourceRevoked?'原消息已撤回，该印象已暂停注入；等待自动重算或可点击「立即整理」。':'档案来源或身份已变更，等待自动重算或可点击「立即整理」。'):null,

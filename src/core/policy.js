@@ -432,7 +432,7 @@ export class MemoryPolicy {
     }
     const crossTalkCfg = typeof this.crossTalk === 'function' ? this.crossTalk() : this.crossTalk;
     const ownerReadsGroupViaCrossTalk = chatId => {
-      const mode = crossTalkCfg?.perChat?.[chatId]?.mode ?? crossTalkCfg?.perChat?.['*']?.mode ?? crossTalkCfg?.mode;
+      const mode = crossTalkCfg?.perChat?.[chatId]?.mode ?? crossTalkCfg?.perChat?.['*']?.mode ?? crossTalkCfg?.mode ?? 'all';
       return mode === 'private-sees-groups' || mode === 'all';
     };
 
@@ -526,7 +526,7 @@ export class MemoryPolicy {
 
   #groupContextEnabled(destination, configured) {
     const config = typeof this.crossTalk === 'function' ? this.crossTalk() : this.crossTalk;
-    const mode = configured ?? config?.perChat?.[destination.chatId]?.mode ?? config?.perChat?.['*']?.mode ?? config?.mode;
+    const mode = configured ?? config?.perChat?.[destination.chatId]?.mode ?? config?.perChat?.['*']?.mode ?? config?.mode ?? 'all';
     return mode === 'private-sees-groups' || mode === 'all';
   }
 
@@ -535,7 +535,7 @@ export class MemoryPolicy {
         destination.chatType !== 'private' || !this.#groupContextEnabled(destination, mode)) return false;
     if (source?.chatType !== 'group' || source.accountId !== destination.accountId || source.generation !== destination.epoch ||
         !source.eventId?.startsWith('wxdb:') || this.#sourceRevoked(source.eventId)) return false;
-    if (typeof source.text !== 'string' || SECRET.test(source.text) || parseMemoryCommand(source.text)) return false;
+    if (typeof source.text !== 'string' || isSecretText(source.text) || parseMemoryCommand(source.text)) return false;
     // A source associated with an explicit restriction must obey that restriction in crossTalk as well.
     return !this.#sourceHasRestrictedFact(destination, [source.eventId]);
   }

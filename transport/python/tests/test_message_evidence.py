@@ -37,9 +37,10 @@ class EvidenceTests(unittest.TestCase):
     def test_only_zero_focus_matches_sanitized_body(self):
         command = dict(self.command, text='晚🫠安')
         baseline = self.evidence.baseline(CHAT)
-        self.insert(1, text='晚安')
+        self.insert(1, text='晚安', sent=1023)
         self.assertIsNone(self.evidence.find(command, baseline))
         proof = self.evidence.find(command, dict(baseline, zeroFocus=True))
+        self.assertEqual(proof['observedText'], '晚安')
         self.assertEqual(proof['text'], command['text'])
 
     def test_multiline_reply_is_confirmed_after_wechat_folds_newlines(self):

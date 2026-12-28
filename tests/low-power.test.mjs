@@ -91,6 +91,7 @@ function createFakeSystem({ brightness = 80, watch, failures = {}, replies = {} 
         return { stdout: '', stderr: '' };
       }
       if (cmd === '/setactive') {
+        if (failures.power) throw new Error(failures.power);
         if (!schemes.has(args[1])) throw new Error('missing scheme');
         activeGuid = args[1];
         return { stdout: '', stderr: '' };
@@ -560,6 +561,24 @@ test('physical switch requires a successful probe with a live physical output', 
   assert.equal((await mgr.admin('forceRestore')).restoreFailed, false);
 });
 
+test('failed scheme restore retains the original targets until retry', async t => {
+  const failures = {};
+  const { mgr } = await virtualFixture(t, { failures, config: { lowerRefreshRate: true } });
+  const initial = await mgr.enable({ withVirtualScreen: false, withBlackout: false });
+  failures.power = 'busy';
+  const failed = await mgr.disable();
+  assert.equal(failed.active, false);
+  assert.equal(failed.restoreFailed, true);
+  assert.equal(failed.lastAction, 'restore-failed');
+  assert.equal(failed.previousSchemeGuid, initial.previousSchemeGuid);
+  assert.deepEqual(failed.savedDisplays, initial.savedDisplays);
+  delete failures.power;
+  await mgr.dispose();
+  assert.equal(mgr.snapshot().active, false);
+  assert.equal(mgr.snapshot().restoreFailed, false);
+  assert.equal(mgr.snapshot().activeScheme.guid, initial.previousSchemeGuid);
+});
+
 test('failed refresh and brightness restores retry the original values', async t => {
   const failures = {};
   const replies = {};
@@ -573,6 +592,9 @@ test('failed refresh and brightness restores retry the original values', async t
   failures.brightness = 'WMI failed';
   replies['set-refresh'] = { ok: false };
   const failed = await mgr.disable();
+  assert.equal(failed.active, false);
+  assert.equal(failed.restoreFailed, true);
+  assert.equal(failed.lastAction, 'restore-failed');
   assert.match(failed.lastError, /恢复刷新率失败/);
   assert.match(failed.lastError, /恢复屏幕亮度失败/);
   assert.equal(failed.refreshLowered, true);
@@ -636,6 +658,7 @@ for (const op of ['disable', 'stopVirtualScreen']) {
     const original = await mgr.startVirtualScreen();
     assert.equal(original.savedPhysicalTargets.length, 2);
     const failed = await mgr.admin(op);
+    if (op === 'disable') assert.equal(failed.active, false);
     assert.equal(failed.virtualScreenActive, true);
     assert.equal(failed.virtualWatchRunning, true);
     assert.equal(failed.restoreFailed, true);

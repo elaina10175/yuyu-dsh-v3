@@ -33,7 +33,7 @@ test('宿主门面暴露逐聊天重置，与全局重置共用同一条控制�
   assert.equal(facade.growthEnabled, true);
   assert.equal(facade.growthContext('missing'), '');
   assert.deepEqual(facade.growthAdmin('list', {}).items, []);
-  assert.throws(() => facade.resetChat('group', '57455715849@chatroom'), /未启用/);
+  assert.throws(() => facade.resetChat('group', '10000000002@chatroom'), /未启用/);
 });
 
 test('Bug 6 (3.2.6): 微信暂停冷启动时 managementSnapshot 与 configure 仍返回实时 capabilities 与完整 peers（含 chatId/isMaster 与已发现聊天）', async t => {

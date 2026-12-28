@@ -389,10 +389,12 @@ test('bilibili scheduler migrates legacy SurfCore v2 whale-listen.json without r
     const res = await scheduler.listenNow({ force: true });
     assert.equal(res.ok, true, JSON.stringify(res));
     assert.equal(res.skipped, undefined);
-    assert.equal(seenStopBefore, 1798127181, 'must carry over legacy v2 lastSeen cursor');
+    assert.equal(seenStopBefore, 1797346395, 'use the earlier source cursor for the shared cutoff');
     assert.equal(res.checked, 0, 'legacy v2 seenIds must prevent reprocessing old items');
     const migrated = storage.readState('whale-listen.json');
-    assert.equal(migrated.lastCursorSec, 1798127181);
+    assert.equal(migrated.replyCursorSec, 1797346395);
+    assert.equal(migrated.atCursorSec, 1798127181);
+    assert.equal(migrated.lastCursorSec, 1797346395);
     assert.ok(migrated.seenIds.includes('1224837389787144'));
     assert.ok(migrated.seenIds.includes('1231387164155909'));
   } finally {

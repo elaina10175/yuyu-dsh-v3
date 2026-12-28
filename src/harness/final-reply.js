@@ -29,7 +29,7 @@ export function selectBoundTurn(events,requestId,{active=false}={}) {
   const inputs=turn.events.filter(e=>e.type==='user/message');
   // 宿主自己的模型切换通知也是 user/message，但它不是「另一条用户输入」。
   // 只允许运行上下文与会话通知；真正的其他用户/插件输入仍然拒绝自动投递。
-  const benignSources=new Set(['runtime-context','model-selection','repeat-tool-reminder','ptc-mode','cua-activity','cua-held-inputs']);
+  const benignSources=new Set(['runtime-context','model-selection','repeat-tool-reminder','ptc-mode','cua-activity','cua-held-inputs','cua-inputs-released']);
   if(inputs.some(e=>!benignSources.has(e.data.source?.kind)&&!(e.data.source?.kind==='user'&&e.data.source.rpcId===requestId)))return{status:'rejected',reason:'mixed-input-sources'};
   return{status:'ready',turnId:String(turn.id),turn,inputs};
 }
@@ -56,7 +56,7 @@ export function selectFinalReply(events,requestId,lastChunk) {
   if(!text)return{status:'rejected',reason:'scaffold-only'};
   if(isMixedReasoningReply(text))return{status:'rejected',reason:'thinking-leak'};
   // 工具调用陷入循环（repeat-tool-reminder）时，模型最后会把半句思考残片当正文：
-  // 例如只剩「群」「大群」「群友在@Mr.盘」。这类残片通常是同轮推理的子串，
+  // 例如只剩「群」「大群」「群友在@某群友」。这类残片通常是同轮推理的子串，
   // 不能当回复发出去，交给调度器重试或兜底。
   const reasoning=content.filter(b=>b.type==='reasoning').map(b=>b.text??'').join('\n');
   const looped=inputs.some(e=>e.data.source?.kind==='repeat-tool-reminder');

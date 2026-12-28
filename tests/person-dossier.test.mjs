@@ -684,3 +684,38 @@ test('旧普通人混合档不向本人注入私下栏，自动重算清空，�
   dossiers.setRemark(friend, '阿鹿');
   assert.notEqual(policy.revision, before);
 });
+
+test('工作与档案采用自定义身份，手动摘要允许 50 字',async t=>{
+  const {apply}=await import('../src/agent/work-agent.js');
+  let section;
+  apply({on(){},effect(){},systemPrompt:{section:s=>{section=s;},context(){}},
+    yuyu:{personaSnapshot:()=>({text:'角色',style:{botName:'小禾',ownerTitle:'队长'}})}});
+  const prompt=section.text({agent:{}});
+  assert.match(prompt,/小禾（工作）/);
+  assert.match(prompt,/队长/);
+  assert.doesNotMatch(prompt,/羽羽/);
+  const {open,add,dossiers}=fixture(t);
+  add('wxdb:identity');
+  let guide;
+  const worker=open({botName:()=> '小禾',write:async req=>{guide=req.messages[0].content[0].text;return publicOutput;}});
+  await worker.synthesize(uid);
+  assert.match(guide,/你是小禾/);
+  assert.match(guide,/10–50字/);
+  const {validateDossierOperation}=await import('../src/memory/person-dossier.js');
+  const values={op:'dossierEdit',uid,summary:'好'.repeat(50),impression:publicOutput.impression};
+  validateDossierOperation(values);
+  dossiers.edit(uid,values);
+  assert.equal(dossiers.get(uid).summary,values.summary);
+  assert.throws(()=>validateDossierOperation({...values,summary:values.summary+'好'}));
+});
+
+test('共享印象拒绝带引号的六字私聊片段，允许一般短句',async()=>{
+  const {parseDossierJson}=await import('../src/memory/person-dossier.js');
+  const materials={publicItems:[],privateItems:[{text:'周末一起看星星好吗',dependencies:['private']},{text:'喜欢猫',dependencies:['cat']}]};
+  const parse=summary=>parseDossierJson({...publicOutput,summary,usedPrivate:[1,2]},materials);
+  for(const [left,right] of ['“”','‘’','「」','『』','""']){
+    for(const suffix of ['','。','！？,；'])assert.throws(()=>parse('常说'+left+'末一起看星星'+suffix+right),/私聊原话/);
+  }
+  assert.ok(parse('喜欢猫，也会说“喜欢猫”'));
+  assert.ok(parse('周末一起看星星'));
+});

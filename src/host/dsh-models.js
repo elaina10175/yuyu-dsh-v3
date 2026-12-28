@@ -195,14 +195,14 @@ export async function streamDshText(ctx, {
   const reqSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 
   let reasoningEffort;
-  if (disableReasoning && typeof llm.resolveModelInfo === 'function') {
+  if ((disableReasoning || image) && typeof llm.resolveModelInfo === 'function') {
     try {
       const info = await llm.resolveModelInfo(route.provider, route.model, reqSignal);
       if (image && Array.isArray(info?.inputModalities) && !info.inputModalities.includes('image')) {
         return { ok: false, error: 'image-unsupported', route, text: '' };
       }
       const efforts = info?.reasoning?.efforts;
-      if (Array.isArray(efforts) && efforts.some(item => item?.id === 'off')) {
+      if (disableReasoning && Array.isArray(efforts) && efforts.some(item => item?.id === 'off')) {
         reasoningEffort = 'off';
       }
     } catch {}

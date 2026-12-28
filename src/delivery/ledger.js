@@ -82,7 +82,7 @@ const sendBlockSummaries={
   'zero-encoding-unverified':'微信打字编码探测未通过，已拦截发送',
   'zero-no-send-button':'未找到微信发送按钮，已拦截发送',
   'zero-no-input-field':'微信控件树未就绪或未找到输入框，已拦截发送',
-  'zero-input-not-empty':'输入框已有草稿，已拦截发送',
+  'zero-input-not-empty':'输入框已有草稿，已拦截发送（为保护你正在打的字已避让）',
   'zero-input-unreadable':'无法读取微信输入框，已拦截发送',
   'zero-tree-not-ready':'微信控件树未就绪或未找到输入框，已拦截发送',
   'zero-uipi-denied':'微信权限高于桥接进程（UIPI），无法后台发送',

@@ -34,7 +34,8 @@ class _FakeZero:
         return getattr(self, key, default)
 
     # 对应 zero_focus 模块里的同名函数
-    def _ensure_tree(self, hwnd, log=None, unhide=True, want_edit=False):
+    def _ensure_tree(self, hwnd, log=None, unhide=True, want_edit=False, *, expected_pid=None):
+        self.tree_pid = expected_pid
         return {'nodes': [object()] * 30, 'edit': object(), 'chat': self.chat, 'value': ''}
 
     def read_ui(self, hwnd):
@@ -45,7 +46,8 @@ class _FakeZero:
         normalize = norm_chat_name if exact else str
         return (normalize(current) in [normalize(a) for a in aliases], current)
 
-    def open_chat(self, sender, aliases, timeout=6.0, log=None, restore_to=0, *, exact=False):
+    def open_chat(self, sender, aliases, timeout=6.0, log=None, restore_to=0, *, exact=False, expected_pid=None):
+        self.chat_pid = expected_pid
         self.calls.append(('open_chat', list(aliases), exact) if exact else ('open_chat', list(aliases)))
         self.chat = list(aliases)[0]
         return True
@@ -81,6 +83,7 @@ class ZeroFocusGroupPathTests(unittest.TestCase):
         ui.prepare('fixture-account', {'chatType': 'private', 'displayName': 'Fixture number(2)', 'proactiveOrigin': True},
                    'background-only')
         self.assertIn(('open_chat', ['Fixture number(2)'], True), zero.calls)
+        self.assertEqual((zero.tree_pid, zero.chat_pid), (456, 456))
 
     @unittest.skipUnless(sys.platform == 'win32', 'Windows zero-focus module')
     def test_exact_number_suffix_match_and_tied_list_rows_never_click(self):
@@ -173,6 +176,7 @@ class ZeroFocusGroupPathTests(unittest.TestCase):
         ui.prepare_group('wxid_test', {'chatType': 'group', 'displayName': '测试群',
                                        'groupMode': 'regular'}, 'background-only')
         self.assertIn(('open_chat', ['测试群'], True), zero.calls)
+        self.assertEqual((zero.tree_pid, zero.chat_pid), (42, 42))
         self.assertEqual(ui.verify_group_window.call_args.kwargs, {'current_chat': '测试群'})
         self.assertEqual(ui.prepared[0], 1234)
 
@@ -305,9 +309,9 @@ class CharModeProbeTests(unittest.TestCase):
         gate = Mock()
         gate._pid_from_hwnd.return_value = 42
         gate._weixin_dll_module.return_value = (100, 20, 'test.dll')
-        gate._qaccessible_candidate_rvas.return_value = [3]
+        gate._qaccessible_candidate_rvas.return_value = [-1, 3, 20, 21]
         gate._read_process_byte.return_value = 2
-        self._patch('ctypes', Mock())
+        self._patch('kernel32', Mock())
         self._patch('os', Mock())
         self._patch('_GATE_RVAS', {})
         module = SimpleNamespace(AccessibilityGate=gate)
@@ -320,6 +324,11 @@ class CharModeProbeTests(unittest.TestCase):
         self.assertEqual(gate._qaccessible_candidate_rvas.call_count, 2)
         self.assertEqual(gate._read_process_byte.call_count, 3)
         gate._write_process_byte.assert_not_called()
+        kernel = self.z.kernel32
+        self.assertIs(kernel.OpenProcess.restype, self.z.wintypes.HANDLE)
+        w = self.z.wintypes
+        self.assertEqual(kernel.OpenProcess.argtypes, [w.DWORD, w.BOOL, w.DWORD])
+        self.assertEqual(kernel.CloseHandle.argtypes, [self.z.wintypes.HANDLE])
 
     def test_typing_stops_when_live_read_exceeds_deadline(self):
         from contextlib import nullcontext
@@ -343,7 +352,7 @@ class CharModeProbeTests(unittest.TestCase):
         result = self.z.send('abcdefghijkl', 'A', hwnd=123, char_mode='utf16', allow_switch=False,
                              expected_pid=42, max_typing_seconds=5)
         self.assertEqual(result, (False, 'blocked:expired'))
-        self.assertEqual(self.z._read_ui_live.call_args.kwargs['deadline'], 5)
+        self.assertEqual(self.z._read_ui_live.call_args_list[0].kwargs['deadline'], 5)
         chars = [c.args[1] for c in sender._post.call_args_list if c.args[0] == self.z.WM_CHAR]
         self.assertEqual(chars, list(map(ord, 'abcdefghij')))
 
@@ -423,7 +432,7 @@ class CharModeProbeTests(unittest.TestCase):
         self.assertEqual(result, (False, 'stopped'))
         before_click.assert_called_once_with()
         self.z._gate_pulse.assert_called_once_with(123, expected_pid=42)
-        self.z._clear_input.assert_called_once_with(123, initial, '晚安', log=self.z._noop)
+        self.z._clear_input.assert_called_once_with(123, initial, '晚安', log=self.z._noop, expected_pid=42)
         sender.click_screen.assert_not_called()
 
     def test_send_stops_if_collapsed_tree_does_not_recover(self):
@@ -571,6 +580,7 @@ class CharModeProbeTests(unittest.TestCase):
                         state.update(hwnd=456)
 
                 def type_text(text, **kwargs):
+                    window.focus_sent = True
                     state.update(value=text)
                     if case == 'after_typing':
                         state.update(chat='B')
@@ -609,7 +619,9 @@ class CharModeProbeTests(unittest.TestCase):
                         self.assertEqual(result[1], 'gbk_unsupported')
                 if case in ('residue', 'retyped'):
                     self.assertEqual(result, (False, 'residue_left'))
-                    window.end_input.assert_not_called()
+                    window.end_input.assert_called_once_with()
+                if case.startswith('probe'):
+                    self.assertEqual(window.end_input.called, case in ('probe_ok', 'probe_rewrite'))
                 if case == 'probe_ok':
                     clear.assert_called_once_with('')
                 else:
@@ -625,6 +637,7 @@ class CharModeProbeTests(unittest.TestCase):
         sender._post = lambda msg, unit, flags: events.append(unit) if msg == z.WM_CHAR else None
         self._patch('time', Mock(sleep=events.append))
         units = z.encode_utf16('鲸🫠!')
+        self.assertEqual(sender.type_text('🫠', mode='gbk'), (False, ['🫠']))
         self.assertTrue(sender.type_units(units, char_gap=0.02))
         self.assertEqual(events, [0.1, units[0], 0.02, units[1], units[2], 0.02, units[3], 0.02])
 
@@ -642,6 +655,11 @@ class CharModeProbeTests(unittest.TestCase):
         self.assertEqual(send(' 🫠\n'), (False, 'empty_after_sanitize'))
         state.update(value='晚')
         self.assertEqual(send('晚安'), (False, 'input_not_empty'))
+        for tiny in ('ok', 'k'):
+            self.assertFalse(self.z._is_own_residual(tiny, 'look here'))
+        self.assertTrue(self.z._is_own_residual('lo', 'look here'))
+        self.assertFalse(self.z._is_own_residual('好', '好的，我明天下午会去的'))
+        self.assertTrue(self.z._is_own_residual('好', '好'))
         sender.type_text.assert_not_called()
         clear = state['edit'].GetValuePattern.return_value.SetValue
         clear.assert_not_called()
@@ -662,7 +680,7 @@ class CharModeProbeTests(unittest.TestCase):
 
     def test_probe_known_truncation_only(self):
         self._patch('time', Mock())
-        for value in ('½', '�', '我的草稿'):
+        for value in ('½', '�', '½\r\n', '�\n', '我的草稿'):
             state = dict(chat='A', edit=Mock(), value='')
             sender = Mock()
             sender.type_text.side_effect = lambda text, **kw: state.update(
@@ -700,10 +718,14 @@ class CharModeProbeTests(unittest.TestCase):
             self._patch('read_ui', read)
             self._patch('_ensure_tree', read)
             posted = []
+            sender.end_input = Mock()
+            clear = state['edit'].GetValuePattern.return_value.SetValue
+            clear.side_effect = lambda value: state.update(value=value)
 
             def post(msg, unit, flags):
                 if msg == z.WM_CHAR:
                     posted.append(unit)
+                    state['value'] += chr(unit)
                     if len(posted) == 10:
                         if case == 'chat':
                             state['chat'] = 'B'
@@ -719,16 +741,72 @@ class CharModeProbeTests(unittest.TestCase):
             if case == 'chat':
                 mark.assert_any_call('sameInputFail:chat-name-changed')
             self.assertEqual(result, (False, reason))
+            self.assertEqual(clear.called, case == 'stop')
+            self.assertEqual(sender.end_input.called, case == 'stop')
             self.assertEqual(len(posted), 0 if case == 'short' else 10)
             sender.click_screen.assert_not_called()
         self.assertIn((27.5 / 1800,), [c.args for c in z.time.sleep.call_args_list])
+
+    def test_abort_cleans_only_posted_characters_and_releases_only_posted_focus(self):
+        from contextlib import nullcontext
+        z = self.z
+        self._patch('_WriteGuard', nullcontext)
+        self._patch('time', Mock())
+        factory = z.WeChatSender
+        text = '好的，我明天下午会去的'
+        for case in ('before_focus', 'after_focus', 'first_post_error', 'partial', 'longer', 'gbk'):
+            with self.subTest(case=case):
+                sender = factory(123)
+                sender.end_input = Mock()
+                sender.click_screen = Mock()
+                self._patch('WeChatSender', lambda _: sender)
+                state = dict(chat='A', edit=Mock(), nodes=[1]*30, value='', send_xy=(1, 2))
+                read = lambda *a, **kw: state.copy()
+                self._patch('read_ui', read)
+                self._patch('_ensure_tree', read)
+                clear = state['edit'].GetValuePattern.return_value.SetValue
+                calls = 0
+
+                def authorize():
+                    nonlocal calls
+                    calls += 1
+                    if (case == 'before_focus' and calls == 2) or (case == 'after_focus' and sender.focus_sent):
+                        state['value'] = '好的'
+                        return 'stopped'
+                    if sender.posted_units == 10:
+                        state['value'] = text[:5] if case == 'gbk' else text
+                        return 'stopped'
+
+                def post(msg, unit, flags):
+                    if msg == z.WM_CHAR and (case == 'first_post_error' or case == 'partial' and sender.posted_units == 2):
+                        state['value'] = '好的'
+                        raise RuntimeError('post failed')
+
+                sender._post = post
+                result = z.send(text, hwnd=123, char_mode='gbk' if case == 'gbk' else 'utf16',
+                                authorization_error=authorize)
+                reason = 'pre_click_error' if case in ('partial', 'first_post_error') else 'stopped'
+                self.assertEqual(result, (False, reason))
+                self.assertEqual(clear.called, case in ('partial', 'gbk'))
+                self.assertEqual(sender.end_input.called, case != 'before_focus')
+                sender.click_screen.assert_not_called()
+
+    def test_mutex_release_preserves_pointer_width(self):
+        api = Mock()
+        api.CreateMutexW.return_value = 2**33 + 1
+        api.WaitForSingleObject.return_value = 0
+        self._patch('kernel32', api)
+        self.z._release_named_mutex(self.z._acquire_named_mutex())
+        for fn in (api.ReleaseMutex, api.CloseHandle):
+            self.assertEqual(fn.argtypes, [self.z.wintypes.HANDLE])
+            fn.assert_called_once_with(2**33 + 1)
 
     def test_cache_skips_second_probe(self):
         pid = [42]
         self._patch('_window_pid', lambda *_: pid[0])
         probed = []
 
-        def fake_probe(hwnd, log=None):
+        def fake_probe(hwnd, log=None, **kwargs):
             probed.append(hwnd)
             return 'utf16'
 
@@ -759,7 +837,7 @@ class CharModeProbeTests(unittest.TestCase):
 
         class Sender:
             def type_text(self, text, **kwargs):
-                draft['value'] = text.encode('gbk').decode('latin-1') if kwargs['mode'] == 'gbk' else text
+                draft['value'] = text.encode('gbk').decode('latin-1') + '\r\n' if kwargs['mode'] == 'gbk' else text
                 return True, []
 
             def click_screen(self, *xy):
@@ -779,13 +857,27 @@ class CharModeProbeTests(unittest.TestCase):
         self.z._MODE_CONFIRMED = ((1234, 42), 'gbk')
         self.assertEqual(self.z.send(text, chat='测试群', hwnd=1234), (False, 'draft_mismatch'))
         self.assertEqual(clicks, [])
-        self.assertEqual(cleared, [text.encode('gbk').decode('latin-1')])
+        self.assertEqual(cleared, [text.encode('gbk').decode('latin-1') + '\r\n'])
         self.assertIsNone(self.z._MODE_CONFIRMED)
         self._patch('probe_char_mode', lambda *args, **kwargs: 'utf16')
         stages = []
         self.assertEqual(self.z.send(text, chat='测试群', hwnd=1234, mark=stages.append), (True, 'sent'))
         self.assertEqual(stages, ['inputReady', 'typingStarted', 'typingFinished', 'draftVerified', 'clickPosted'])
         self.assertEqual(clicks, [(1, 2)])
+
+    def test_send_defers_before_switching_when_foreground_wechat_has_draft(self):
+        from contextlib import nullcontext
+        switched = []
+        info = dict(nodes=[1] * 30, edit=object(), chat='好友A', value='我正在打字', send_xy=(1, 2), rows=[('好友A', (1, 1)), ('群B', (1, 2))])
+        self._patch('_ensure_tree', lambda hwnd, **kwargs: info)
+        self._patch('open_chat', lambda *args, **kwargs: switched.append(args) or True)
+        self._patch('_WriteGuard', nullcontext)
+        fake_user32 = Mock()
+        fake_user32.IsIconic.return_value = 0
+        fake_user32.GetForegroundWindow.return_value = 1234
+        self._patch('user32', fake_user32)
+        self.assertEqual(self.z.send('你好', chat='群B', hwnd=1234, allow_switch=True), (False, 'input_not_empty'))
+        self.assertEqual(switched, [])
 
 
 if __name__ == '__main__':

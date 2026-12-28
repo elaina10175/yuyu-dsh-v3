@@ -86,15 +86,17 @@
       if(!file)return;
       setBusyOp('uploadDriver');setErr('');setNotice('');
       try{
-        if(!/^[\w.+-]+\.(whl|zip)$/i.test(file.name)){
-          throw new Error('文件名需仅含英文数字/._+- 且以 .whl 或 .zip 结尾');
+        const isZip=/\.zip$/i.test(file.name)&&!/[\\/\0\r\n]/.test(file.name);
+        const isWhl=/^[\w.+-]+\.whl$/i.test(file.name);
+        if(!isZip&&!isWhl){
+          throw new Error('仅支持 .zip（任意文件名）或标准英文名 .whl 离线驱动包');
         }
         const response=await fetch('/api/yuyu/wizard-upload',{
           method:'POST',
           headers:{
             'content-type':'application/octet-stream',
             'x-yuyu-management':'1',
-            'x-yuyu-filename':file.name,
+            'x-yuyu-filename':encodeURIComponent(file.name),
             ...(selectedPython?{'x-yuyu-python-path':encodeURIComponent(selectedPython)}:{}),
           },
           body:file,
@@ -270,6 +272,8 @@
             !driverReady?h('span',{className:'yuyu-muted',style:{fontSize:12}},'请先完成第 1 步安装驱动'):(!currentAccount?h('span',{className:'yuyu-muted',style:{fontSize:12}},'请先点击上方「自动扫描本机微信目录」'):null)),
           h('details',{style:{marginTop:10}},
             h('summary',{className:'yuyu-muted',style:{cursor:'pointer',fontSize:12}},'高级选项：手动导入已有 keys.json（文件 / 路径 / 粘贴 JSON）'),
+            status?.hasConfig&&!currentAccount
+              ?h('p',{className:'yuyu-muted',style:{margin:'8px 0 0',fontSize:12}},'当前目录已绑定微信账号，手动导入前请先点击上方「自动扫描本机微信目录」以核对账号身份，避免覆盖旧账号密钥。'):null,
             h('div',{className:'yuyu-row',style:{flexWrap:'wrap',gap:8,marginTop:8}},
               h('label',{className:'yuyu-btn','data-size':'sm',style:{cursor:'pointer'}},
                 h(Icon,{name:'download',size:13}),'选择本地 keys.json 文件导入',
@@ -302,15 +306,41 @@
               accountDirectory:currentAccount.accountDirectory,
               accountId:currentAccount.accountId,
             },res=>{
-              setDiscovered(res);
-              setNotice(`已读取 ${res.privateChats?.length??0} 个私聊与 ${res.groups?.length??0} 个群聊（仅聊天身份，不含正文）。`);
+              const sameBound=Boolean(currentAccount?.accountId&&(status?.boundAccountId===currentAccount.accountId||(!status?.boundAccountId&&status?.hasConfig)));
+              const existing=sameBound&&Array.isArray(data?.peers)?data.peers:[];
+              const privList=[...(res.privateChats??[])];
+              const grpList=[...(res.groups??[])];
+              const privIds=new Set(privList.map(c=>c.chatId));
+              const grpIds=new Set(grpList.map(g=>g.chatId));
+              const prePeers={};
+              const preGroups={};
+              let preOwner='';
+              for(const p of existing){
+                if(!p?.chatId||p.replying===false)continue;
+                if(p.chatType==='group'){
+                  preGroups[p.chatId]=true;
+                  if(!grpIds.has(p.chatId)){grpList.unshift({chatId:p.chatId,name:p.name||p.displayName||p.chatId});grpIds.add(p.chatId);}
+                }else{
+                  prePeers[p.chatId]=true;
+                  if(p.isMaster===true)preOwner=p.chatId;
+                  if(!privIds.has(p.chatId)){privList.unshift({chatId:p.chatId,name:p.name||p.displayName||p.chatId});privIds.add(p.chatId);}
+                }
+              }
+              setDiscovered({...res,privateChats:privList,groups:grpList});
+              if(sameBound){
+                setSelectedPeers(prePeers);
+                setSelectedGroups(preGroups);
+                setOwnerChatId(preOwner);
+              }
+              const restoredCount=Object.keys(prePeers).length+Object.keys(preGroups).length;
+              setNotice(`已读取 ${privList.length} 个私聊与 ${grpList.length} 个群聊${restoredCount?`（已自动回填原有 ${restoredCount} 个授权聊天${preOwner?'与主人绑定':''}）`:'（仅聊天身份，不含正文）'}。`);
             })},h(Icon,{name:'sessions',size:14}),busyOp==='discoverChats'?'读取中…':'读取微信聊天与群列表'),
-          !currentAccount?h('span',{className:'yuyu-muted',style:{fontSize:12}},'请先完成第 2 步扫描微信账号并导入 keys.json'):null),
+          !currentAccount?h('span',{className:'yuyu-muted',style:{fontSize:12}},'请先完成第 2 步扫描微信账号并自动读取或导入密钥'):null),
         discovered?h('div',null,
           h('input',{className:'yuyu-input',style:{width:'100%',marginBottom:10},placeholder:'搜索联系人或群聊名…',value:chatFilter,onChange:e=>setChatFilter(e.target.value)}),
           h('div',{className:'yuyu-grid-2',style:{gap:12}},
             h('div',{className:'yuyu-subcard'},
-              h('strong',{style:{fontSize:13}},`私聊对象（勾选授权，单选「主人」${ownerTitleOf(data)!=='主人'?` · 对话称呼：${ownerTitleOf(data)||'按备注'}`:''}）`),
+              h('strong',{style:{fontSize:13}},`私聊对象（已选 ${Object.keys(selectedPeers).filter(k=>selectedPeers[k]||k===ownerChatId).length}/20 · 单选「主人」${ownerTitleOf(data)!=='主人'?` · 对话称呼：${ownerTitleOf(data)||'按备注'}`:''}）`),
               h('div',{style:{maxHeight:220,overflowY:'auto',marginTop:8,display:'flex',flexDirection:'column',gap:6}},
                 privList.length===0?h('span',{className:'yuyu-muted',style:{fontSize:12}},'无匹配私聊'):null,
                 ...privList.slice(0,80).map(c=>h('div',{key:c.chatId,style:{display:'flex',alignItems:'center',justifyContent:'space-between',gap:6,fontSize:12.5}},
@@ -318,15 +348,17 @@
                     h('input',{type:'checkbox',checked:!!selectedPeers[c.chatId],onChange:()=>togglePeer(c.chatId)}),
                     h('span',{style:{overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}},c.name||c.chatId)),
                   h('button',{type:'button',className:'yuyu-btn','data-size':'sm','data-primary':ownerChatId===c.chatId,
-                    onClick:()=>pickOwner(c.chatId)},ownerChatId===c.chatId?'★ 主人':'设为主人'))))),
+                    onClick:()=>pickOwner(c.chatId)},ownerChatId===c.chatId?'★ 主人':'设为主人'))),
+                privList.length>80?h('span',{className:'yuyu-muted',style:{fontSize:11.5,marginTop:4}},`仅展示前 80 / ${privList.length} 个，请用上方搜索框快速定位其他联系人`):null)),
             h('div',{className:'yuyu-subcard'},
-              h('strong',{style:{fontSize:13}},'授权群聊（勾选允许监听/接话的群）'),
+              h('strong',{style:{fontSize:13}},`授权群聊（已选 ${Object.keys(selectedGroups).filter(k=>selectedGroups[k]).length}/100 · 允许监听/接话的群）`),
               h('div',{style:{maxHeight:220,overflowY:'auto',marginTop:8,display:'flex',flexDirection:'column',gap:6}},
                 grpList.length===0?h('span',{className:'yuyu-muted',style:{fontSize:12}},'无匹配群聊'):null,
                 ...grpList.slice(0,80).map(g=>h('label',{key:g.chatId,style:{display:'flex',alignItems:'center',gap:6,cursor:'pointer',fontSize:12.5}},
                   h('input',{type:'checkbox',checked:!!selectedGroups[g.chatId],onChange:()=>toggleGroup(g.chatId)}),
                   h('span',{style:{overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}},
-                    `${g.name||g.chatId}${g.memberCount?`（${g.memberCount}人）`:''}`)))))),
+                    `${g.name||g.chatId}${g.memberCount?`（${g.memberCount}人）`:''}`))),
+                grpList.length>80?h('span',{className:'yuyu-muted',style:{fontSize:11.5,marginTop:4}},`仅展示前 80 / ${grpList.length} 个，请用上方搜索框快速定位其他群聊`):null))),
           h('div',{className:'yuyu-setting-list',style:{marginTop:10}},
             h(SwitchRow,{checked:startNow,onChange:setStartNow,label:'保存后立即启动微信零焦点桥接'})),
           h('div',{className:'yuyu-form-footer',style:{marginTop:10}},
@@ -338,6 +370,19 @@
                 .filter(g=>selectedGroups[g.chatId])
                 .map(g=>({chatId:g.chatId,name:g.name||g.chatId}));
               if(!peers.length&&!groups.length){setErr('请至少勾选一个私聊或群聊');return;}
+              const sameBound=Boolean(currentAccount?.accountId&&(status?.boundAccountId===currentAccount.accountId||(!status?.boundAccountId&&status?.hasConfig)));
+              if(sameBound&&Array.isArray(data?.peers)&&data.peers.length){
+                const nextIds=new Set([...peers.map(p=>`private:${p.chatId}`),...groups.map(g=>`group:${g.chatId}`)]);
+                const revoked=data.peers.filter(p=>p?.chatId&&p.replying!==false&&!nextIds.has(`${p.chatType==='group'?'group':'private'}:${p.chatId}`));
+                const prevOwner=data.peers.find(p=>p?.chatType!=='group'&&p.isMaster===true)?.chatId??'';
+                const ownerChanged=Boolean(prevOwner&&prevOwner!==ownerChatId);
+                if((revoked.length>0||ownerChanged)&&typeof window!=='undefined'&&typeof window.confirm==='function'){
+                  const parts=[];
+                  if(revoked.length>0)parts.push(`撤销原有 ${revoked.length} 个已授权聊天的回复权限并取消其待发草稿`);
+                  if(ownerChanged)parts.push(ownerChatId?'变更主人账号绑定':'解除原有主人绑定');
+                  if(!window.confirm(`本次保存将${parts.join('，并')}。确认继续保存吗？`))return;
+                }
+              }
               const ownerObj=peers.find(p=>p.isMaster);
               void runWizard('applyConfig',{
                 ...(selectedPython?{pythonPath:selectedPython}:{}),
@@ -352,15 +397,15 @@
               },async res=>{
                 const st=res?.bridgeState??'';
                 if(!res?.started){
-                  setNotice('已保存 bridge.local.json（已保存为暂停状态）。');
+                  setNotice('已保存 bridge.local.json（当前为暂停状态，稍后可在「总览」页点击「恢复微信」启动）。');
                 }else if(st==='ready'){
                   setNotice('已保存 bridge.local.json，微信零焦点桥接已就绪！');
-                }else if(st==='starting'||st==='connecting'){
-                  setNotice('已保存 bridge.local.json，微信零焦点桥接正在后台启动中（请到「总览」页观察就绪状态）。');
+                }else if(st==='starting'||st==='connecting'||st==='loading-ui'){
+                  setNotice('已保存 bridge.local.json，微信零焦点桥接正在后台启动准备中（请到「总览」页观察就绪状态）。');
                 }else{
                   setErr(`配置已保存，但桥接当前状态为「${runtimeStates[st]??(st||'未就绪')}」，请到「总览」页查看诊断详情。`);
                 }
                 await onRefresh?.();
               });
-            }},h(Icon,{name:'check',size:14}),busyOp==='applyConfig'?'保存并启动中…':'保存配置并启动微信桥接'))):null));
+            }},h(Icon,{name:'check',size:14}),busyOp==='applyConfig'?(startNow?'保存并启动中…':'保存中…'):(startNow?'保存配置并启动微信桥接':'仅保存微信配置（暂不启动）')))):null));
   };

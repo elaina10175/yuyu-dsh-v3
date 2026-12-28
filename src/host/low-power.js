@@ -1,5 +1,5 @@
 import { execFile as nodeExecFile, spawn as nodeSpawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { writeFileDurableAtomic } from './atomic-file.js';
 import path from 'node:path';
@@ -304,12 +304,53 @@ export function createLowPowerManager({
     return next;
   }
 
+  let cachedBundledPython = null;
+  function findBundledPython() {
+    if (cachedBundledPython && existsSync(cachedBundledPython)) return cachedBundledPython;
+    const homeDir = dataDir ? path.dirname(dataDir) : null;
+    const direct = [
+      homeDir ? path.join(homeDir, 'venv', 'Scripts', 'python.exe') : null,
+      path.join(path.dirname(process.execPath), 'python.exe'),
+    ].filter(Boolean);
+    for (const file of direct) {
+      if (existsSync(file)) {
+        cachedBundledPython = file;
+        return file;
+      }
+    }
+    const roots = new Set([
+      path.join(path.dirname(process.execPath), 'resources'),
+      process.resourcesPath,
+      process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Programs', 'DeepSeek Harness', 'resources') : null,
+      process.env.ProgramFiles ? path.join(process.env.ProgramFiles, 'DeepSeek Harness', 'resources') : null,
+    ].filter(Boolean));
+    for (const root of roots) {
+      const base = path.join(root, 'runtime', 'primary-runtime');
+      if (!existsSync(base)) continue;
+      const queue = [base];
+      for (let i = 0; i < queue.length && i < 64; i++) {
+        const dir = queue[i];
+        const candidate = path.join(dir, 'python.exe');
+        if (existsSync(candidate)) {
+          cachedBundledPython = candidate;
+          return candidate;
+        }
+        try {
+          for (const entry of readdirSync(dir, { withFileTypes: true })) {
+            if (entry.isDirectory()) queue.push(path.join(dir, entry.name));
+          }
+        } catch {}
+      }
+    }
+    return null;
+  }
+
   function resolvePython() {
     const configured = getPythonPath?.();
     if (typeof configured === 'string' && configured.trim() && existsSync(configured.trim())) {
       return configured.trim();
     }
-    return 'python';
+    return findBundledPython() || 'python';
   }
 
   async function runPowercfg(args) {
@@ -492,7 +533,7 @@ export function createLowPowerManager({
       blackoutProc = null;
       stoppingBlackout = false;
       if (disposed) return;
-      if (!wasManualStop && state.active && currentConfig().restoreOnBlackoutExit !== false) {
+      if (!wasManualStop && (state.active || state.restoreFailed) && currentConfig().restoreOnBlackoutExit !== false) {
         disable({ reason: 'blackout-exit' }).catch(err => {
           logger?.warn?.(`黑屏退出后自动恢复满血失败：${err?.message ?? err}`);
         });
@@ -566,7 +607,7 @@ export function createLowPowerManager({
         const restorePower = reason === 'virtual-test-timeout'
           ? state.virtualTestRestoresPower
           : currentConfig().restoreOnVirtualExit !== false;
-        if (restorePower && state.active) await disableInternal({ reason });
+        if (restorePower && (state.active || state.restoreFailed)) await disableInternal({ reason });
         else await stopVirtualScreenInternal(reason);
       } finally {
         wakePending = false;
@@ -868,7 +909,7 @@ export function createLowPowerManager({
       ((state.dedicatedSchemeGuid && activeScheme.guid === state.dedicatedSchemeGuid) ||
         activeScheme.name === DEDICATED_SCHEME_NAME),
     );
-    if (!state.active && activeScheme && !isDedicatedActive) {
+    if (!state.active && !state.restoreFailed && activeScheme && !isDedicatedActive) {
       state.previousSchemeGuid = activeScheme.guid;
       state.previousSchemeName = activeScheme.name;
     } else if (!state.previousSchemeGuid) {
@@ -895,7 +936,7 @@ export function createLowPowerManager({
     } else if (config.lowerRefreshRate) {
       const probe = autoProbe ?? await runDisplayHelper(['probe']).catch(() => ({ ok: false, displays: [] }));
       const displays = (Array.isArray(probe?.displays) ? probe.displays : []).filter(d => !d.isVirtual);
-      if (!state.refreshLowered && displays.length > 0) {
+      if (!state.refreshLowered && !state.restoreFailed && displays.length > 0) {
         state.savedDisplays = displays.map(d => ({
           deviceName: d.deviceName,
           width: d.width,
@@ -960,6 +1001,7 @@ export function createLowPowerManager({
     await stopBlackoutProcess();
     if (state.virtualScreenActive || cachedLive.virtualDisplay?.onlyVirtual || (force && cachedLive.virtualDisplay?.active)) {
       if (!await restorePhysicalScreensInternal()) {
+        state.active = false;
         state.lastAction = 'restore-failed';
         await saveState();
         await probeLive();
@@ -967,7 +1009,8 @@ export function createLowPowerManager({
       }
     }
     stopKeepAwakeProcess();
-    const errors = error ? [error] : [];
+    const errors = [];
+    const savedDisplays = state.savedDisplays;
     const schemes = await listPowerSchemes().catch(() => []);
     const restoreGuid =
       state.previousSchemeGuid &&
@@ -985,13 +1028,12 @@ export function createLowPowerManager({
     }
 
     if (force && !state.savedDisplays.length) {
-      await runDisplayHelper([
+      const result = await runDisplayHelper([
         'set-refresh',
         '--spec',
         JSON.stringify({ preferHighest: true }),
-      ]).catch(err => {
-        errors.push(`恢复最高刷新率失败：${err.message}`);
-      });
+      ]).catch(err => ({ ok: false, error: err.message }));
+      if (result?.ok === false) errors.push(`恢复最高刷新率失败：${result.error || '部分屏幕未恢复'}`);
     }
 
     const refreshError = await restoreSavedRefresh();
@@ -999,11 +1041,18 @@ export function createLowPowerManager({
     if (!await restoreInternalBrightness()) errors.push('恢复屏幕亮度失败');
 
     state.active = false;
-    state.activatedAt = null;
-    state.virtualScreenActive = false;
-    state.virtualTestUntil = null;
-    state.savedPhysicalTargets = [];
-    state.lastAction = force ? 'force-restore' : `disable:${reason}`;
+    state.restoreFailed = errors.length > 0;
+    if (state.restoreFailed) {
+      state.savedDisplays = savedDisplays;
+      state.lastAction = 'restore-failed';
+    } else {
+      state.activatedAt = null;
+      state.virtualScreenActive = false;
+      state.virtualTestUntil = null;
+      state.savedPhysicalTargets = [];
+      state.lastAction = force ? 'force-restore' : `disable:${reason}`;
+    }
+    if (error) errors.unshift(error);
     state.lastError = errors.length > 0 ? errors.join('；') : null;
     await saveState();
     await probeLive();
@@ -1177,7 +1226,7 @@ export function createLowPowerManager({
         state.dedicatedSchemeGuid &&
         activeScheme.guid !== state.dedicatedSchemeGuid &&
         activeScheme.name !== DEDICATED_SCHEME_NAME &&
-        !state.refreshLowered
+        !state.refreshLowered && state.lastAction !== 'restore-failed'
       ) {
         state.active = false;
         state.activatedAt = null;
@@ -1193,7 +1242,7 @@ export function createLowPowerManager({
     await queue.catch(() => {});
     await stopBlackoutProcess();
     stopKeepAwakeProcess();
-    if (supported && state.active && currentConfig().restoreOnExit !== false) {
+    if (supported && (state.restoreFailed || (state.active && currentConfig().restoreOnExit !== false))) {
       await disable({ reason: 'dsh-exit' }).catch(err => {
         logger?.warn?.(`退出 DSH 自动恢复满血模式失败：${err?.message ?? err}`);
       });

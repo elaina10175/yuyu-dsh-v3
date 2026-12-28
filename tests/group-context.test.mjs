@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {mkdtempSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
+import {WechatMemoryBoundary} from '../src/adapters/wechat/memory-boundary.js';
 import {Ledger} from '../src/delivery/ledger.js';
 import {TextDispatcher} from '../src/harness/text-dispatcher.js';
 
@@ -151,7 +152,7 @@ test('统一预算填满即止，后续段放不下就整段不拼',async t=>{
 });
 
 test('跨会话：只带别的聊天的发言，模式与截断生效',async t=>{
-  const {ledger,dispatcher}=fixture(t,{crossTalk:{mode:'all',messages:4,chars:30}});
+  const {ledger,dispatcher}=fixture(t,{boundary:{canRead:()=>true},crossTalk:{mode:'all',messages:4,chars:30}});
   ledger.receive([
     event('x1',{chatId:'456@chatroom',senderId:'wxid_other',text:'隔壁群刚才在聊一件很长的事情'.repeat(5)}),
     event('x2',{chatId:'456@chatroom',senderId:'wxid_other2',text:'隔壁群第二句'}),
@@ -163,7 +164,7 @@ test('跨会话：只带别的聊天的发言，模式与截断生效',async t=>
 });
 
 test('跨会话 private-sees-groups：群里看不到别处，私聊能看到群',async t=>{
-  const {ledger,dispatcher}=fixture(t,{crossTalk:{mode:'private-sees-groups',messages:4,chars:60}});
+  const {ledger,dispatcher}=fixture(t,{boundary:{canRead:()=>true},crossTalk:{mode:'private-sees-groups',messages:4,chars:60}});
   ledger.receive([event('x1',{chatId:'456@chatroom',senderId:'wxid_other',text:'隔壁消息'})]);
   assert.doesNotMatch(dispatcher.turnBody(event('now'),true),/别处刚聊到的/);
   const privateBody=dispatcher.turnBody(event('p1',{chatType:'private',chatId:'wxid_master',senderId:'wxid_master',text:'在吗'}),false);
@@ -171,7 +172,7 @@ test('跨会话 private-sees-groups：群里看不到别处，私聊能看到群
 });
 
 test('跨会话按聊天单独关闭',async t=>{
-  const {ledger,dispatcher}=fixture(t,{crossTalk:{mode:'all',messages:4,chars:60,perChat:{'123@chatroom':{mode:'off'}}}});
+  const {ledger,dispatcher}=fixture(t,{boundary:{canRead:()=>true},crossTalk:{mode:'all',messages:4,chars:60,perChat:{'123@chatroom':{mode:'off'}}}});
   ledger.receive([event('x1',{chatId:'456@chatroom',senderId:'wxid_other',text:'隔壁消息'})]);
   assert.doesNotMatch(dispatcher.turnBody(event('now'),true),/别处刚聊到的/);
 });
@@ -264,6 +265,7 @@ test('3.3.1 TextDispatcher 常规群召回自动排除【群聊现场】【群�
   const histEv=event('1'.repeat(64),{text:'昨天说好城西樱花公园见',sentAt:now()-60_000,mentionedSelf:false,groupTrigger:'context'});
   const talkEv=event('2'.repeat(64),{chatId:'456@chatroom',senderId:'wxid_other',text:'隔壁群刚也聊樱花公园',sentAt:now()-20_000,mentionedSelf:false});
   const curEv=event('3'.repeat(64),{text:'@羽羽 樱花公园几点集合？',sentAt:now()-1000,mentionedSelf:true,groupTrigger:'mention'});
+  [histEv,talkEv,curEv].forEach((ev,i)=>{ev.sourceCursor=JSON.stringify({shard:'test',localId:i+1});});
   ledger.receive([histEv,talkEv,curEv]);
   ledger.db.prepare("UPDATE inbox SET state='ignored' WHERE event_id IN (?,?)").run(histEv.eventId,talkEv.eventId);
 
@@ -275,6 +277,9 @@ test('3.3.1 TextDispatcher 常规群召回自动排除【群聊现场】【群�
   };
   const dispatcher=new TextDispatcher({
     ledger,regularGroupSessions:sessions,workspace:{id:'ws'},accountId:'account',generation:'epoch',
+    boundary:new WechatMemoryBoundary({ledger,accountId:'account',generation:'epoch',policy:{
+      revision:'1',resolveWechat:e=>e,authorizeSource:()=>true,authorizeSameConversationSource:()=>true,
+    }}),
     peers:[chat(),chat({chatId:'456@chatroom',displayName:'隔壁群',groupMode:'regular',replying:true})],
     memoryGroup:true,groupContextTurns:8,memoryGroupMentionedContextTurns:8,memoryGroupRecallCharacters:240,
     memoryGroupMentionedRecallCharacters:240,
@@ -293,6 +298,7 @@ test('3.3.1 TextDispatcher 常规群召回自动排除【群聊现场】【群�
     },
     signal:new AbortController().signal,now,
   });
+  dispatcher.boundary.recentGroupMessages=()=>[histEv];
   await dispatcher.tick();
   assert.equal(capturedExclude.length,1);
   const excl=capturedExclude[0];
@@ -406,4 +412,99 @@ test('3.3.3 TextDispatcher + MemoryCoordinator 信任群端到端：主人在场
   const friendWork=ledger.db.prepare('SELECT input_text FROM event_work WHERE event_id=?').get(groupFriendMsg.eventId);
   assert.ok(friendWork?.input_text,'群友 @ 回合也应正常处理');
   assert.doesNotMatch(friendWork.input_text,/【主人刚在私聊\/桌宠提过】/u,'群友发言回合绝对 0 注入主人近期桥接');
+});
+
+test('跨会话模式和两项预算分别继承单聊、通配和全局值',t=>{
+  const perChat={'*':{mode:'off',messages:1},owner:{chars:70}};
+  const {ledger,dispatcher}=fixture(t,{crossTalk:{perChat},boundary:{canRead:()=>true}});
+  const owner=event('now',{chatId:'owner',chatType:'private'});
+  ledger.receive(['a','b','c'].map(id=>event(id,{text:id.repeat(90)})));
+  assert.equal(dispatcher.groupCrossTalk(owner),null);
+  perChat['*'].mode='private-sees-groups';
+  assert.deepEqual(dispatcher.groupCrossTalk(owner).lines.map(line=>line.split('：').at(-1)),['c'.repeat(69)+'…']);
+  perChat.owner={messages:2};
+  perChat['*'].chars=40;
+  assert.deepEqual(dispatcher.groupCrossTalk(owner).lines.map(line=>line.split('：').at(-1)),['c'.repeat(39)+'…','b'.repeat(39)+'…']);
+});
+
+test('无记忆边界时仍剔除群历史中已取消和已撤回的来源',t=>{
+  const {ledger,dispatcher}=fixture(t,{memoryEnabled:false});
+  ledger.receive(['visible','cancelled','revoked'].map(id=>event(id,{text:id})));
+  ledger.db.exec("UPDATE inbox SET state='cancelled' WHERE event_id='wxdb:cancelled'");
+  ledger.db.prepare('INSERT INTO wechat_revocations VALUES (?,?,?,?)').run('wxdb:revoked','hash','account','epoch');
+  const sourceIds=new Set();
+  const history=dispatcher.groupHistory('123@chatroom',{turns:1,sourceIds});
+  assert.match(history,/visible/);
+  assert.deepEqual([...sourceIds],['wxdb:visible']);
+});
+
+test('识图等待期间撤回的图片不进正文和来源，包括关闭记忆时',async t=>{
+  for(const via of ['boundary','ledger','cancelled']){
+    let revoked=false;
+    const image=event(via,{kind:'image',text:'[图片]',media:{path:'fixture.jpg'}});
+    const {ledger,dispatcher}=fixture(t,{
+      memoryEnabled:via==='boundary',boundary:via==='boundary'?{sourceRevoked:()=>revoked}:null,
+      vision:{async augment(){
+        await Promise.resolve();
+        if(via==='boundary')revoked=true;
+        if(via==='ledger')ledger.db.prepare('INSERT INTO wechat_revocations VALUES (?,?,?,?)').run(image.eventId,'hash','account','epoch');
+        if(via==='cancelled')ledger.db.prepare("UPDATE inbox SET state='cancelled' WHERE event_id=?").run(image.eventId);
+        return {text:'已撤回的图片'};
+      }},
+    });
+    ledger.receive([image]);
+    const sourceIds=new Set();
+    assert.equal(await dispatcher.turnText(image,'原文',{sourceIds}),'原文');
+    assert.equal(sourceIds.size,0);
+  }
+});
+
+test('跨会话须有边界，取消和撤回即使未同步到策略也不能读',t=>{
+  const {ledger,dispatcher}=fixture(t);
+  const other=id=>event(id,{chatId:'456@chatroom',text:id});
+  ledger.receive(['cancelled','revoked','visible'].map(other));
+  assert.equal(dispatcher.groupCrossTalk(event('now')),null);
+  ledger.db.exec("UPDATE inbox SET state='cancelled' WHERE event_id='wxdb:cancelled'");
+  ledger.db.prepare('INSERT INTO wechat_revocations VALUES (?,?,?,?)').run('wxdb:revoked','hash','account','epoch');
+  dispatcher.boundary={canRead:()=>true};
+  const ids=new Set();
+  assert.equal(dispatcher.groupCrossTalk(event('now'),ids).lines.length,1);
+  assert.deepEqual([...ids],['wxdb:visible']);
+});
+
+test('锚点和回溯识图过滤取消、撤回及观察队列中失效的图片，只追踪已描述来源',async t=>{
+  const current=event('a'.repeat(64));
+  const image=(id,anchor=false)=>event(id,{kind:'image',mentionedSelf:false,text:'[图片]',media:{path:'x.jpg'},
+    ...(anchor?{groupTrigger:'context',groupAnchorId:current.eventId}:{})});
+  const seen=[], ids=new Set();
+  const {ledger,dispatcher}=fixture(t,{groupChat:{enabled:true,continuous:true},
+    boundary:{recentGroupImages:()=>[image('stale'),image('observed')],sourceRevoked:id=>id==='wxdb:stale'},
+    vision:{settings:{maxPerTurn:8},augment:async img=>{seen.push(img.eventId);return img.eventId.endsWith('empty')?null:{text:'猫'};}}});
+  ledger.receive([image('cancelled',true),image('gone',true),image('gone2'),image('ok',true),image('empty'),current]);
+  ledger.db.exec("UPDATE inbox SET state='cancelled' WHERE event_id='wxdb:cancelled'");
+  for(const id of ['gone','gone2'])ledger.db.prepare('INSERT INTO wechat_revocations VALUES (?,?,?,?)').run('wxdb:'+id,id,'account','epoch');
+  await dispatcher.turnText(current,'看图',{sourceIds:ids});
+  assert.deepEqual(seen.sort(),['wxdb:empty','wxdb:observed','wxdb:ok']);
+  assert.deepEqual([...ids].sort(),['wxdb:observed','wxdb:ok']);
+});
+
+test('识图来源随回合入账，撤回图片立即阻止回复并使会话待修复',async t=>{
+  const revoked=new Set(), submitted=[];
+  const sessions={createInWorkspace:async()=>'image-session',final:async()=>({status:'absent'}),
+    submit:async({text})=>submitted.push(text)};
+  const {ledger,dispatcher}=fixture(t,{regularGroupSessions:sessions,vision:{augment:async()=>({text:'一只猫'})}});
+  const policy={revision:'1',sourceIsRevoked:id=>revoked.has(id),resolveWechat:e=>e,authorizeSameConversationSource:()=>true};
+  const boundary=new WechatMemoryBoundary({ledger,accountId:'account',generation:'epoch',policy});
+  dispatcher.boundary=boundary;
+  const current=event('c'.repeat(64),{sourceCursor:'{"shard":"test","localId":1}'});
+  const image=event('d'.repeat(64),{kind:'image',text:'[图片]',mentionedSelf:false,groupTrigger:'context',
+    groupAnchorId:current.eventId,media:{path:'cat.jpg'}});
+  ledger.receive([image,current]);
+  ledger.db.prepare("UPDATE inbox SET state='ignored' WHERE event_id=?").run(image.eventId);
+  await dispatcher.tick();
+  assert.match(submitted[0],/一只猫/);
+  assert.equal(boundary.canReply(current.eventId),true);
+  revoked.add(image.eventId);
+  assert.equal(boundary.canReply(current.eventId),false);
+  assert.equal(boundary.sessionCurrent('image-session'),false);
 });

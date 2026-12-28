@@ -31,8 +31,9 @@ export function validateMaterials(value) {
   for (const key of ['botName', 'ownerTitle']) {
     const text = style[key];
     if (text === undefined) continue;
-    if (typeof text !== 'string' || /[\x00-\x1f]/u.test(text) || [...text.trim()].length > 20 ||
-        (key === 'botName' && !text.trim())) throw new Error(`人设字段 ${key} 无效`);
+    if (key === 'botName' && (typeof text !== 'string' || !text.trim())) throw new Error('机器人名字（botName）不能为空（最多 20 字）');
+    if (typeof text !== 'string' || /[\x00-\x1f]/u.test(text) || [...text.trim()].length > 20)
+      throw new Error(key === 'botName' ? '机器人名字（botName）无效（最多 20 字，不含控制字符）' : '对主人称呼（ownerTitle）无效（最多 20 字，不含控制字符）');
   }
   bounded(JSON.stringify(style),8000);
   return {core,tone:bounded(tone,12000),style:structuredClone(style),

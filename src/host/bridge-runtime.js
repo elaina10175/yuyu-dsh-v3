@@ -21,7 +21,7 @@ import {createMemoryAdmin} from '../core/memory-admin.js';
 import {WechatMemoryBoundary,readWechatSource} from '../adapters/wechat/memory-boundary.js';
 import {MemoryEpisodes} from '../memory/episodes.js';
 import {LOADED_BUILD,diskBuild,transportFingerprint} from './build.js';
-import {loadVision,readLegacyVisionKey} from './vision.js';
+import {DEFAULT_VISION_BASE_URL,loadVision,originOf,readLegacyVisionKey} from './vision.js';
 export {loadVision};
 import {createWakeJudge} from '../harness/wake-judge.js';
 import {GroupObserver,normalizeGroupObserver} from '../harness/group-observer.js';
@@ -98,12 +98,15 @@ export async function loadWakeJudge(config,visionConfig,ctx=null){
   const enabled=judge.mode==='rules+model';
   if(!enabled)return null;
   const llmRunner=ctx?.get?.('llm')?(req=>streamDshText(ctx,req)):null;
-  const apiKey=llmRunner?'':await readLegacyVisionKey(visionConfig);
+  const baseUrl=judge.baseUrl??DEFAULT_VISION_BASE_URL;
+  const origin=originOf(baseUrl);
+  const apiKey=!llmRunner&&origin&&origin===originOf(visionConfig?.baseUrl||DEFAULT_VISION_BASE_URL)
+    ?await readLegacyVisionKey(visionConfig):'';
   return createWakeJudge({
     provider:judge.provider??'',
     apiKey,
     model:judge.model??'qwen3.8-flash',
-    baseUrl:judge.baseUrl??'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    baseUrl,
     timeoutMs:judge.timeoutMs??8000,
     maxChars:judge.maxChars??80,
     llmRunner,

@@ -1,5 +1,5 @@
   // ---------------------------------------------------------------- 分区 4：手帐（3D 翻页日记本 + 成长与高光语感）
-  const SelfGrowth=({enabled})=>{
+  const SelfGrowth=({enabled,data})=>{
     const [itemsRaw,setItems]=React.useState([]),[error,setError]=React.useState(''),[busy,setBusy]=React.useState(false);
     const [highlightResult,setHighlights]=React.useState(null);
     const [showArchived,setShowArchived]=React.useState(false);
@@ -38,7 +38,8 @@
       catch(value){if(active.current&&gen===genRef.current)setError(value.message);}
       finally{if(active.current&&gen===genRef.current)setBusy(false);}
     };
-    if(!enabled)return h(Card,{title:'羽羽自己的成长',icon:'feather'},
+    const bn=botNameOf(data);
+    if(!enabled)return h(Card,{title:`${bn}自己的成长`,icon:'feather'},
       h('p',{className:'yuyu-muted',style:{margin:0}},'个性成长未启用'));
     const kinds={interest:'兴趣与圈子',taste:'审美与偏好',opinion:'看法',boundary:'小脾气与底线',temperament:'性情',style:'说话风格（已停用注入）'};
     const stages={candidate:'正在萌芽',stable:'已经形成',dormant:'近来淡下来了',superseded:'曾经的倾向',archived:'已停用','needs-review':'来源待核对'};
@@ -66,14 +67,14 @@
         ...(item.evidence??[]).map(source=>h('div',{key:source.id,style:{marginTop:6,paddingTop:6,borderTop:'1px solid var(--yuyu-stroke)'}},
           h('div',{className:'yuyu-muted'},fmtTime(source.at)),
           h('div',{style:{fontSize:12.5,margin:'2px 0'}},h('strong',null,'对方说：'),source.input),
-          h('div',{style:{fontSize:12.5,color:'var(--yuyu-plum)'}},h('strong',null,'羽羽说：'),source.reply)))));
+          h('div',{style:{fontSize:12.5,color:'var(--yuyu-plum)'}},h('strong',null,`${bn}说：`),source.reply)))));
 
     return h(React.Fragment,null,
       h(Card,{title:'高光语感样本',icon:'sparkle',
         right:h('div',{className:'yuyu-row'},
           h(Tag,{tone:'info'},`已启用 ${approved} / ${limit}`),
           h('button',{className:'yuyu-btn','data-size':'sm',disabled:Boolean(busy),onClick:()=>load()},h(Icon,{name:'refresh',size:13}),'刷新'))},
-        h('p',{className:'yuyu-muted',style:{margin:'0 0 10px'}},'你亲自挑选的自然回复范例（最多启用 5 条），用来校准羽羽的语感与节奏。'),
+        h('p',{className:'yuyu-muted',style:{margin:'0 0 10px'}},`你亲自挑选的自然回复范例（最多启用 5 条），用来校准${bn}的语感与节奏。`),
         error?h('div',{className:'yuyu-warn yuyu-banner',role:'alert'},h(Icon,{name:'alert',size:15}),error):null,
         highlights.length
           ?h('div',null,...highlights.map(item=>h('div',{key:item.id,className:'yuyu-highlight-item'},
@@ -88,7 +89,7 @@
               item.context_hint?h('p',{className:'yuyu-muted',style:{margin:'5px 0 0'}},item.context_hint):null,
               item.reply_text?h('p',{className:'yuyu-highlight-quote'},item.reply_text):null)))
           :h('p',{className:'yuyu-muted',style:{margin:0}},'暂无高光样本。')),
-      h(Card,{title:'羽羽自己的成长',icon:'feather',
+      h(Card,{title:`${bn}自己的成长`,icon:'feather',
         right:h('div',{className:'yuyu-row'},
           archivedItems.length>0?h('button',{type:'button',className:'yuyu-btn','data-size':'sm',onClick:()=>setShowArchived(v=>!v)},
             showArchived?`隐藏已停用（${archivedItems.length}）`:`显示已停用（${archivedItems.length}）`):null,
@@ -202,7 +203,7 @@
     const countText=stats?(stats.stages??[]).map(row=>(stageText[row.stage]??row.stage)+' '+row.count+' 条').join(' · '):'成长记事还没有开启。';
 
     return h('div',null,
-      h(SelfGrowth,{enabled:data?.memoryEnabled===true&&data?.growthEnabled===true}),
+      h(SelfGrowth,{enabled:data?.memoryEnabled===true&&data?.growthEnabled===true,data}),
       h(Card,{title:'她形成了什么',icon:'growth',
         right:chats.length>0?h('select',{className:'yuyu-input',value:chat,onChange:e=>{setEditing('');setDraft('');setItems(null);setPageMeta(null);setChat(e.target.value);},'aria-label':'筛选聊天'},
           h('option',{value:''},'全部已授权聊天'),
@@ -560,7 +561,8 @@
         if(!res.ok||value?.ok===false)throw new Error(value?.error||'上传图片失败');
         setAssetsState(value);
         try{window?.dispatchEvent?.(new CustomEvent('yuyu-panel-assets-updated',{detail:value}));}catch{}
-        setNotice(`已替换「${slot}」图片，立即生效（无需重启 DSH）。`);
+        const slotLabel=PANEL_ASSET_GROUPS.flatMap(g=>g.slots).find(s=>s[0]===slot)?.[2]??slot;
+        setNotice(`已替换「${slotLabel}」图片，立即生效（无需重启 DSH）。`);
         await onRefresh?.();
       }catch(e){
         setErr(e?.message||'上传图片失败');
@@ -570,12 +572,16 @@
     };
 
     const resetAsset=async slot=>{
+      if(!slot&&typeof window!=='undefined'&&typeof window.confirm==='function'){
+        if(!window.confirm(`确定要将全部 ${customCount} 张自定义立绘/插画恢复为内置默认图片吗？（此操作不可撤销）`))return;
+      }
       setBusySlot(slot||'__all__');setErr('');setNotice('');
       try{
         const res=await call('panelAssets',{values:slot?{op:'reset',slot}:{op:'resetAll'}});
         setAssetsState(res);
         try{window?.dispatchEvent?.(new CustomEvent('yuyu-panel-assets-updated',{detail:res}));}catch{}
-        setNotice(slot?`已恢复「${slot}」为默认图片。`:'已全部恢复为默认图片。');
+        const slotLabel=slot?(PANEL_ASSET_GROUPS.flatMap(g=>g.slots).find(s=>s[0]===slot)?.[2]??slot):'';
+        setNotice(slot?`已恢复「${slotLabel}」为默认图片。`:'已全部恢复为默认图片。');
         await onRefresh?.();
       }catch(e){
         setErr(e?.message||'恢复默认图片失败');
@@ -1074,13 +1080,14 @@
   const JournalHub=({data,defaultSub='diary',onOpenGallery,onRefresh})=>{
     const [subRaw,setSub]=React.useState(defaultSub);
     const sub=subRaw==='growth'?'growth':(subRaw==='persona'?'persona':'diary');
+    const bn=botNameOf(data);
     return h('div',{className:'yuyu-pane'},
       h(SubTabs,{
-        ariaLabel:'羽羽子分区',
+        ariaLabel:`${bn}子分区`,
         active:sub,
         onChange:setSub,
         items:[
-          ['diary','羽羽的日记本','diary'],
+          ['diary',`${bn}的日记本`,'diary'],
           ['growth','成长与高光语感','growth'],
           ['persona','人设与快照','feather'],
         ],

@@ -162,6 +162,13 @@ test('主人看群维持为显式单向规则，未核验及私密资料不能�
   assert.equal(policy.authorizeMemoryRead(owner,row),false);
   const recent = {...fromGroup,eventId:'wxdb:recent',text:'群里聊过蓝鲸'};
   assert.equal(policy.authorizeSource(owner,recent),true);
+  const defaults = new MemoryPolicy({store, identity, crossTalk:{}, memorySharing:{ownerUnified:false}});
+  assert.equal(defaults.authorizeSource(owner,recent),true);
+  const scopes = defaults.describeMemorySharingScopes({accountId:'bot', peers:[{chatId:'owner',chatType:'private',isMaster:true}]});
+  assert.match(scopes.items.find(item=>item.kind==='owner-private').longTerm,/跨会话群事实/);
+  for (const text of ['保\u200b 密信息','Bearer abcdefgh1234','sk-fixturevalue']) {
+    assert.equal(policy.authorizeSource(owner,{...recent,text}),false);
+  }
   assert.equal(policy.authorizeSource(owner,{...recent,eventId:fromGroup.eventId}),false);
   assert.equal(policy.authorizeSource(owner,{...fromGroup,text:'保密：蓝鲸'}),false);
   assert.equal(policy.authorizeSource(owner,fromGroup),false);

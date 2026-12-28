@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createServer,request} from 'node:http';
-import {mkdtempSync,rmSync,readFileSync,writeFileSync} from 'node:fs';
+import {mkdirSync,readdirSync,mkdtempSync,rmSync,readFileSync,writeFileSync} from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
@@ -54,10 +54,10 @@ test('面板能只重置一个聊天，缺参数或非法类型被拒绝',async 
  assert.equal((await post({action:'resetChat',values:{chatType:'all',chatId:'x'}})).status,400);
  assert.equal((await post({action:'resetChat'})).status,400);
  assert.deepEqual(calls,[]);
- const result=await post({action:'resetChat',values:{chatType:'group',chatId:'57455715849@chatroom'}});
+ const result=await post({action:'resetChat',values:{chatType:'group',chatId:'10000000002@chatroom'}});
  assert.equal(result.status,200);
- assert.deepEqual(await result.json(),{chatType:'group',chatId:'57455715849@chatroom',unbound:1,archived:1});
- assert.deepEqual(calls,[{chatType:'group',chatId:'57455715849@chatroom'}]);
+ assert.deepEqual(await result.json(),{chatType:'group',chatId:'10000000002@chatroom',unbound:1,archived:1});
+ assert.deepEqual(calls,[{chatType:'group',chatId:'10000000002@chatroom'}]);
 });
 test('管理端 HTTP：chatModel 参数校验严格并转发规范化默认模型',async t=>{
  const {post,calls}=await httpFixture(t);
@@ -98,7 +98,14 @@ test('暂停后四库备份可读，保留撤销日志，损坏或缺失核心�
   const result=await backupPausedRuntime(root,path.join(root,'snapshot'));assert.equal(result.saved,true);
   const manifest=JSON.parse(readFileSync(path.join(result.folder,'manifest.json'),'utf8'));assert.equal(manifest.files.length,4);
   const restored=new DatabaseSync(path.join(result.folder,'memory.sqlite'),{readOnly:true});assert.equal(restored.prepare('SELECT value FROM proof').get().value,'fixture');restored.close();
+  rmSync(path.join(root,'transport.sqlite'));
+  mkdirSync(path.join(root,'persona'));
+  writeFileSync(path.join(root,'persona','voice.md'),'fixture');
+  const local=await backupPausedRuntime(root,path.join(root,'local'),root,path.join(root,'persona'));
+  assert.deepEqual(JSON.parse(readFileSync(path.join(local.folder,'manifest.json'))).files,['host.sqlite','memory.sqlite','revocations.sqlite','persona']);
+  assert.equal(readFileSync(path.join(local.folder,'persona','voice.md'),'utf8'),'fixture');
   writeFileSync(path.join(root,'revocations.sqlite'),'corrupt');await assert.rejects(backupPausedRuntime(root,path.join(root,'bad')));
+  assert.ok(!readdirSync(root).some(name=>name.startsWith('bad')));
   await assert.rejects(backupPausedRuntime(path.join(root,'missing'),path.join(root,'none')));
  }finally{rmSync(root,{recursive:true,force:true});}
 });

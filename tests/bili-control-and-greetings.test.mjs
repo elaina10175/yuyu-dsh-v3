@@ -574,6 +574,7 @@ test('P0: yuyu_bili_control 严格阻断混合输入、跨步同轮主动+用户
   const fx = agentFixture();
   const ownerScope = fx.agent('fixture-owner', true);
   const directEvents = [{ type: 'turn/start', data: { turn: 't-direct' } }, { type: 'user/message', data: { source: { kind: 'user' } } }];
+  directEvents.push({ type: 'user/message', data: { source: { kind: 'cua-inputs-released' } } });
   ownerScope.agent.session.ownEvents = () => directEvents;
   await ownerScope.step([{ source: { kind: 'user' }, text: '查一下 B 站状态' }]);
   const tool = ownerScope.tools.get('yuyu_bili_control');

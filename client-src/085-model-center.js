@@ -206,19 +206,23 @@
             maxPerTurn:Number(vDraft.maxPerTurn),
             cacheMinutes:Number(vDraft.cacheMinutes),
             timeoutMs:Number(vDraft.timeoutMs),
-            ...(vKeyInput.trim()?{apiKey:vKeyInput.trim()}:{}),
+            ...(vDraft.authMode!=='dsh-provider'&&vKeyInput.trim()?{apiKey:vKeyInput.trim()}:{}),
           };
-          await runOp('saveVision',payload,r=>`已保存识图配置${r?.restarted?'（已热重启微信连接）':''}。`);
+          await runOp('saveVision',payload,r=>`已保存识图配置${r?.restarted?'（已热重启微信连接）':''}${!vDraft.enabled?'（注意：当前尚未打开上方「启用识图」开关，打开后即可生效）':''}。`);
         }},
           h('div',{className:'yuyu-setting-list'},
-            h(SwitchRow,{checked:vDraft.enabled,onChange:v=>setVDraft({...vDraft,enabled:v}),label:'启用识图（自动理解对方发来的图片、表情包与长截图；已接入微信时将同步开启图片采集）'})),
+            h(SwitchRow,{checked:vDraft.enabled,onChange:v=>{setVTestRes(null);setVDraft({...vDraft,enabled:v});},label:'启用识图（自动理解对方发来的图片、表情包与长截图；已接入微信时将同步开启图片采集）'})),
           h('div',{className:'yuyu-row',style:{marginTop:8,flexWrap:'wrap',gap:10}},
             h('label',{className:'yuyu-num-field',style:{flex:'1 1 200px'}},
               h('span',null,'凭据方式'),
               h('select',{className:'yuyu-input',value:vDraft.authMode,onChange:e=>{
                 const nextMode=e.target.value;
-                const nextModel=nextMode==='dsh-provider'&&!vDraft.provider?'auto':(nextMode!=='dsh-provider'&&vDraft.model==='auto'?'qwen-vl-max-latest':vDraft.model);
-                setVDraft({...vDraft,authMode:nextMode,model:nextModel});
+                setVTestRes(null);
+                setVKeyInput('');
+                const hasDshEntry=nextMode==='dsh-provider'&&vDraft.provider&&dshProviders.some(p=>p.id===vDraft.provider&&p.models?.some(m=>m.id===vDraft.model));
+                const nextProvider=nextMode==='dsh-provider'?(hasDshEntry?vDraft.provider:''):'';
+                const nextModel=nextMode==='dsh-provider'?(hasDshEntry?vDraft.model:'auto'):(vDraft.model==='auto'?'qwen-vl-max-latest':vDraft.model);
+                setVDraft({...vDraft,authMode:nextMode,provider:nextProvider,model:nextModel});
               }},
                 h('option',{value:'dsh-provider'},'复用 DSH 已配置多模态模型（免填 Key）'),
                 h('option',{value:'local-key'},'独立 OpenAI 兼容接口（本机 0600 密钥）'),
@@ -230,19 +234,21 @@
                     value:routeKey(vDraft.provider,vDraft.model||'auto'),
                     onChange:e=>{
                       const r=parseRouteKey(e.target.value);
+                      setVTestRes(null);
                       setVDraft({...vDraft,provider:r.provider,model:r.model});
                     }},
-                    ...renderModelOptions(routeKey(vDraft.provider,vDraft.model||'auto'),'跟随 DSH 默认多模态模型',{markVision:true})))
+                    ...renderModelOptions(routeKey(vDraft.provider,vDraft.model||'auto'),'跟随 DSH 默认模型（需支持识图）',{markVision:true})))
               :h('label',{className:'yuyu-num-field',style:{flex:'1 1 200px'}},
                   h('span',null,'识图模型名'),
                   h('input',{className:'yuyu-input',value:vDraft.model,placeholder:'如 qwen-vl-max-latest / gpt-4o-mini',
-                    onChange:e=>setVDraft({...vDraft,model:e.target.value}),maxLength:120}))),
+                    onChange:e=>{setVTestRes(null);setVDraft({...vDraft,model:e.target.value});},maxLength:120}))),
           vDraft.authMode!=='dsh-provider'?h('div',{className:'yuyu-row',style:{marginTop:8,flexWrap:'wrap',gap:10}},
             h('label',{className:'yuyu-num-field',style:{flex:'2 1 260px'}},
               h('span',null,'接口地址 (Base URL)'),
               h('input',{className:'yuyu-input',value:vDraft.baseUrl,placeholder:'https://dashscope.aliyuncs.com/compatible-mode/v1',
                 onChange:e=>{
                   const nextUrl=e.target.value;
+                  setVTestRes(null);
                   if(originOfUrl(nextUrl)!==originOfUrl(vDraft.baseUrl))setVKeyInput('');
                   setVDraft({...vDraft,baseUrl:nextUrl});
                 },maxLength:300})),
@@ -251,8 +257,10 @@
               h('input',{className:'yuyu-input',type:'password',autoComplete:'off',value:vKeyInput,
                 placeholder:(originOfUrl(vDraft.baseUrl)&&originOfUrl(visionSlot?.baseUrl)&&originOfUrl(vDraft.baseUrl)!==originOfUrl(visionSlot?.baseUrl))
                   ?'接口地址已变更，请填写新供应商 API Key'
-                  :(visionSlot?.keyConfigured?`已保存 ${visionSlot.keyHint||'••••'}（留空不改）`:'粘贴 API Key（仅存本机 0600 文件）'),
-                onChange:e=>setVKeyInput(e.target.value),maxLength:256}))):null,
+                  :(vDraft.authMode==='file'
+                    ?'填写新 Key 保存后将自动切换为本机 0600 专属密钥'
+                    :(visionSlot?.keyConfigured?`已保存 ${visionSlot.keyHint||'••••'}（留空不改）`:'粘贴 API Key（仅存本机 0600 文件）')),
+                onChange:e=>{setVTestRes(null);setVKeyInput(e.target.value);},maxLength:256}))):null,
           h('div',{className:'yuyu-num-grid',style:{marginTop:8}},
             h(NumField,{label:'每回合最多',min:1,max:10,value:vDraft.maxPerTurn,onChange:v=>setVDraft({...vDraft,maxPerTurn:v}),unit:'张'}),
             h(NumField,{label:'缓存',min:0,max:1440,value:vDraft.cacheMinutes,onChange:v=>setVDraft({...vDraft,cacheMinutes:v}),unit:'分钟'}),
@@ -260,7 +268,7 @@
           vTestRes?h('div',{className:vTestRes.ok?'yuyu-banner':'yuyu-alert yuyu-banner',role:'status',style:{marginTop:8,marginBottom:0,background:vTestRes.ok?'rgba(56,142,108,0.1)':undefined}},
             h(Icon,{name:vTestRes.ok?'check':'alert',size:14}),
             h('span',null,vTestRes.ok
-              ?`识图连通正常（${vTestRes.ms??0} ms）：${vTestRes.text||'已收到描述'}`
+              ?`识图连通正常（${vTestRes.ms??0} ms）：${vTestRes.text||'已收到描述'}${!vDraft.enabled?'（尚未打开上方「启用识图」开关，打开并保存后才会在聊天中生效）':''}`
               :`识图测试未通过（${vTestRes.ms??0} ms）：${visionError(vTestRes.error)||vTestRes.error||'未知错误'}`)):null,
           h('div',{className:'yuyu-form-footer',style:{marginTop:10}},
             h('button',{className:'yuyu-btn','data-primary':true,type:'submit',disabled:!!busyOp},
@@ -269,7 +277,7 @@
               enabled:true,authMode:vDraft.authMode,
               provider:vDraft.authMode==='dsh-provider'?vDraft.provider:'',
               model:vDraft.model.trim(),baseUrl:vDraft.baseUrl.trim(),
-              ...(vKeyInput.trim()?{apiKey:vKeyInput.trim()}:{}),
+              ...(vDraft.authMode!=='dsh-provider'&&vKeyInput.trim()?{apiKey:vKeyInput.trim()}:{}),
             })},h(Icon,{name:'activity',size:14}),busyOp==='testVision'?'测试中…':'测试连通'),
             vDraft.authMode==='local-key'&&visionSlot?.keyConfigured
               ?h('button',{className:'yuyu-btn','data-tone':'danger',type:'button',disabled:!!busyOp,
@@ -287,9 +295,10 @@
             const parsed=parseRouteKey(batchRoute);
             const payload=parsed.model==='auto'||!parsed.provider
               ?{mode:'auto'}:{mode:'custom',provider:parsed.provider,model:parsed.model};
+            const bgTitles=Object.fromEntries(bgMeta.map(([k,lbl])=>[k,lbl]));
             void runOp('applyBackgroundAll',payload,r=>{
-              const okList=(r?.applied??[]).join('、')||'无';
-              const skipList=(r?.skipped??[]).map(s=>`${s.task}(${s.reason})`).join('、');
+              const okList=(r?.applied??[]).map(k=>bgTitles[k]??k).join('、')||'无';
+              const skipList=(r?.skipped??[]).map(s=>`${bgTitles[s.task]??s.task}（${s.reason}）`).join('、');
               return `已批量套用到：${okList}${skipList?`；已跳过：${skipList}`:''}。`;
             });
           }},h(Icon,{name:'sparkle',size:13}),busyOp==='applyBackgroundAll'?'套用中…':'一键套用到全部 4 项')),

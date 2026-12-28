@@ -1,3 +1,4 @@
+import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
@@ -47,21 +48,24 @@ async function loadKeys(file) {
   return validKeys(text);
 }
 
-function bindings({ selectedPeers = [], selectedGroups = [], ownerChatId, ownerName }) {
+function bindings({ selectedPeers = [], selectedGroups = [], ownerChatId, ownerName }, existing = null) {
   if (!Array.isArray(selectedPeers) || !Array.isArray(selectedGroups)) throw Error('请提供聊天列表');
   const owner = ownerChatId ? field(ownerChatId, '主人 ID') : null;
+  const prevPeers = new Map((existing?.peers ?? []).filter(p => p?.chatId).map(p => [p.chatId, p]));
+  const prevGroups = new Map((existing?.groups ?? []).filter(g => g?.chatId).map(g => [g.chatId, g]));
   function chat(item, chatType) {
     if (typeof item === 'string') item = { chatId: item };
     const chatId = field(item?.chatId, '聊天 ID');
-    const displayName = field(item.name ?? item.displayName ?? (chatId === owner ? ownerName : null) ?? chatId, '聊天名');
-    const base = { chatId, displayName, chatType, focusPolicy: 'background-only' };
+    const prev = (chatType === 'group' ? prevGroups : prevPeers).get(chatId);
+    const displayName = field(item.name ?? item.displayName ?? (chatId === owner ? ownerName : null) ?? prev?.displayName ?? chatId, '聊天名');
+    const base = { chatId, displayName, chatType, focusPolicy: item.focusPolicy ?? prev?.focusPolicy ?? 'background-only' };
     if (chatType === 'group') {
       if (item.isMaster) throw Error('群聊不能设为主人');
-      return { ...base, groupMode: 'regular' };
+      return { ...base, groupMode: item.groupMode ?? prev?.groupMode ?? 'regular' };
     }
     if (chatId.endsWith('@chatroom')) throw Error('私聊 ID 无效');
     if (item.isMaster !== undefined && typeof item.isMaster !== 'boolean') throw Error('主人标记无效');
-    return { ...base, alias: field(item.alias ?? displayName, '别名'), isMaster: chatId === owner || item.isMaster === true };
+    return { ...base, alias: field(item.alias ?? prev?.alias ?? displayName, '别名'), isMaster: chatId === owner || item.isMaster === true };
   }
   const peers = selectedPeers.map(p => chat(p, 'private'));
   if (owner && !peers.some(p => p.chatId === owner)) peers.unshift(chat(owner, 'private'));
@@ -77,20 +81,36 @@ export function createWechatWizard(options) {
   const save = options.saveConfig ?? (config => writeFileDurableAtomic(configFile, JSON.stringify(config, null, 2), { ownerOnly: true }));
 
   async function assertNoOtherBoundAccount(targetAccountId) {
-    const current = getConfig();
-    if (current && targetAccountId && current.accountId !== targetAccountId && await isFile(path.join(home, 'runtime', 'transport.sqlite'))) {
-      throw Error('本地传输队列已绑定其他账号，请使用独立的 DSH 配置目录');
+    const file = path.join(home, 'runtime', 'transport.sqlite');
+    const config = getConfig();
+    let bound;
+    if (await stat(file).catch(error => { if (error.code !== 'ENOENT') throw error; })) {
+      const db = new DatabaseSync(file, { readOnly: true });
+      try {
+        bound = db.prepare(`SELECT (SELECT value FROM meta WHERE key='account') AS accountId,
+          (SELECT value FROM meta WHERE key='generation') AS generation`).get();
+        if (!bound.accountId || !bound.generation) throw Error('无法确认本地传输队列绑定的账号或代次');
+      } finally { db.close(); }
     }
+    for (const id of [config?.accountId, bound?.accountId]) {
+      if (!id) continue;
+      if (!targetAccountId) throw Error('本地传输队列已绑定账号，请提供账号 ID');
+      if (id !== targetAccountId) throw Error('本地传输队列已绑定其他账号，请使用独立的 DSH 配置目录');
+    }
+    if (bound && config?.generation && config.generation !== bound.generation) {
+      throw Error('配置与本地传输队列绑定的代次不匹配');
+    }
+    return bound?.generation;
   }
 
   async function applyConfig(values) {
-    const chats = bindings(values);
     const source = account(values);
     const current = getConfig();
     const same = current?.accountId === source.accountId;
-    await assertNoOtherBoundAccount(source.accountId);
+    const chats = bindings(values, same ? current : null);
+    const generation = await assertNoOtherBoundAccount(source.accountId);
     if (values.startNow !== undefined && typeof values.startNow !== 'boolean') throw Error('启动选项无效');
-    const pythonPath = pythonCommand(await driver.select(values.pythonPath, values.startNow !== false));
+    const pythonPath = pythonCommand(await driver.select(values.pythonPath, values.startNow !== false, { preferManaged: true }));
     let inheritedVision;
     if (!same && !current?.vision) {
       try {
@@ -103,7 +123,7 @@ export function createWechatWizard(options) {
     const config = validateBridgeConfig({
       memoryBackend: 'native', memoryEnabled: true, mediaEnabled: inheritedVision?.enabled === true,
       ...(same ? current : { vision: inheritedVision, lowPower: await readLowPowerConfig(path.join(home, 'low-power.config.json')) }),
-      version: 1, mode: 'test-private', generation: same ? current.generation : randomUUID(),
+      version: 1, mode: 'test-private', generation: same ? current.generation : generation ?? randomUUID(),
       ...source, pythonPath, keysFile: localPath(values.keysFile ?? keysFile),
       ...chats, testGroup: undefined, discovery: false, paused: values.startNow === false,
     });
@@ -147,7 +167,7 @@ export function createWechatWizard(options) {
         return {
           ok: true, pythons, pythonPath: selected?.pythonPath ?? null, driver: selected ?? { installed: false },
           installJob: driver.snapshot(), hasKeys: await isFile(keysFile), keysFile,
-          hasConfig: await isFile(configFile), bridgeState: bridgeState(),
+          hasConfig: await isFile(configFile), boundAccountId: getConfig()?.accountId ?? null, bridgeState: bridgeState(),
         };
       }
       case 'installDriver': return driver.start(values, upload);
@@ -197,7 +217,7 @@ export function createWechatWizard(options) {
         }
       }
       case 'importKeys': {
-        if (values.accountId !== undefined) await assertNoOtherBoundAccount(field(values.accountId, '账号 ID'));
+        await assertNoOtherBoundAccount(values.accountId === undefined ? undefined : field(values.accountId, '账号 ID'));
         if ((values.sourcePath != null) === (values.keysJson != null)) throw Error('请选择密钥文件或粘贴 JSON');
         const keys = values.sourcePath != null ? await loadKeys(localPath(values.sourcePath)) : validKeys(values.keysJson);
         await writeFileDurableAtomic(keysFile, JSON.stringify(keys), { mode: 0o600, ownerOnly: true });

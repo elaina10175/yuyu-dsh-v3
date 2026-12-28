@@ -3,7 +3,8 @@ import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import {createVision,sniffMime,validateVisionConfig} from '../src/host/vision.js';
+import {loadWakeJudge} from '../src/host/bridge-runtime.js';
+import {createVision,readLegacyVisionKey,sniffMime,validateVisionConfig} from '../src/host/vision.js';
 
 const PNG=Buffer.concat([Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]),Buffer.alloc(64,1)]);
 const JPEG=Buffer.concat([Buffer.from([0xff,0xd8,0xff]),Buffer.alloc(64,1)]);
@@ -14,6 +15,18 @@ function tempImage(bytes,name='a.png'){
 }
 const reply=text=>({status:200,ok:true,json:async()=>({choices:[{message:{content:text}}]})});
 const settings={enabled:true,apiKey:'k'.repeat(8),baseUrl:'http://127.0.0.1:1/v1',model:'qwen-vl-max-latest',compactChars:120};
+
+test('旧密钥文件校验默认来源，唤醒模型只复用同源识图密钥',async t=>{
+  const {root,file}=tempImage(JSON.stringify({origin:'https://vision.example',apiKey:'fixture'}),'secret.json');
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  assert.equal(await readLegacyVisionKey({apiKeyFile:file}),'');
+  const vision={apiKeyFile:file,baseUrl:'https://vision.example/v1'};
+  const enabled=async(baseUrl,config=vision)=>(await loadWakeJudge({groupChat:{wakeJudge:{mode:'rules+model',baseUrl}}},config)).settings.enabled;
+  assert.equal(await enabled('https://vision.example/v2'),true);
+  assert.equal(await enabled('https://vision.example:444/v1'),false);
+  assert.equal(await enabled(undefined),false);
+  assert.equal(await enabled('https://other.example',{apiKey:'fixture'}),false);
+});
 
 test('文件头优先于扩展名：wxgf/HEVC 不会被当成图片',()=>{
   const wxgf=Buffer.concat([Buffer.from('ftyp','latin1'),Buffer.alloc(16,0)]);

@@ -1,10 +1,11 @@
+import { resolvePersonaIdentity } from './persona-store.js';
 import { workMemory, workArchiveState, workProject } from './work-archive.js';
 
 export const name = 'yuyu-work-agent';
 export const inject = ['commands', 'systemPrompt', 'yuyu'];
 
 const labels = { goal: '任务', outcome: '结果', verification: '验证', decisions: '决定', next: '待办' };
-const instructions = `当前是「羽羽（工作）」。用羽羽的身份和口吻说话。闲聊自然简短，接对方在说的事。做任务按实际需要查证、调用工具、执行和交付，代码、步骤、结果可以充分展开。按当前 DSH 工具和权限完成工作；聊天场景的行文限制只用于闲聊。
+const instructions = ({ botName, ownerTitle }) => `当前是「${botName}（工作）」。用${botName}的身份和口吻说话。${ownerTitle ? `称呼用户为「${ownerTitle}」。` : ''}闲聊自然简短，接对方在说的事。做任务按实际需要查证、调用工具、执行和交付，代码、步骤、结果可以充分展开。按当前 DSH 工具和权限完成工作；聊天场景的行文限制只用于闲聊。
 工作摘要按项目在本机归档。用户可以明确要求记下某个项目结论，也可以要求本轮别记。归档在回复完成后整理，需要查看进度时可用 /yuyu-work-notes。`;
 
 function formatSummaries(items) {
@@ -85,7 +86,7 @@ export function apply(ctx) {
       let persona;
       try { persona = ctx.yuyu.personaSnapshot('work-private'); }
       catch { return '羽羽工作人设暂不可用，请提示用户先完成原生数据迁移或恢复迁移。'; }
-      return `${persona.text}\n\n${instructions}`;
+      return `${persona.text}\n\n${instructions(resolvePersonaIdentity(persona.style))}`;
     },
   });
   const warned = new WeakSet();

@@ -34,7 +34,7 @@ async function keyFromFile(file,baseUrl){
 }
 
 export async function readLegacyVisionKey(config){
-  return config?.apiKey?.trim()||keyFromFile(config?.apiKeyFile);
+  return config?.apiKey?.trim()||keyFromFile(config?.apiKeyFile,config?.baseUrl||DEFAULT_VISION_BASE_URL);
 }
 
 export async function loadVision(config, {ctx,secretFile=ctx?.dshHomePath?.('yuyu-v3','vision.secret.json'),fetchImpl}={}){

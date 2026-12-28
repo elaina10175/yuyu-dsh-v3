@@ -781,6 +781,10 @@
       ['system','诊断与备份','activity'],
     ];
 
+    const hasWechat=data?.hasWechatConfig??Boolean((data?.peers?.length??0)>0||(data?.state&&data.state!=='unconfigured'));
+    const wechatNeedCard=(title,desc)=>h(Card,{title,icon:'wechat',right:h('button',{type:'button',className:'yuyu-btn','data-size':'sm','data-primary':true,onClick:()=>setCat('wechat-wizard')},'前往微信一键接入 →')},
+      h('p',{className:'yuyu-muted',style:{margin:0}},desc||'此设置仅用于微信桥接；完成「微信一键接入」3 步向导后即可配置。不接微信完全不影响 DSH 日常聊天与原生记忆。'));
+
     // 7 个分类面板保持挂载并用 data-active 切换可见性，保护未保存草稿与跨卡 configVersion 冲突校验
     return h('div',{className:'yuyu-pane yuyu-settings-layout'},
       h('nav',{className:'yuyu-settings-rail','aria-label':'设置分类导航'},
@@ -792,32 +796,41 @@
         h('div',{className:'yuyu-set-pane','data-active':cat==='wechat-wizard'?'true':'false'},
           h(WechatWizardPanel,{data,onRefresh:props.onRefresh})),
         h('div',{className:'yuyu-set-pane','data-active':cat==='chat'?'true':'false',id:'yuyu-sec-gate'},
-          h(Card,{title:'群聊接话',icon:'wechat'},gateForm),
-          h(NaturalChatCard,{data,busy:props.busy,onSave:props.onSaveNaturalChat}),
-          h(GroupObserverCard,{data,busy:props.observerBusy,onSave:props.onSaveGroupObserver})),
+          hasWechat
+            ?[h(Card,{key:'gate',title:'群聊接话',icon:'wechat'},gateForm),
+              h(NaturalChatCard,{key:'nat',data,busy:props.busy,onSave:props.onSaveNaturalChat}),
+              h(GroupObserverCard,{key:'obs',data,busy:props.observerBusy,onSave:props.onSaveGroupObserver})]
+            :wechatNeedCard('微信对话与群聊策略','当前尚未接入微信。完成 3 步「微信一键接入」后，可在此细调群聊接话频率、自然节奏与旁观总结。')),
         h('div',{className:'yuyu-set-pane','data-active':cat==='memory'?'true':'false',id:'yuyu-sec-memory'},
-          h(MemorySharingCard,{data,busy:props.busy,onSave:props.onSaveMemorySharing,onInspectSession:props.onInspectSession}),
-          growthCard,
-          rotationForm&&h(Card,{title:'会话轮转',icon:'refresh',right:h(Tag,{tone:rotation?.enabled?'ok':'idle'},rotation?.enabled?'已开启':'未开启')},rotationForm),
-          typeof data?.capabilities?.moodEnabled==='boolean'&&h(Card,{title:'事件心境',icon:'feather'},
-            h(SwitchRow,{checked:data.capabilities.moodEnabled,onChange:v=>{if(!props.busy)void props.onSaveGroupChat({moodEnabled:v});},
-              label:'按真实互动调整语气',disabled:Boolean(props.busy)})),
-          h(Card,{title:'群上下文',icon:'sessions'},groupForm),
-          h(Card,{title:'跨会话',icon:'users'},crossForm)),
+          hasWechat
+            ?[h(MemorySharingCard,{key:'share',data,busy:props.busy,onSave:props.onSaveMemorySharing,onInspectSession:props.onInspectSession}),
+              growthCard,
+              rotationForm&&h(Card,{key:'rot',title:'会话轮转',icon:'refresh',right:h(Tag,{tone:rotation?.enabled?'ok':'idle'},rotation?.enabled?'已开启':'未开启')},rotationForm),
+              typeof data?.capabilities?.moodEnabled==='boolean'&&h(Card,{key:'mood',title:'事件心境',icon:'feather'},
+                h(SwitchRow,{checked:data.capabilities.moodEnabled,onChange:v=>{if(!props.busy)void props.onSaveGroupChat({moodEnabled:v});},
+                  label:'按真实互动调整语气',disabled:Boolean(props.busy)})),
+              h(Card,{key:'grp',title:'群上下文',icon:'sessions'},groupForm),
+              h(Card,{key:'cross',title:'跨会话',icon:'users'},crossForm)]
+            :[wechatNeedCard('微信记忆边界与跨会话上下文','纯 DSH 日常聊天已默认开启原生记忆与词法召回。接入微信后，可在此配置跨群共享范围、群上下文与会话轮转。')]),
         h('div',{className:'yuyu-set-pane','data-active':cat==='hardware'?'true':'false'},
           h('div',{id:'yuyu-sec-low-power'},
             h(LowPowerSettingsCard,{data,busy:props.lowPowerBusy,onLowPowerAction:props.onLowPowerAction,onSaveLowPower:props.onSaveLowPower}))),
         h('div',{className:'yuyu-set-pane','data-active':cat==='media'?'true':'false'},
           h('div',{id:'yuyu-sec-vision'},
-            h(Card,{title:'识图',icon:'eye',right:h('button',{type:'button',className:'yuyu-btn','data-size':'sm',onClick:()=>jumpSection('yuyu-sec-model-center')},'在模型中心配置密钥与连通测试 →')},visionStats,visionForm)),
+            hasWechat
+              ?h(Card,{title:'识图',icon:'eye',right:h('button',{type:'button',className:'yuyu-btn','data-size':'sm',onClick:()=>jumpSection('yuyu-sec-model-center')},'在模型中心配置密钥与连通测试 →')},visionStats,visionForm)
+              :h(Card,{title:'识图模型配置',icon:'eye',right:h('button',{type:'button',className:'yuyu-btn','data-size':'sm','data-primary':true,onClick:()=>jumpSection('yuyu-sec-model-center')},'前往模型中心配置 →')},
+                h('p',{className:'yuyu-muted',style:{margin:0}},'无需接入微信也可在「模型中心」直接配置 DSH 多模态识图模型并测试连通。'))),
           h('div',{id:'yuyu-sec-public-read'},
-            h(PublicReadCard,{capability:'webSearch',data,busy:props.publicReadBusy,onSaveCapability:props.onSaveCapability}))),
+            hasWechat
+              ?h(PublicReadCard,{capability:'webSearch',data,busy:props.publicReadBusy,onSaveCapability:props.onSaveCapability})
+              :wechatNeedCard('微信联网搜索与网页阅读','接入微信后，可在此控制微信聊天中的联网搜索与网页正文阅读权限。'))),
         h('div',{className:'yuyu-set-pane','data-active':cat==='system'?'true':'false',id:'yuyu-sec-system'},
           h('div',{className:'yuyu-grid-2'},
             h(Card,{title:'人设与能力',icon:'core'},h(KV,{items:abilityItems})),
             h(Card,{title:'健康与构建',icon:'activity'},h(KV,{items:healthItems}))),
           h(Card,{title:'备份',icon:'download'},
-            h('p',{className:'yuyu-muted',style:{margin:'0 0 10px'}},'备份会先暂停运行，而且不会自动恢复，需要你手动点「恢复运行」。'),
-            h('button',{className:'yuyu-btn','data-tone':'danger',disabled:!!props.busy,onClick:()=>props.onAction('backup')},h(Icon,{name:'download',size:14}),'暂停并备份'),
+            h('p',{className:'yuyu-muted',style:{margin:'0 0 10px'}},hasWechat?'备份会先暂停微信连接，完成后需手动在「总览」页点击「恢复微信」。':'一键热备原生记忆库、人物手帐、双本日记与人设快照到本地目录（无需微信即可使用）。'),
+            h('button',{className:'yuyu-btn','data-tone':hasWechat?'danger':undefined,'data-primary':!hasWechat,disabled:!!props.busy,onClick:()=>props.onAction('backup')},h(Icon,{name:'download',size:14}),hasWechat?'暂停并备份':'立即本地备份'),
             backupLine))));
   };

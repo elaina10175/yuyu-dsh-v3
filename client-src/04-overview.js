@@ -36,7 +36,7 @@
       if(ownerConflict)return{label:'主人身份冲突，已锁定高权限回复',tone:'err',detail:'检测到多个主人标记或身份冲突，主动触达与高权限记忆读写已降级保护，请前往会话与对齐设置核对。'};
       if(isBlocked)return{label:'运行受阻（部分发送已拦截）',tone:'err',detail:problemText(state)||'微信界面或发送前提未通过安全核对，可点击暂停或查看需要处理提示。'};
       if(failedStart)return{label:`暂不能回（${runtimeStates[state]??'启动或派发异常'}）`,tone:'err',detail:problemText(state)||'微信连接或会话派发异常中断，可点击右侧重试恢复。'};
-      if(unconfigured)return{label:'暂不能回（尚未完成私聊配置）',tone:'idle',detail:'还没有授权可用的微信私聊对象，请先前往设置完成配置。'};
+      if(unconfigured)return{label:'DSH 聊天可用 · 微信未接入（可选）',tone:'ok',detail:'当前可在 DSH 中直接选择「日常聊天」对话并使用原生记忆；尚未完成私聊配置，如需微信自动回复可点击右侧完成 3 步向导。'};
       if(paused||state==='disabled')return{label:'暂不能回（当前已暂停）',tone:'idle',detail:'微信连接处于暂停状态，恢复后会继续接收消息并按会话规则回复。'};
       if(state==='storage-capacity')return{label:'本地传输缓存达到上限（暂缓新采集）',tone:'warn',detail:'本地传输缓存已接近或达到 256 MiB 上限，系统将优先排空待发积压后再恢复采集。'};
       if(state==='queue-capacity')return{label:'入站等待队列达到上限（优先消化积压）',tone:'warn',detail:'待处理队列已满，暂缓接收新消息，待当前积压消化后自动恢复。'};
@@ -99,7 +99,7 @@
       ?h('button',{className:'yuyu-btn','data-primary':true,disabled:!!props.busy,onClick:()=>props.onAction(actionKind)},
           h(Icon,{name:actionKind==='pause'?'pause':'play',size:14}),
           props.busy?(actionKind==='pause'?'正在暂停…':'正在恢复…'):(actionKind==='pause'?'暂停微信':(failedStart?'重试恢复微信':'恢复微信')))
-      :(unconfigured?h('button',{className:'yuyu-btn','data-primary':true,onClick:()=>props.onOpenSettings?.()},h(Icon,{name:'settings',size:14}),'前往配置'):null);
+      :(unconfigured?h('button',{className:'yuyu-btn','data-primary':true,onClick:()=>(props.onOpenWechatWizard||props.onOpenSettings)?.()},h(Icon,{name:'wechat',size:14}),'前往配置'):null);
 
     const readLine=h('p',{className:'yuyu-muted',style:{margin:'10px 0 0'}},
       '运行时状态更新于 ',fmtTime(health?.at??data?.stateSince),
@@ -204,10 +204,10 @@
               h('strong',null,'微信对话'),h('span',null,`${fmtTokens(todayTok?.chat?.totalTokens??0)}（${todayTok?.chat?.calls??0} 次）`)),
             h('span',{className:'yuyu-chip',title:`${fmtExactTokens(todayTok?.background?.totalTokens??0)} tokens`},
               h('strong',null,'后台任务'),h('span',null,`${fmtTokens(todayTok?.background?.totalTokens??0)}（${todayTok?.background?.calls??0} 次）`)),
-            h('span',{className:'yuyu-chip','data-off':!biliAvailable,title:biliAvailable?`${fmtExactTokens(biliTokens)} tokens`:((biliTok?.source==='native'||data?.migration?.memoryBackend==='native')?'今日暂无 B 站扩展记录':'未读取到 SurfCore 今日 B 站记录')},
+            (biliAvailable||hasBiliExt(data))?h('span',{className:'yuyu-chip','data-off':!biliAvailable,title:biliAvailable?`${fmtExactTokens(biliTokens)} tokens`:((biliTok?.source==='native'||data?.migration?.memoryBackend==='native')?'今日暂无 B 站扩展记录':'未读取到 SurfCore 今日 B 站记录')},
               h('strong',null,(biliTok?.source==='native'||data?.migration?.memoryBackend==='native')?'B 站':'B 站（只读）'),h('span',null,biliAvailable
                 ?`${fmtTokens(biliTokens)}${Number(biliTok.cost)>0?` · ¥${Number(biliTok.cost).toFixed(2)}`:''}`
-                :'暂无今日记录'))),
+                :'暂无今日记录')):null),
           h('div',{className:'yuyu-token-bar','aria-label':'今日 Token 构成比例'},
             todayCache>0?h('div',{className:'yuyu-token-seg-cache',style:{width:cachePct+'%'},title:`缓存命中 ${fmtExactTokens(todayCache)}`}):null,
             todayCacheWrite>0?h('div',{className:'yuyu-token-seg-cache-write',style:{width:cacheWritePct+'%'},title:`缓存写入 ${fmtExactTokens(todayCacheWrite)}`}):null,
@@ -269,7 +269,7 @@
             :null,
           traces.length>1?h('details',{key:'more',className:'yuyu-sub-details',style:{marginTop:8}},
             h('summary',null,`查看最近 ${Math.min(traces.length,15)} 条入站处理记录`),
-            h('ul',{className:'yuyu-list',style:{marginTop:6}},...traces.slice(0,8).map(tr=>h('li',{key:tr.id,style:{display:'flex',alignItems:'center',justifyContent:'space-between',gap:8,flexWrap:'wrap'}},
+            h('ul',{className:'yuyu-list',style:{marginTop:6}},...traces.slice(0,15).map((tr,idx)=>h('li',{key:tr.id??idx,style:{display:'flex',alignItems:'center',justifyContent:'space-between',gap:8,flexWrap:'wrap',cursor:'pointer'},onClick:()=>setTraceIdx(idx),title:'点击查看该条 5 阶段处理详情'},
               h('span',null,fmtTime(tr.at),' · ',tr.chatName,' · ',tr.summary),
               h(Tag,{tone:traceBadgeTone[tr.category]??'idle'},traceBadgeText[tr.category]??tr.category))))):null,
         ]);

@@ -12,7 +12,7 @@ from .wechat_pat import PAT_TYPE, decode_pat_row
 
 
 class MessageEvidence:
-    def __init__(self, source, allowed_chats, clock=None, window_ms=20000, group_observer=None, source_observation=None):
+    def __init__(self, source, allowed_chats, clock=None, window_ms=35000, group_observer=None, source_observation=None):
         self.source = source
         # allowed_chats 与 capture 共用同一个 ChatSet；自动发现新增的聊天立刻可取证。
         self.allowed = allowed_chats if hasattr(allowed_chats, "add") else ChatSet(allowed_chats)
@@ -267,7 +267,7 @@ class MessageEvidence:
                             and baseline['at']-2000 <= sent <= baseline['at']+self.window_ms+2000):
                         identity = source_event_id(self.source.account_id, self.source.generation, command['chatId'], shard, row['local_id'])
                         proof = dict(kind='observed-self-message',accountId=self.source.account_id,generation=self.source.generation,
-                                     chatId=command['chatId'],chatType=command['chatType'],text=command['text'],messageId=identity,observedAt=self.clock())
+                                     chatId=command['chatId'],chatType=command['chatType'],text=command['text'],observedText=row['content'],messageId=identity,observedAt=self.clock())
                         matches.append((proof, row, shard, sent))
         if tuple(self.source.shards()) != shards:
             raise SourceUnavailable('shard set changed during evidence scan')

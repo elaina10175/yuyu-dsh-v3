@@ -61,10 +61,10 @@ class FakeSnapshotSource:
 
 class DiscoverTests(unittest.TestCase):
     def test_parse_room_display_names_decodes_protobuf_and_handles_corrupt_bytes(self):
-        raw = _encode_room_ext({"wxid_a": "天蚕土豆", "wxid_b": "  群昵称  B  "})
+        raw = _encode_room_ext({"wxid_a": "群内花名A", "wxid_b": "  群昵称  B  "})
         self.assertEqual(
             _parse_room_display_names(raw),
-            {"wxid_a": "天蚕土豆", "wxid_b": "群昵称 B"},
+            {"wxid_a": "群内花名A", "wxid_b": "群昵称 B"},
         )
         self.assertEqual(_parse_room_display_names(b""), {})
         self.assertEqual(_parse_room_display_names(None), {})
@@ -83,7 +83,7 @@ class DiscoverTests(unittest.TestCase):
                 [
                     ("wxid_self", 0, 999),
                     ("filehelper", 0, 998),
-                    ("57455715849@chatroom", 0, 500),
+                    ("10000000002@chatroom", 0, 500),
                     ("wxid_friend", 0, 400),
                 ],
             )
@@ -97,27 +97,27 @@ class DiscoverTests(unittest.TestCase):
             ccon.executemany(
                 "INSERT INTO contact VALUES (?,?,?,?)",
                 [
-                    (1, "57455715849@chatroom", "测试交流群", ""),
+                    (1, "10000000002@chatroom", "示例测试群", ""),
                     (2, "wxid_friend", "微信昵称", "备注名"),
                     (3, "wxid_room_nick", "全局昵称", "备注名C"),
                     (4, "wxid_nick_only", "只有昵称", ""),
                     (5, "wxid_unnamed", "", ""),
                 ],
             )
-            ext = _encode_room_ext({"wxid_room_nick": "天蚕土豆"})
-            ccon.execute("INSERT INTO chat_room VALUES (1, '57455715849@chatroom', ?)", (ext,))
+            ext = _encode_room_ext({"wxid_room_nick": "群内花名A"})
+            ccon.execute("INSERT INTO chat_room VALUES (1, '10000000002@chatroom', ?)", (ext,))
             ccon.executemany("INSERT INTO chatroom_member VALUES (?,?)", [(1, 3), (1, 2), (1, 4), (1, 5)])
             ccon.commit()
             ccon.close()
 
             chats = discover_chats(FakeSnapshotSource(sess_path, contact_path))
-            self.assertEqual([c["chatId"] for c in chats], ["57455715849@chatroom", "wxid_friend"])
+            self.assertEqual([c["chatId"] for c in chats], ["10000000002@chatroom", "wxid_friend"])
             group = chats[0]
-            self.assertEqual(group["displayName"], "测试交流群")
+            self.assertEqual(group["displayName"], "示例测试群")
             self.assertEqual(
                 group["members"],
                 {
-                    "wxid_room_nick": "天蚕土豆",
+                    "wxid_room_nick": "群内花名A",
                     "wxid_friend": "备注名",
                     "wxid_nick_only": "只有昵称",
                     "wxid_unnamed": "",

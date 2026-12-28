@@ -73,7 +73,7 @@ export function createBiliControl({ getService, isEnabled = () => true, cooldown
     return { ok: true, available: false, enabled, ...(native ? { native: true } : {}), reason: native ? 'bili-unavailable' : 'surfcore-unavailable', scheduler: null };
   }
 
-  async function execute(action, options = {}, { authorize } = {}) {
+  async function execute(action, options = {}, { authorize, localPanel = false } = {}) {
     if (typeof action !== 'string' || !Object.hasOwn(actions, action)) return { ok: false, error: '不支持的 B 站操作' };
     try {
       const invalid = { ok: false, error: 'B 站操作参数无效' };
@@ -91,7 +91,7 @@ export function createBiliControl({ getService, isEnabled = () => true, cooldown
       if (action === 'status') return status();
       return await queue.run(async () => {
         if (authorize && authorize() !== true) return { ok: false, blocked: true, error: unauthorized };
-        if (!isEnabled()) return { ok: false, blocked: true, error: 'B 站主人远程控制未开启' };
+        if (!localPanel && !isEnabled()) return { ok: false, blocked: true, error: 'B 站主人远程控制未开启' };
         const service = serviceForCall();
         if (typeof service?.[action] !== 'function') return { ...unavailableResult };
         const trigger = action === 'wakeNow' || action === 'listenNow';

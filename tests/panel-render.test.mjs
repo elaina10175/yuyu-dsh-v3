@@ -131,7 +131,7 @@ const fixture = {
   stateSince: 1794000000000,
   lastProblem: null,
   memoryEnabled: true,
-  peers: [{ name: '星辰旅人', chatType: 'private' }, { name: '测试群', chatType: 'group' }],
+  peers: [{ name: '示例好友', chatType: 'private' }, { name: '测试群', chatType: 'group' }],
   health: {
     at: 1794000005000, lastReadOkAt: 1794000004000, lastReadOkAgeSec: 4,
     lastReadFailureCode: null, consecutiveReadFailures: 0, readAttempts: 120,
@@ -157,7 +157,7 @@ test('UI-A：面板渲染出六个分区和关键状态文案', () => {
   }
   assert.ok(html.includes('运行中'), '应显示运行状态');
   assert.ok(html.includes('暂停'), '运行中时应给出暂停主操作');
-  assert.ok(html.includes('星辰旅人'), '应列出已启用会话');
+  assert.ok(html.includes('示例好友'), '应列出已启用会话');
   assert.ok(html.includes('测试群'));
 });
 
@@ -297,14 +297,14 @@ test('UI-A：会话页按聊天列出会话，标出不回应的那些并给打�
   const withChats = {
     ...fixture,
     peers: [
-      { chatId: 'wxid_a', name: '星辰旅人', chatType: 'private', focusPolicy: 'foreground-allowed', replying: true, sessionId: 'session-a' },
+      { chatId: 'wxid_a', name: '示例好友', chatType: 'private', focusPolicy: 'foreground-allowed', replying: true, sessionId: 'session-a' },
       { chatId: '123@chatroom', name: '汽修二班交流群', chatType: 'group', focusPolicy: 'background-only', groupMode: 'regular', replying: false, sessionId: null },
     ],
     conversations: [{ session_id: 'session-a', chat_id: 'wxid_a', chat_type: 'private' }],
     dispatcher: { rebinds: [], registry: { enabled: true, total: 2, replying: 1 }, groupChat: { enabled: false, engagedMinutes: 6, freeChatChance: 0, cooldownSec: 0, maxRepliesPerMinute: 3, maxRepliesPerTenMinutes: 8, maxRepliesPerHour: 40, quiet: false } },
   };
   const html = renderPanel(withChats, 'sessions');
-  for (const label of ['全部聊天', '星辰旅人', '汽修二班交流群', '打开会话', '会话待建立', '关闭回应', '打开接话', '自动发现已开启']) {
+  for (const label of ['全部聊天', '示例好友', '汽修二班交流群', '打开会话', '会话待建立', '关闭回应', '打开接话', '自动发现已开启']) {
     assert.ok(html.includes(label), '会话页缺少：' + label);
   }
   assert.ok(html.includes('不回应（只记录）'), '关掉的聊天要明确写不回应而不是「所有消息」');
@@ -2228,7 +2228,7 @@ test('3.7.6 会话页显示绑定模型徽标，设置页始终可见会话轮�
         modelSelection: { provider: 'google', model: 'gemini-3.8-flash', reasoningEffort: 'low' },
       },
       {
-        chatId: '56069324672@chatroom', name: '测试群', chatType: 'group', focusPolicy: 'background-only',
+        chatId: '10000000003@chatroom', name: '测试群', chatType: 'group', focusPolicy: 'background-only',
         groupMode: 'regular', isMaster: false, replying: true, sessionId: 's-group',
         modelSelection: { provider: 'google-free', model: 'gemini-3.5-flash-lite' },
       },
@@ -2647,7 +2647,7 @@ test('3.8.0 首屏问答、四种核心状态、C2 五步脱敏诊断与记忆�
       id: 'trace00000001',
       at: 1794000009000,
       chatType: 'private',
-      chatName: '星辰旅人',
+      chatName: '示例好友',
       category: 'unknown',
       summary: '发送结果未知，请先对照微信聊天确认，严禁重发',
       canResend: false,
@@ -2727,7 +2727,7 @@ test('3.8.0 首屏问答、四种核心状态、C2 五步脱敏诊断与记忆�
     quote: '我平常只喝黑咖啡',
     saidAt: 1794000000000,
     updatedAt: 1794001000000,
-    sourceLabel: '私聊 · 星辰旅人',
+    sourceLabel: '私聊 · 示例好友',
     visibilityLabel: '主人私聊与桌宠可见',
     sourceKindLabel: '聊天原话',
     canCorrect: true,
@@ -2758,7 +2758,7 @@ test('3.8.0 首屏问答、四种核心状态、C2 五步脱敏诊断与记忆�
   await app.find(n => n.type === 'form' && render(n).includes('仅已授权私聊') && render(n).includes('搜索'))[0].props.onSubmit({ preventDefault() {} });
   await app.flush();
   const memText = app.text();
-  assert.ok(memText.includes('私聊 · 星辰旅人') && memText.includes('主人私聊与桌宠可见') && memText.includes('聊天原话') && memText.includes('最近更新'));
+  assert.ok(memText.includes('私聊 · 示例好友') && memText.includes('主人私聊与桌宠可见') && memText.includes('聊天原话') && memText.includes('最近更新'));
 
   await app.find(n => n.type === 'button' && render(n) === '更正')[0].props.onClick();
   await app.flush();
@@ -3120,7 +3120,7 @@ test('v3.10.0 羽羽的人物手帐支持活印象、私聊分层、DeepSeek 模
   ];
   const makeDetail = (uid, locked = false) => ({
     uid, canonicalUid: uid, aliasUids: ['alt-1'], remark: '阿灰', isOwner: true, scopes,
-    person: { uid, nickname: '星辰旅人', displayName: '阿灰', count: 2381, chats: ['private:owner', 'group:100@chatroom'] },
+    person: { uid, nickname: '示例好友', displayName: '阿灰', count: 2381, chats: ['private:owner', 'group:100@chatroom'] },
     dossier: {
       uid, status: 'ready', locked, revision: 2, familiarity: 'owner', familiarityLabel: '主人',
       summary: '嘴硬心软爱半夜打游戏的主人',
@@ -3758,8 +3758,8 @@ test('Phase 3：关闭 B 站扩展自动隐藏顶栏「B 站」并回退扩展�
     nativeBili: {
       ok: true, native: true,
       accounts: {
-        yuyu: { configured: true, mid: '9000000000000001', name: '小鲸鱼测试号', savedAt: '2026-12-25T10:00:00Z' },
-        owner: { configured: false, mid: '', name: '', configMid: '9000000002', configName: '星辰旅人' },
+        yuyu: { configured: true, mid: '3546795374283235', name: '羽羽不爱营业', savedAt: '2026-12-25T10:00:00Z' },
+        owner: { configured: false, mid: '', name: '', configMid: '1850342402', configName: '示例好友' },
       },
       actions: {
         counts: { confirmed: 3, unknown: 1, failed: 0 },
@@ -3767,7 +3767,7 @@ test('Phase 3：关闭 B 站扩展自动隐藏顶栏「B 站」并回退扩展�
       },
     },
   }, 'bili', { subTab: 'overview' });
-  for (const label of ['双身份扫码登录与站内动作账本', '羽羽公开号（发言/互动专用）', '小鲸鱼测试号', '扫码登录羽羽号', '扫码登录主人号',
+  for (const label of ['双身份扫码登录与站内动作账本', '羽羽公开号（发言/互动专用）', '羽羽不爱营业', '扫码登录羽羽号', '扫码登录主人号',
     'actions.sqlite', '向平台核查', '确认已发', '取消动作', 'B 站账号远控（原生扩展）', '原生扩展已连接']) {
     assert.ok(activeHtml.includes(label), 'B 站原生页缺少文案：' + label);
   }

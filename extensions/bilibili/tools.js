@@ -268,7 +268,7 @@ export function createBiliTools({ storage, auth, getEffectiveConfig = null, fetc
     };
   }
 
-  async function fetchCommentInbox({ kinds = ['reply', 'at'], stopBeforeSec = 0, reqSignal } = {}) {
+  async function fetchCommentInbox({ kinds = ['reply', 'at'], stopBeforeSec = 0, replyCursorSec = stopBeforeSec, atCursorSec = stopBeforeSec, reqSignal } = {}) {
     const cred = auth.getYuyuCredentials();
     if (!cred) return { ok: false, skipped: true, reason: 'not-logged-in', items: [] };
     const out = [];
@@ -286,7 +286,8 @@ export function createBiliTools({ storage, auth, getEffectiveConfig = null, fetc
       const items = Array.isArray(res.data?.items) ? res.data.items : [];
       for (const it of items) {
         const t = Number(it.reply_time ?? it.at_time ?? 0);
-        if (stopBeforeSec > 0 && t > 0 && t <= stopBeforeSec) continue;
+        const cursor = kind === 'at' ? atCursorSec : replyCursorSec;
+        if (cursor > 0 && t > 0 && t <= cursor) continue;
         const uri = String(it.item?.uri ?? '');
         const coords = replyCoordinates({
           root: it.item?.root_id,
@@ -311,7 +312,12 @@ export function createBiliTools({ storage, auth, getEffectiveConfig = null, fetc
       }
     }
     const seen = new Set();
-    const deduped = out.filter(x => (x.id && !seen.has(x.id) ? (seen.add(x.id), true) : false));
+    const deduped = out.filter(x => {
+      const key = `${x.kind}:${x.id}`;
+      if (!x.id || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
     return { ok: errors.length < kinds.length, items: deduped, errors };
   }
 

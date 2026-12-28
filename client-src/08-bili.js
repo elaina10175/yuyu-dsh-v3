@@ -285,6 +285,11 @@
           ['peak','peak-hours','peak-offload','peak-window'].includes(result.reason)?'当前是高峰时段':
           ['budget','daily-budget','quota'].includes(result.reason)?'已达到额度':
           result.reason==='budget-unavailable'?'token 预算暂不可用':
+          result.reason==='night-window'?'当前不在夜间巡逻时段（20:00–24:00），如需立即执行请点「强制巡逻」':
+          result.reason==='disabled'?'对应功能开关未开启':
+          result.reason==='paused'||result.reason==='already-paused'?'巡逻当前已处于暂停状态':
+          result.reason==='already-running'?'巡逻已在运行中':
+          result.reason==='not-logged-in'?'尚未扫码登录 B 站公开号':
           result.reason==='busy'?'已有任务在运行':'当前条件不允许执行';
         setMessage(`本次跳过 · ${waits}`);
       }else if(result?.ok){
@@ -294,7 +299,7 @@
       }
     };
     const button=(label,op,values)=>h('button',{key:label,className:'yuyu-btn','data-size':'sm',type:'button',
-      disabled:!!busy||!available||control.enabled===false,onClick:()=>act(op,values)},label);
+      disabled:!!busy||!available,onClick:()=>act(op,values)},label);
     const isNativeControl=Boolean(control?.native||data?.nativeBili||data?.migration?.memoryBackend==='native');
     return h(Card,{title:isNativeControl?'B 站账号远控（原生扩展）':'B 站账号远控（SurfCore）',icon:'bili',right:h(Tag,{tone:available?'ok':'idle'},available?(isNativeControl?'原生扩展已连接':'SurfCore 已连接'):'未就绪')},
       h(KV,{items:[[isNativeControl?'B 站扩展':'SurfCore 连接',available?'已连接':'未就绪'],
@@ -454,31 +459,32 @@
       finally{setBusyOp('');}
     };
 
+    const bn=botNameOf(data);
     return h(Card,{title:'双身份扫码登录与站内动作账本',icon:'shield',
       right:h(Tag,{tone:unknownActions.length?'warn':(yuyu.configured?'ok':'idle')},
-        unknownActions.length?`${unknownActions.length} 条未决动作`:(yuyu.configured?'羽羽已登录':'未登录'))},
-      h('p',{className:'yuyu-muted',style:{margin:'0 0 10px'}},'羽羽公开号与主人只读号严格隔离：主人凭据绝不作为羽羽公开发言备用身份，站内写动作写入 actions.sqlite 防重发。'),
+        unknownActions.length?`${unknownActions.length} 条未决动作`:(yuyu.configured?`${bn}已登录`:'未登录'))},
+      h('p',{className:'yuyu-muted',style:{margin:'0 0 10px'}},`${bn}公开号与主人只读号严格隔离：主人凭据绝不作为${bn}公开发言备用身份，站内写动作写入 actions.sqlite 防重发。`),
       h('div',{className:'yuyu-grid-2'},
         h('div',{className:'yuyu-subcard',style:{marginTop:0}},
-          h('div',{className:'yuyu-subcard-head'},h('span',{className:'yuyu-subcard-title'},'羽羽公开号（发言/互动专用）'),
-            h(Tag,{tone:yuyu.configured?'ok':'idle'},yuyu.configured?'已登录':'未登录')),
+          h('div',{className:'yuyu-subcard-head'},h('span',{className:'yuyu-subcard-title'},`${bn}公开号（发言/互动专用）`),
+            h(Tag,{tone:yuyu.configured?'ok':'idle'},yuyu.configured?'已登录':(yuyu.hasCookie?'待核验':'未登录'))),
           h(KV,{items:[['账号',yuyu.name||yuyu.configName||'未绑定'],['UID',yuyu.mid||yuyu.configMid||'—'],
             yuyu.savedAt?['保存于',fmtTime(yuyu.savedAt)]:null]}),
           h('div',{className:'yuyu-form-footer'},
-            h('button',{className:'yuyu-btn','data-primary':true,'data-size':'sm',type:'button',disabled:!!busyOp,onClick:()=>startQr('yuyu')},'扫码登录羽羽号'),
-            h('button',{className:'yuyu-btn','data-size':'sm',type:'button',disabled:!!busyOp||!yuyu.configured,onClick:()=>verifyAccount('yuyu')},'核验登录态'),
-            h('button',{className:'yuyu-btn','data-size':'sm',type:'button',disabled:!!busyOp||!yuyu.configured,onClick:()=>clearAccount('yuyu')},'清除凭据'))),
+            h('button',{className:'yuyu-btn','data-primary':true,'data-size':'sm',type:'button',disabled:!!busyOp,onClick:()=>startQr('yuyu')},`扫码登录${bn}号`),
+            h('button',{className:'yuyu-btn','data-size':'sm',type:'button',disabled:!!busyOp||!(yuyu.configured||yuyu.hasCookie),onClick:()=>verifyAccount('yuyu')},'核验登录态'),
+            h('button',{className:'yuyu-btn','data-size':'sm',type:'button',disabled:!!busyOp||!(yuyu.configured||yuyu.hasCookie),onClick:()=>clearAccount('yuyu')},'清除凭据'))),
         h('div',{className:'yuyu-subcard',style:{marginTop:0}},
           h('div',{className:'yuyu-subcard-head'},h('span',{className:'yuyu-subcard-title'},'主人账号（仅只读偏好）'),
-            h(Tag,{tone:owner.configured?'ok':'idle'},owner.configured?'已登录':'未登录')),
+            h(Tag,{tone:owner.configured?'ok':'idle'},owner.configured?'已登录':(owner.hasCookie?'待核验':'未登录'))),
           h(KV,{items:[['账号',owner.name||owner.configName||'未绑定'],['UID',owner.mid||owner.configMid||'—'],
             owner.savedAt?['保存于',fmtTime(owner.savedAt)]:null]}),
           h('div',{className:'yuyu-form-footer'},
             h('button',{className:'yuyu-btn','data-size':'sm',type:'button',disabled:!!busyOp,onClick:()=>startQr('owner')},'扫码登录主人号'),
-            h('button',{className:'yuyu-btn','data-size':'sm',type:'button',disabled:!!busyOp||!owner.configured,onClick:()=>verifyAccount('owner')},'核验登录态'),
-            h('button',{className:'yuyu-btn','data-size':'sm',type:'button',disabled:!!busyOp||!owner.configured,onClick:()=>clearAccount('owner')},'清除凭据')))),
+            h('button',{className:'yuyu-btn','data-size':'sm',type:'button',disabled:!!busyOp||!(owner.configured||owner.hasCookie),onClick:()=>verifyAccount('owner')},'核验登录态'),
+            h('button',{className:'yuyu-btn','data-size':'sm',type:'button',disabled:!!busyOp||!(owner.configured||owner.hasCookie),onClick:()=>clearAccount('owner')},'清除凭据')))),
       qr?h('div',{className:'yuyu-subcard',style:{marginTop:12,textAlign:'center'}},
-        h('div',{className:'yuyu-subcard-head'},h('span',{className:'yuyu-subcard-title'},`扫码登录（${qr.target==='owner'?'主人号':'羽羽号'}）`),
+        h('div',{className:'yuyu-subcard-head'},h('span',{className:'yuyu-subcard-title'},`扫码登录（${qr.target==='owner'?'主人号':`${bn}号`}）`),
           h('button',{className:'yuyu-btn','data-size':'sm',type:'button',onClick:cancelQr},'取消')),
         qr.image?h('img',{src:qr.image,alt:'B 站登录二维码',style:{width:180,height:180,borderRadius:8,border:'1px solid var(--yuyu-border)',margin:'8px auto',display:'block'}}):null,
         h('p',{className:'yuyu-muted',role:'status',style:{margin:'6px 0 0'}},qrStatus)):null,

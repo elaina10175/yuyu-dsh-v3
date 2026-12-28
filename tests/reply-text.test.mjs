@@ -27,10 +27,11 @@ test('代理流错误整行删除，不能当成羽羽的正文发出去或写�
   assert.equal(sanitizeMemoryText('羽羽：在呢\n❌ [ACP] stream error: 502\n群友：好'),'羽羽：在呢\n群友：好');
 });
 
-test('裸 system 标签不能当成羽羽的正文发出去，后面的正常回话要保留',()=>{
+test('未闭合 system 丢弃后续正文，记忆清洗保留下一位发言人',()=>{
   assert.equal(sanitizeReplyText('<system>'),'');
+  assert.equal(sanitizeReplyText('正常回复<system role="internal">计划\n细节'),'正常回复');
   assert.equal(sanitizeReplyText('\n\n<system>\n'),'');
-  assert.equal(sanitizeReplyText('<system>\n你问我，我问谁去'),'你问我，我问谁去');
+  assert.equal(sanitizeReplyText('<system>\n你问我，我问谁去'),'');
   assert.equal(sanitizeMemoryText('羽羽：<system>\n群友：在打'),'群友：在打');
 });
 

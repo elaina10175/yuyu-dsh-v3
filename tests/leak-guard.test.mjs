@@ -9,6 +9,14 @@ import { TelemetryTracker } from '../src/host/telemetry.js';
 import { guardOutboundBubbles, guardOutboundText } from '../src/text/leak-guard.js';
 import { filterReplyBubbles } from '../src/harness/reply-guard.js';
 
+test('未闭合系统块与带 Markdown 包裹的注入说明不外发', () => {
+  assert.equal(guardOutboundText('<system id="a">\n内部说明').reason, 'system-block');
+  for (const wrap of ['**', '*', '_', '__', '`']) {
+    const header = wrap + '【别处刚聊到的】（说明）' + wrap;
+    assert.equal(guardOutboundText(header + '\n群里的原文\n\n可以发').text, '可以发');
+  }
+});
+
 test('问号反应不豁免泄漏检查，私聊也不能拿它代答', async t => {
   const mixed = ['？', '？wxid_fixture', '<system>内部说明</system>?', 'yuyu_group_send？'];
   assert.deepEqual(guardOutboundBubbles(mixed).bubbles, ['？']);
@@ -41,6 +49,9 @@ test('blocks private identifiers, filesystem paths, credential forms and interna
 });
 
 test('strips internal prefix lines and standalone blocks while keeping surrounding speech', () => {
+  for (const header of ['【别处刚聊到的】（仅供参考）','【群聊现场】 (背景)']) {
+    assert.equal(guardOutboundText(header + '\n小明（公开组）：明天有会\n\n好的。').text, '好的。');
+  }
   const text = '别急，我在。\n【关于TA】隐私内容\n> 【近期记忆】\n只给模型看的内容\n\n我们慢慢聊。';
   assert.deepEqual(guardOutboundText(text), { blocked: false, stripped: true, text: '别急，我在。\n我们慢慢聊。' });
   const result = guardOutboundBubbles([

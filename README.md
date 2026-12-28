@@ -1,4 +1,4 @@
-# 羽羽 (Yuyu / `yuyu-dsh-v3`) · v5.1.0
+# 羽羽 (Yuyu / `yuyu-dsh-v3`) · v5.1.1
 
 <p align="center">
   <strong>开箱即用、本地优先、零焦点不抢前台的跨端 AI 伴侣 DeepSeek Harness (DSH) 原生插件</strong><br/>
@@ -6,14 +6,18 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-v5.1.0-6d3b54?style=flat-square" />
+  <img alt="Version" src="https://img.shields.io/badge/version-v5.1.1-6d3b54?style=flat-square" />
   <img alt="DSH" src="https://img.shields.io/badge/DSH-0.3.0--rc.5%20%7C%200.4.x-3b6e8c?style=flat-square" />
   <img alt="Node" src="https://img.shields.io/badge/Node.js-%3E%3D24.0-2e7d32?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/offline%20tests-1%2C307%20passed-2e7d32?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/offline%20tests-1%2C336%20passed-2e7d32?style=flat-square" />
   <img alt="License" src="https://img.shields.io/badge/license-MIT-555555?style=flat-square" />
 </p>
 
-> *An out-of-the-box, local-first AI companion plugin for DeepSeek Harness (DSH >= `0.3.0-rc.5`), featuring native SQLite memory with optional multi-provider hybrid vector retrieval, living person dossiers & dual diaries, a Unified Model Center (including zero-API-key DSH multimodal vision), a 3-step no-CLI WeChat setup wizard decoupled from `wechatauto-replica` (Apache-2.0), a fail-closed zero-focus Windows UIA transport compatible with WeChat `4.1.x`–`4.2.2+` Redesign UI that never steals focus or touches user drafts, customizable bot name / owner title / 10-slot sprites, Extension Host v2 (Bilibili, Coopanion Desktop Pet, Slay the Spire template), and human-like multi-bubble pacing — verified by 1,307 automated Node & Python offline tests.*
+> *An out-of-the-box, local-first AI companion plugin for DeepSeek Harness (DSH >= `0.3.0-rc.5`), featuring native SQLite memory with optional multi-provider hybrid vector retrieval, living person dossiers & dual diaries, a Unified Model Center (including zero-API-key DSH multimodal vision), a 3-step no-CLI WeChat setup wizard decoupled from `wechatauto-replica` (Apache-2.0), a fail-closed zero-focus Windows UIA transport compatible with WeChat `4.1.x`–`4.2.2+` Redesign UI that never steals focus or touches user drafts, customizable bot name / owner title / 10-slot sprites, Extension Host v2 (Bilibili, Coopanion Desktop Pet, Slay the Spire template), and human-like multi-bubble pacing — verified by 1,336 automated Node & Python offline tests.*
+
+> **v5.1.1 安全与稳定性全量加固更新**（经两轮跨厂商双路只读对抗复审，0 P0）：
+> 1. **撤回与隐私边界加固**：补齐关闭记忆时跨会话/同群历史撤回过滤与识图前/后撤回拦截；统一 `crossTalk` 缺省策略版本与 `perChat` 逐字段继承、`isSecretText` 凭据过滤、未闭合 `<system>` 与跨会话标题净化，以及关键凭据文件的 Windows `ownerOnly` 独占 ACL 落盘保护；
+> 2. **零焦点、向导与无微信场景体验加固**：修复微信 4.1 编码探测换行留残与伪焦点释放、打字中止按实际已投递前缀清理自有残稿（0 字符绝不清稿）、35s 证据窗口对齐 30s 租约并记录 `observedText`、单会话失效隔离不拖死桥接；修复未启用微信时「本地备份」报错、向导重开自动回填原授权与撤销确认、`startNow=false` 托管 venv 优选、离线单 `.whl` 严守 `--no-index`；全量补齐 DSH `0.4.0` `cua-inputs-released` 白名单、工作模式/人物档案自定义名字联动及 B 站暂停/监听关闭/扫码/核验竞态修复。
 
 > **v5.1.0 重点更新**：
 > 1. **双版本兼容 DeepSeek Harness `0.3.0-rc.5` 与最新 `0.4.0-rc.1`（`>=0.3.0-rc.5 <0.5.0-0`）**：适配 `0.4.0` 多目录工作区（`workspace.path` 兼容兜底）、`yuyu-work` 预设移除已下线的 `workflow-ptc / tool-workflow`、并新增 `cua-inputs-released` 隔离；已通过真实 DSH `0.3.0-rc.5` 与 `0.4.0-rc.1` 双版本无头启动实测验证；
@@ -50,9 +54,9 @@
 
 市面上的微信机器人或 AI 伴侣往往面临四大痛点：**部署繁琐（改代码配数据库）**、**抢鼠标抢焦点毁掉正常办公体验**、**动辄发重发错把思维链和报错发到群里社死**、**只会拼接死板摘要没有“活人感”和隐私边界**。
 
-**羽羽 v5.0.0** 针对这些痛点做了从底层传输到上层记忆与交互的全栈工程重构：
+**羽羽 v5.1.1** 针对这些痛点做了从底层传输到上层记忆与交互的全栈工程重构：
 
-| 对比维度 | 传统脚本 / 模拟点击机器人 | 普通无记忆 AI 套壳 | **羽羽 (`yuyu-dsh-v3`) v5.0.0** |
+| 对比维度 | 传统脚本 / 模拟点击机器人 | 普通无记忆 AI 套壳 | **羽羽 (`yuyu-dsh-v3`) v5.1.1** |
 | :--- | :--- | :--- | :--- |
 | **安装与上手门槛** | 改配置文件、手动装 Python 环境、敲命令找路径 | 仅限网页/单端聊天 | **安装 `.tgz` 即用**：DSH 内置即开即聊；接入微信全程 **3 步可视化点击，零命令行** |
 | **电脑干扰度（核心优势）** | 抢前台窗口、移动鼠标、覆写剪贴板、误按 `Esc` 甚至把你的草稿发出 | 不支持微信桌面端 | **真·零焦点 ZeroFocusUI**：不抢前台、不移鼠标、不发 `Esc`、**绝不误删你在输入框里打到一半的草稿**；打游戏/写代码全程无感后台回消息 |
@@ -62,7 +66,7 @@
 | **识图与挂机成本控制** | 往往不支持识图，或要到处单独买 Key | 全程贵模型硬扛 | **统一模型中心**：识图默认**直连 DSH 多模态模型（免填 API Key）**自动读图/表情包/长截图；4 项后台轻任务支持**一键套用廉价小模型**大幅降本 |
 | **角色外观与个性化** | 写死在代码里的名字与人设 | 改 Prompt 需重启 | **面板免重启实时改机器人名字、改对主人称呼、6 场景隔离试聊、版本回滚 + 10 槽位自定义立绘与插画** |
 | **生态扩展性** | 单一功能改不动 | 封闭不可扩展 | **Extension Host v2**：内置 B 站 / Coopanion 桌宠 / 杀戮尖塔扩展（全部默认关闭零干扰），支持本机 JS 与零代码 JSON 扩展 |
-| **工程可靠性** | 缺少测试，升级易坏数据 | — | **1,307 项全离线自动化测试**（1,071 Node + 236 Python）+ `fsync` 原子落盘防掉电 + 一键隔离沙盒试跑 |
+| **工程可靠性** | 缺少测试，升级易坏数据 | — | **1,336 项全离线自动化测试**（1,095 Node + 241 Python）+ `fsync` 原子落盘防掉电 + 一键隔离沙盒试跑 |
 
 ---
 
@@ -159,7 +163,7 @@
 
 - **内置鲜活初始人设**：默认内置「生活在互联网里的傲娇小鲸鱼」人设，拒绝模板化说教与“总而言之”机器腔，有脾气、有审美偏好、会吐槽也会犯蠢嘴硬。
 - **随时改名 & 改称呼（免重启全站实时生效）**：
-  - 在 **「羽羽 → 人设与快照」** 中可直接自定义 **机器人名字**（默认 `小鲸鱼`）与 **对主人的称呼**（默认 `主人`，留空则自动按微信备注自然称呼）；
+  - 在 **「羽羽 → 人设与快照」** 中可直接自定义 **机器人名字**（默认 `羽羽`）与 **对主人的称呼**（默认 `主人`，留空则自动按微信备注自然称呼）；
   - 保存发布后，**无需重启 DSH**，面板标题、聊天系统提示词、日记/手帐视角与称呼即刻全站同步生效。
 - **版本化人设真源 + 一键回滚 + 6 场景隔离试聊**：
   - 支持直接编辑核心人设、口吻风格与分场景指令，每次发布自动生成版本快照，改崩了随时一键回滚；
@@ -203,13 +207,13 @@
 
 ### 方式 1：安装 GitHub Release 发行包（推荐所有用户）
 
-1. 前往本仓库 [Releases](https://github.com/elaina10175/yuyu-dsh-v3/releases) 下载最新 **`yvyv-dsh-plugin-yuyu-5.1.0.tgz`**。
+1. 前往本仓库 [Releases](https://github.com/elaina10175/yuyu-dsh-v3/releases) 下载最新 **`yvyv-dsh-plugin-yuyu-5.1.1.tgz`**。
 2. **完全退出**正在运行的 DeepSeek Harness Desktop（右键托盘图标彻底退出，确保进程不在后台残留）。
 3. 打开 PowerShell 执行以下命令（将 `C:/path/to/...` 替换为你的实际 `.tgz` 路径）：
 
 ```powershell
 $dsh = Join-Path $env:LOCALAPPDATA "Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd"
-& $dsh plugin --profile desktop install "file:C:/path/to/yvyv-dsh-plugin-yuyu-5.1.0.tgz"
+& $dsh plugin --profile desktop install "file:C:/path/to/yvyv-dsh-plugin-yuyu-5.1.1.tgz"
 ```
 
 4. 重新启动 DeepSeek Harness Desktop：
@@ -229,9 +233,16 @@ $dsh = Join-Path $env:LOCALAPPDATA "Programs\DeepSeek Harness\resources\runtime\
 ### 新手推荐配置顺序
 
 1. **第 1 分钟（即刻可用）**：在 DSH 选择「羽羽（日常聊天）」聊几句，确认对话与记忆正常。
-2. **第 2 分钟（省钱 + 开识图）**：打开面板 **「设置 → 模型中心」** → 识图选择带 `· 支持识图` 的 DSH 模型（如 `DeepSeek-V4.1-Flash · 支持识图`）点一下「测试连通」并保存 → 给 4 项后台轻任务一键套用轻量模型。
+2. **第 2 分钟（省钱 + 开识图）**：打开面板 **「设置 → 模型中心」** → 打开 **「启用识图」** 开关，选择带 `· 支持识图` 的 DSH 模型（如 `DeepSeek-V4.1-Flash · 支持识图`），点「测试连通」通过后保存 → 给 4 项后台轻任务一键套用轻量模型。
 3. **第 3 分钟（可选：接入微信）**：打开 **「设置 → 微信一键接入」**，按 3 步按钮点完即可让她在微信里零焦点回消息。
-4. **随时美化（可选）**：打开 **「羽羽 → 人设与快照」**，改成你喜欢的名字、称呼、性格与专属立绘。
+4. **随时美化（可选）**：打开顶部导航 **「羽羽 → 人设与快照」**，改成你喜欢的名字、称呼、性格与专属立绘。
+
+### 从 `v5.0.x / v5.1.0` 原地升级（无需重跑微信向导）
+
+1. 在面板 **「设置 → 诊断与备份」** 点一次「暂停并备份」（留好本地备份）。
+2. **彻底退出** DeepSeek Harness Desktop（右键托盘退出）。
+3. 覆盖安装新版 `yvyv-dsh-plugin-yuyu-5.1.1.tgz` 并重新启动 DSH。
+4. 原有的记忆库、人物手帐、自定义立绘、`keys.json` 与 `bridge.local.json` 会**原样保留**，无需重新配置微信向导；如升级前曾暂停微信，在总览页点「恢复微信」即可。
 
 ---
 
@@ -349,7 +360,7 @@ flowchart TB
 ├── venv/                      # （可选）微信一键接入向导创建的独立 Python 3.12 虚拟环境
 ├── keys.json                  # （可选，0600 权限）绑定微信账号的本地数据库密钥
 ├── vision.secret.json         # （可选，0600 权限）独立识图接口密钥（绑定 origin）
-├── embedding.secret.json      # （可选，0600 权限）独立向量接口密钥
+├── embedding/config.json      # （可选，0600 专属权限）独立向量模型与密钥配置
 ├── bridge.local.json          # 本机桥接与模型/扩展配置
 ├── low-power.config.json      # 独立低功耗与显示配置（无微信也可生效）
 └── runtime/
@@ -385,8 +396,8 @@ npm run build:client
 python transport/python/run_tests.py
 ```
 
-- ✅ **1,071 / 1,071** Node.js 自动化测试通过（覆盖记忆与撤回、混合召回、人物手帐、双本日记、模型中心、识图探测、微信向导、投递账本、群闸门、正文防泄漏、扩展宿主、面板渲染）；
-- ✅ **236 / 236** Python 传输层单元测试通过（覆盖微信 4.1–4.2.2+ 新旧输入框识别、UIA 塌缩自愈、零焦点 `WM_CHAR` / UTF-16 非 BMP 过滤 / 自残稿清理、数据库快照校验、撤回检测、草稿保护、消息取证与向导脚本）；
+- ✅ **1,095 / 1,095** Node.js 自动化测试通过（覆盖记忆与撤回、混合召回、人物手帐、双本日记、模型中心、识图探测、微信向导、投递账本、群闸门、正文防泄漏、扩展宿主、面板渲染）；
+- ✅ **241 / 241** Python 传输层单元测试通过（覆盖微信 4.1–4.2.2+ 新旧输入框识别、UIA 塌缩自愈、零焦点 `WM_CHAR` / UTF-16 非 BMP 过滤 / 自残稿清理、数据库快照校验、撤回检测、草稿保护、消息取证与向导脚本）；
 - ✅ 发行包扫描 **`BAD_FILES=0`**、隐私脱敏 **`LEAK_COUNT=0`**。
 
 ---
@@ -412,12 +423,12 @@ yuyu-dsh-v3/
 │   ├── bilibili/       # 官方内置 B 站扩展（默认关闭）
 │   ├── coopanion/      # 官方内置 Coopanion 桌宠接入扩展（默认关闭）
 │   └── sts2/           # 官方内置《杀戮尖塔》联动示例扩展模板（默认关闭）
-├── transport/python/   # Python 零焦点 UIA 传输层、向导辅助脚本与 225 项单元测试
-├── persona/            # 默认初始人设（小鲸鱼）、默认 style.json 与分场景指令
+├── transport/python/   # Python 零焦点 UIA 传输层、向导辅助脚本与 241 项单元测试
+├── persona/            # 默认初始人设（默认名字：羽羽）、默认 style.json 与分场景指令
 ├── contracts/          # 跨端协议契约
 ├── migrations/         # 数据库结构分类与迁移定义
 ├── scripts/            # build-client.mjs / launch-dsh-sandbox.ps1 / migrate-from-surfcore.mjs
-├── tests/              # 1,065 项 Node 自动化回归测试与脱敏合成夹具
+├── tests/              # 1,095 项 Node 自动化回归测试与脱敏合成夹具
 ├── bridge.example.json # 脱敏本地桥接配置模板
 ├── LICENSE             # MIT License
 └── THIRD_PARTY_NOTICES.md

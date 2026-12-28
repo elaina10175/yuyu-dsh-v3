@@ -133,8 +133,12 @@ function jsonHandler(service,persona,upload){return async(req,res)=>{
     reply(200,await service.panelAssets.save(req.headers['x-yuyu-asset-slot'],Buffer.concat(chunks)));return;
   }
   if(upload==='wizard'){
-    const fileName=req.headers['x-yuyu-filename'];
-    if(!size||typeof fileName!=='string'||!/^[\w.+-]+\.(whl|zip)$/i.test(fileName))throw Error('请上传 .whl 或 .zip 文件');
+    const rawName=req.headers['x-yuyu-filename'];
+    let fileName=typeof rawName==='string'?rawName:'';
+    try{fileName=decodeURIComponent(fileName);}catch{}
+    const validZip=/\.zip$/i.test(fileName)&&!/[\\/\0\r\n]/.test(fileName);
+    const validWhl=/^[\w.+-]+\.whl$/i.test(fileName);
+    if(!size||(!validZip&&!validWhl))throw Error('请上传 .whl 或 .zip 文件');
     const header=req.headers['x-yuyu-python-path'];
     let pythonPath=typeof header==='string'?header.trim():'';
     try{pythonPath=decodeURIComponent(pythonPath);}catch{}

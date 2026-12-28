@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
 import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -172,13 +173,26 @@ test('绑定队列后，提取前、自动切号后和手动导入均阻止跨�
   });
   const { outputPath } = await wizard({ op: 'importKeys', keysJson: { original: key } });
   await wizard({ op: 'applyConfig', ...account, startNow: false });
+  assert.equal((await wizard({ op: 'status' })).boundAccountId, account.accountId);
+  const other = { op: 'importKeys', accountId: 'other', keysJson: { other: key } };
+  await assert.rejects(wizard(other), /其他账号/);
   await mkdir(path.join(home, 'runtime'), { recursive: true });
-  await writeFile(path.join(home, 'runtime', 'transport.sqlite'), '');
+  const db = new DatabaseSync(path.join(home, 'runtime', 'transport.sqlite'));
+  try {
+    db.exec("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT); INSERT INTO meta VALUES ('account','other'),('generation','old')");
+    const same = { ...other, accountId: account.accountId };
+    await assert.rejects(wizard(same), /其他账号/);
+    db.exec("UPDATE meta SET value='fixture' WHERE key='account'");
+    await assert.rejects(wizard(same), /代次/);
+    const config = JSON.parse(await readFile(path.join(home, 'bridge.local.json'), 'utf8'));
+    db.prepare("UPDATE meta SET value=? WHERE key='generation'").run(config.generation);
+  } finally { db.close(); }
   const before = calls.length;
   const conflict = /本地传输队列已绑定其他账号/;
   await assert.rejects(wizard({ op: 'extractKeys', ...account, accountDirectory: 'other_abcd' }), conflict);
   assert.equal(calls.length, before);
   await assert.rejects(wizard({ op: 'extractKeys', ...account }), conflict);
+  await assert.rejects(wizard({ op: 'importKeys', keysJson: { other: key } }), /账号 ID/);
   await assert.rejects(wizard({ op: 'importKeys', accountId: 'other', keysJson: { other: key } }), conflict);
   assert.deepEqual(JSON.parse(await readFile(outputPath, 'utf8')), { original: key });
 });
@@ -303,7 +317,59 @@ test('全新宿主保存暂停配置后立即同步 configured 和面板版本�
     assert.equal(saved.mediaEnabled, true);
     assert.equal(saved.lowPower.preset, 'gentle');
     assert.equal(after.peers[0].name, 'P');
+    const reapply = selectedPeers => service.wechatWizard({ op: 'applyConfig', ...account, startNow: false, selectedPeers });
+    const replying = () => Object.fromEntries(service.managementSnapshot().peers.map(p => [p.chatId, p.replying]));
+    await reapply(['q']);
+    assert.deepEqual(replying(), { p: false, q: true });
+    await reapply(['p']);
+    assert.deepEqual(replying(), { p: true, q: false });
   } finally {
     for (const stop of stops.reverse()) await stop();
   }
+});
+
+test('配置丢失时根据传输库拒绝切号、复用代次，暂停保存仍首选就绪的托管环境', async t => {
+  const { wizard, home, account, venv } = await fixture(t, (action, args, opts, file) =>
+    action === 'probe' ? { ...probe, installed: file === venv } : undefined);
+  await mkdir(path.join(home, 'runtime'));
+  const db = new DatabaseSync(path.join(home, 'runtime', 'transport.sqlite'));
+  db.exec("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT); INSERT INTO meta VALUES ('account','fixture'),('generation','old-epoch')");
+  db.close();
+  const keys = { op: 'importKeys', keysJson: { db: key } };
+  await assert.rejects(wizard(keys), /账号 ID/);
+  await assert.rejects(wizard({ ...keys, accountId: 'other' }), /其他账号/);
+  await wizard({ ...keys, accountId: account.accountId });
+  const request = { op: 'applyConfig', ...account, startNow: false };
+  await assert.rejects(wizard({ ...request, accountDirectory: 'other_abcd', accountId: 'other' }), /其他账号/);
+  await wizard(request);
+  const saved = async () => JSON.parse(await readFile(path.join(home, 'bridge.local.json'), 'utf8'));
+  assert.equal((await saved()).generation, 'old-epoch');
+  assert.equal((await saved()).pythonPath, account.pythonPath);
+  await mkdir(path.dirname(venv), { recursive: true });
+  await writeFile(venv, '');
+  for (const pythonPath of [account.pythonPath, undefined]) {
+    await wizard({ ...request, pythonPath });
+    assert.equal((await saved()).pythonPath, venv);
+  }
+});
+
+test('暂停保存尊重显式选择的就绪解释器', async t => {
+  const { home, wizard, account, venv } = await fixture(t);
+  await mkdir(path.dirname(venv), { recursive: true });
+  await writeFile(venv, '');
+  assert.equal((await wizard({ op: 'status' })).boundAccountId, null);
+  await wizard({ op: 'importKeys', keysJson: { db: key } });
+  await wizard({ op: 'applyConfig', ...account, startNow: false });
+  const config = JSON.parse(await readFile(path.join(home, 'bridge.local.json'), 'utf8'));
+  assert.equal(config.pythonPath, account.pythonPath);
+});
+
+test('单个 wheel 离线缺依赖不访问镜像', async t => {
+  const f = await fixture(t, action => { if (action === 'pip') throw Error('missing dependency'); });
+  await f.wizard({ op: 'installDriver', mode: 'offline', fileName: wheel }, Buffer.from('fixture'));
+  const job = await f.finish();
+  assert.equal(job.state, 'error');
+  assert.match(job.error, /\.zip.*在线安装/);
+  const pip = f.calls.filter(c => c.args.includes('pip'));
+  assert.ok(pip.length && pip.every(c => c.args.includes('--no-index') && !c.args.includes('--index-url')));
 });

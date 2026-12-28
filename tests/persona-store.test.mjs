@@ -218,7 +218,7 @@ test('原生宿主管理契约、64 KiB 和 409、桌宠实际回环健康检查
   assert.equal((await light('restore',{version:'v1',expectedEditRevision:saved.editRevision})).version,'v3');
   assert.equal(invalidations.mock.callCount(),2);
   assert.equal((await health()).personaRevision,ctx.yuyu.personaSnapshot('desktop-private').revision);
-  assert.deepEqual(ctx.yuyu.managementSnapshot().personaIdentity,{botName:'小鲸鱼',ownerTitle:'主人'});
+  assert.deepEqual(ctx.yuyu.managementSnapshot().personaIdentity,{botName:'羽羽',ownerTitle:'主人'});
   await ext('disable');
   assert.equal(existsSync(discoveryFile),false);
   await assert.rejects(health());

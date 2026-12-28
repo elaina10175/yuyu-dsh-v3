@@ -1,6 +1,5 @@
-import {readFileSync,openSync,writeFileSync,closeSync,fsyncSync,renameSync,unlinkSync,mkdirSync} from 'node:fs';
-import {dirname} from 'node:path';
-import {randomUUID} from 'node:crypto';
+import {readFileSync} from 'node:fs';
+import {writeFileDurableAtomicSync} from '../host/atomic-file.js';
 import {unit} from './index-storage.js';
 import {embedDirect} from './embeddings.js';
 
@@ -59,16 +58,6 @@ function normalize(raw={}){
  if(!['disabled','cloud','local'].includes(result.mode))result.mode='disabled';
  return result;
 }
-function atomic(file,value){
- mkdirSync(dirname(file),{recursive:true});
- const tmp=file+'.'+randomUUID()+'.tmp';
- try{
-  const fd=openSync(tmp,'wx',0o600);
-  try{writeFileSync(fd,JSON.stringify(value,null,2));fsyncSync(fd);}finally{closeSync(fd);}
-  renameSync(tmp,file);
- }finally{try{unlinkSync(tmp);}catch{}}
-}
-
 export class EmbeddingHub {
  constructor({configFile,profileFile,config,transport,fetchImpl}={}){
   this.file=configFile??profileFile;
@@ -140,7 +129,7 @@ export class EmbeddingHub {
   if(next.mode!=='disabled'&&[...Object.values(next.providers),next.local].some(item=>item!==chosen&&item.modelSpace===chosen.modelSpace))
    throw fail('duplicate-space');
   next.configVersion++;
-  if(this.file)atomic(this.file,next);
+  if(this.file)writeFileDurableAtomicSync(this.file,JSON.stringify(next,null,2),{mode:0o600,ownerOnly:true});
   this.config=next;
   return this.publicStatus();
  }

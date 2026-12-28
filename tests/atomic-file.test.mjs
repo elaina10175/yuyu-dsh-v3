@@ -1,9 +1,54 @@
+import { EmbeddingHub } from '../src/memory/embedding-hub.js';
+import childProcess, { execFileSync } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { writeFileDurableAtomic, writeFileDurableAtomicSync } from '../src/host/atomic-file.js';
+
+test('Windows ACL 仅在文件系统不支持时降级，拒绝访问时保留原文件', { skip: process.platform !== 'win32' }, async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'yuyu-acl-'));
+  const file = path.join(dir, 'key');
+  const root = process.env.SystemRoot;
+  const windir = process.env.WINDIR;
+  const originalExecFile = childProcess.execFile;
+  t.after(() => {
+    childProcess.execFile = originalExecFile;
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    if (root) process.env.SystemRoot = root;
+    if (windir) process.env.WINDIR = windir;
+    else delete process.env.WINDIR;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  delete process.env.SystemRoot;
+  process.env.WINDIR = dir;
+  let detail = 'Incorrect function.';
+  function run(exe) {
+    assert.equal(path.dirname(exe), path.join(dir, 'System32'));
+    if (exe.endsWith('whoami.exe')) return 'S-1-5-21-1';
+    throw Object.assign(Error(detail), { code: 1, stderr: file + ': ' + detail });
+  }
+  t.mock.method(childProcess, 'execFileSync', run);
+  childProcess.execFile = (exe, args, options, done) => {
+    try { done(null, { stdout: run(exe) }); } catch (error) { done(error); }
+  };
+  syncBuiltinESMExports();
+  const atomic = await import('../src/host/atomic-file.js?acl-test');
+  const opts = { ownerOnly: true };
+  atomic.writeFileDurableAtomicSync(file, 'sync', opts);
+  assert.equal(readFileSync(file, 'utf8'), 'sync');
+  detail = 'The request is not supported.';
+  await atomic.writeFileDurableAtomic(file, 'async', opts);
+  for (detail of ['Access is denied.', 'Unexpected failure.']) {
+    assert.throws(() => atomic.writeFileDurableAtomicSync(file, 'bad', opts), { message: detail });
+    await assert.rejects(atomic.writeFileDurableAtomic(file, 'bad', opts), { message: detail });
+  }
+  assert.equal(readFileSync(file, 'utf8'), 'async');
+  assert.deepEqual(readdirSync(dir), ['key']);
+});
 
 test('writeFileDurableAtomic creates parent dirs, overwrites cleanly, and leaves zero tmp files', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'yuyu-atomic-async-'));
@@ -45,7 +90,16 @@ test('writeFileDurableAtomicSync writes empty and non-empty payloads and cleans 
     writeFileDurableAtomicSync(file, '');
     assert.equal(readFileSync(file, 'utf8'), '');
 
-    writeFileDurableAtomicSync(file, Buffer.from('{"persona":"羽羽"}', 'utf8'));
+    writeFileDurableAtomicSync(file, Buffer.from('{"persona":"羽羽"}', 'utf8'), { mode: 0o600, ownerOnly: true });
+    if (process.platform === 'win32') {
+      const configFile = path.join(dir, 'embedding.json');
+      new EmbeddingHub({ configFile }).saveConfig({ apiKey: 'fixture' });
+      for (const target of [file, configFile]) {
+        const acl = execFileSync(path.join(process.env.SystemRoot, 'System32', 'icacls.exe'), [target], { encoding: 'utf8' });
+        assert.doesNotMatch(acl, /\(I\)/);
+        assert.equal(acl.match(/\(F\)/g)?.length, 1);
+      }
+    }
     assert.equal(readFileSync(file, 'utf8'), '{"persona":"羽羽"}');
     assert.deepEqual(readdirSync(path.dirname(file)), ['cache.json']);
   } finally {

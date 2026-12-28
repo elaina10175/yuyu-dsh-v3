@@ -484,3 +484,38 @@ test('管理接口维持本机鉴权、4 KiB 上限与字段白名单，向量�
   assert.equal((await post(values)).status,409);
   assert.equal((await admin('snapshot')).slots.embedding.configVersion,saved.configVersion);
 });
+
+test('识图旧文件绑定来源，普通配置换源不继承文件',async t=>{
+  const baseUrl='https://first.invalid/v1';
+  const {file,service}=await fixture(t,{config:{...bridge,vision:{authMode:'file',baseUrl,apiKeyFile:'legacy.json'}}});
+  const apiKeyFile=file('legacy.json');
+  writeFileSync(apiKeyFile,JSON.stringify({origin:'https://first.invalid',apiKey:key}));
+  const legacy={authMode:'file',apiKeyFile,baseUrl};
+  assert.equal((await loadVision(legacy)).settings.keyConfigured,true);
+  assert.equal((await loadVision({...legacy,baseUrl:'https://other.invalid'})).settings.keyConfigured,false);
+  await service.configure({vision:{baseUrl:'https://first.invalid/v2'}});
+  assert.equal(read(file('bridge.local.json')).vision.apiKeyFile,'legacy.json');
+  await service.configure({vision:{baseUrl:'https://other.invalid'}});
+  assert.equal(read(file('bridge.local.json')).vision.apiKeyFile,undefined);
+});
+
+test('模型中心用新密钥替换旧文件认证，移除文件引用',async t=>{
+  const {file,admin}=await fixture(t,{config:{...bridge,vision:{authMode:'file',apiKeyFile:'legacy.json'}}});
+  await admin('saveVision',{apiKey:'replacement'});
+  assert.equal(read(file('bridge.local.json')).vision.apiKeyFile,undefined);
+  assert.equal(read(file('bridge.local.json')).vision.authMode,'local-key');
+  assert.equal(read(file('vision.secret.json')).apiKey,'replacement');
+});
+
+test('允许推理时仍检查图片输入能力，不强行关闭推理',async()=>{
+  const {streamDshText}=await import('../src/host/dsh-models.js');
+  const inputModalities=['text'], requests=[];
+  const llm={resolveModelInfo:async()=>({inputModalities,reasoning:{efforts:[{id:'off'}]}}),
+    async *stream(req){requests.push(req);yield {type:'text-delta',text:'ok'};yield {type:'finish',reason:{kind:'stop'}};}};
+  const run=()=>streamDshText({get:k=>k==='llm'?llm:null},{...defaults,image:{type:'image'},disableReasoning:false});
+  assert.equal((await run()).error,'image-unsupported');
+  assert.equal(requests.length,0);
+  inputModalities.push('image');
+  assert.equal((await run()).ok,true);
+  assert.equal(requests[0].reasoningEffort,undefined);
+});

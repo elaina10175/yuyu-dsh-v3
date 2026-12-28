@@ -180,7 +180,7 @@ class _ScreenReader:
     管理：第一次发送时打开，`atexit` / `shutdown()` 还原。
 
     注意：看门狗用 `os._exit()` 强杀进程时 atexit 不会跑，标志会留在开着的状态。
-    下次启动时 `_restore()` 会把它关掉，所以最多残留到下一次启动。
+    原值只保存在本进程中，重启后无法还原上次启动前的值。
     """
 
     _lock = threading.Lock()
@@ -266,7 +266,6 @@ def _gate_pulse(hwnd, expected_pid=None):
         return False
 
     access = 0x0400 | 0x0010 | 0x0020 | 0x0008   # QI | VM_READ | VM_WRITE | VM_OP
-    kernel32 = ctypes.windll.kernel32
     handle = None
     try:
         pid = G._pid_from_hwnd(hwnd)
@@ -286,10 +285,15 @@ def _gate_pulse(hwnd, expected_pid=None):
         cands = _GATE_RVAS[key]
         if not cands:
             return False
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         handle = kernel32.OpenProcess(access, False, pid)
         if not handle:
             return False
         for rva in cands:
+            if not 0 <= int(rva) < int(size):
+                continue
             addr = int(base) + int(rva)
             cur = G._read_process_byte(handle, addr)
             if cur not in (0, 1):
@@ -336,7 +340,7 @@ def _tree_ok(info, want_edit=False):
     return True
 
 
-def _ensure_tree(hwnd, log=None, unhide=True, want_edit=False):
+def _ensure_tree(hwnd, log=None, unhide=True, want_edit=False, *, expected_pid=None):
     """保证控件树是物化的，返回一次 `read_ui()` 结果。
 
     顺序（每一步都不碰前台）：
@@ -375,7 +379,7 @@ def _ensure_tree(hwnd, log=None, unhide=True, want_edit=False):
         log("后台通道：控件树已物化（SPI），%d 个节点" % len(info["nodes"]))
         return info
 
-    if _gate_pulse(hwnd):
+    if _gate_pulse(hwnd, expected_pid=expected_pid):
         # 写完之后 Qt 需要一点时间重建控件树；最多等 3 秒
         for _ in range(6):
             time.sleep(0.5)
@@ -459,6 +463,8 @@ class WeChatSender:
         if check_continue and check_continue():
             return False
         self._post(WM_SETFOCUS, 0, 0)
+        self.focus_sent = True
+        self.posted_units = 0
         time.sleep(0.10)
         index = next_check = 0
         while index < len(units):
@@ -470,10 +476,12 @@ class WeChatSender:
             unit = units[index]
             self._post(WM_CHAR, unit, 1)
             index += 1
+            self.posted_units = index
             # 代理对连续投递，批次复核也不能插到两个码元之间。
             if 0xD800 <= unit <= 0xDBFF and index < len(units) and 0xDC00 <= units[index] <= 0xDFFF:
                 self._post(WM_CHAR, units[index], 1)
                 index += 1
+                self.posted_units = index
             time.sleep(char_gap)
         return True
 
@@ -488,7 +496,7 @@ class WeChatSender:
                 return False, []
             return self.type_units(units, char_gap, check_continue=check_continue), []
         payload, skipped = encode_gbk(text, strip_unencodable)
-        if payload is None:
+        if not payload:
             return False, skipped
         return self.type_bytes(payload, char_gap, check_continue=check_continue), skipped
 
@@ -626,17 +634,17 @@ def _same_input(hwnd, initial, current, *, clearing=False):
     return _same_input_reason(hwnd, initial, current, clearing=clearing) is None
 
 
-def _clear_input(hwnd, initial, expected, log=None):
+def _clear_input(hwnd, initial, expected, log=None, *, expected_pid=None):
     """只清原控件中仍属于本次输入的正文。禁止对当前焦点全选删除。"""
     try:
         pattern = initial["edit"].GetValuePattern()
-        current = _read_ui_live(hwnd, log=log)
+        current = _read_ui_live(hwnd, log=log, expected_pid=expected_pid)
         if not _same_input(hwnd, initial, current, clearing=True) or current["value"] != expected:
             return None
         if current.get("ctrl") is not None and pattern.Value != expected:
             return None
         pattern.SetValue("")
-        after = _read_ui_live(hwnd, log=log)
+        after = _read_ui_live(hwnd, log=log, expected_pid=expected_pid)
         if _same_input(hwnd, initial, after, clearing=True):
             return after["value"]
     except Exception:
@@ -644,21 +652,23 @@ def _clear_input(hwnd, initial, expected, log=None):
     return None
 
 
-def probe_char_mode(hwnd, sample="羽", log=None, *, initial=None):
+def probe_char_mode(hwnd, sample="羽", log=None, *, initial=None, expected_pid=None):
     """只有写入正确且能清空同一会话的探针，才确认编码。"""
     log = log or _noop
     sender = WeChatSender(hwnd)
+    attempted = False
     try:
-        initial = initial or read_ui(hwnd)
+        initial = initial or _read_ui_live(hwnd, log=log, expected_pid=expected_pid)
         if not _is_blank(initial.get("value")):
             return None
         for mode in ("utf16", "gbk"):
-            ready = _read_ui_live(hwnd, log=log)
+            ready = _read_ui_live(hwnd, log=log, expected_pid=expected_pid)
             if not _same_input(hwnd, initial, ready) or not _is_blank(ready["value"]):
                 return None
+            attempted = True
             sender.type_text(sample, char_gap=0.05, mode=mode)
             time.sleep(0.45)
-            current = _read_ui_live(hwnd, log=log)
+            current = _read_ui_live(hwnd, log=log, expected_pid=expected_pid)
             if not _same_input(hwnd, initial, current):
                 return None
             value = current["value"]
@@ -669,15 +679,23 @@ def probe_char_mode(hwnd, sample="羽", log=None, *, initial=None):
                     low = bytes(unit & 255 for unit in encode_utf16(sample))
                     signatures = {low.decode("gbk", "replace"), low.decode("latin1"),
                                   sample.encode("utf-16-le").decode("gbk", "replace")}
-                    if value in signatures and _is_blank(_clear_input(hwnd, initial, value, log=log)):
+                    if value.rstrip("\r\n") in signatures and _is_blank(_clear_input(hwnd, initial, value, log=log, expected_pid=expected_pid)):
                         continue
                 return None
-            if _is_blank(_clear_input(hwnd, initial, value, log=log)):
+            if _is_blank(_clear_input(hwnd, initial, value, log=log, expected_pid=expected_pid)):
                 log("后台通道：实测打字编码 = %s" % mode)
                 return mode
             return None
     except Exception as e:
         log("后台通道：打字编码探测失败 %s" % type(e).__name__)
+    finally:
+        if attempted:
+            try:
+                current = _read_ui_live(hwnd, log=log, expected_pid=expected_pid)
+                if _same_input(hwnd, initial, current, clearing=True):
+                    sender.end_input()
+            except Exception:
+                pass
     return None
 
 
@@ -693,13 +711,13 @@ def _window_pid(hwnd, initial):
         return 0
 
 
-def detect_char_mode_cached(hwnd, log=None, *, initial=None):
+def detect_char_mode_cached(hwnd, log=None, *, initial=None, expected_pid=None):
     """按窗口缓存实测结果。回读失败时由发送方使缓存失效。"""
     global _MODE_CONFIRMED
     pid = _window_pid(hwnd, initial)
     if pid > 0 and _MODE_CONFIRMED and _MODE_CONFIRMED[0] == (hwnd, pid):
         return _MODE_CONFIRMED[1]
-    mode = probe_char_mode(hwnd, log=log, initial=initial) if initial else probe_char_mode(hwnd, log=log)
+    mode = probe_char_mode(hwnd, log=log, initial=initial, expected_pid=expected_pid)
     if mode and pid > 0:
         _MODE_CONFIRMED = ((hwnd, pid), mode)
     return mode
@@ -717,8 +735,12 @@ def _draft_matches(actual, expected):
 def _is_own_residual(draft, expected):
     if draft is None or _is_blank(draft):
         return False
-    remaining = iter(expected)
-    return all(ch in remaining for ch in draft if not ch.isspace())
+    draft_c, expected_c = "".join(draft.split()), "".join(expected.split())
+    if len(draft_c) < 2:
+        return len(expected_c) == 1 and draft_c == expected_c
+    remaining = iter(expected_c)
+    return expected_c.startswith(draft_c) or (len(draft_c) >= max(2, int(len(expected_c) * 0.6))
+                                              and all(ch in remaining for ch in draft_c))
 
 
 def detect_char_mode(hwnd=0):
@@ -1027,7 +1049,7 @@ def _restore_foreground(hwnd, *, only_if_hwnd=0):
         return False
 
 
-def open_chat(sender, aliases, timeout=6.0, log=None, restore_to=0, *, exact=False):
+def open_chat(sender, aliases, timeout=6.0, log=None, restore_to=0, *, exact=False, expected_pid=None):
     """在会话列表里点开目标会话。返回是否已切过去。
 
     只点列表行、不碰搜索框：4.1.15+ 搜索入口是收起的，展开要额外点一次；
@@ -1094,7 +1116,7 @@ def open_chat(sender, aliases, timeout=6.0, log=None, restore_to=0, *, exact=Fal
         # 这时再补一次物化，别急着判失败。
         if not rematerialized and len(info["nodes"]) < MIN_NODES:
             rematerialized = True
-            _ensure_tree(sender.hwnd, log=log)
+            _ensure_tree(sender.hwnd, log=log, expected_pid=expected_pid)
     log("后台通道：切会话超时（目标 %r，当前 %r）" % (nm, cur))
     return False
 
@@ -1116,6 +1138,8 @@ def _acquire_named_mutex(timeout_ms=20000):
         kernel32.CreateMutexW.restype = wintypes.HANDLE
         kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
         kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        kernel32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         h = kernel32.CreateMutexW(None, False, _MUTEX_NAME)
         if not h:
             return None
@@ -1207,6 +1231,8 @@ def send(text, chat=None, hwnd=0, log=None, char_gap=0.025,
         pass
 
     sender = WeChatSender(hwnd)
+    sender.focus_sent = False
+    sender.posted_units = 0
     prev_fg = 0
     try:
         prev_fg = int(user32.GetForegroundWindow() or 0)
@@ -1214,11 +1240,14 @@ def send(text, chat=None, hwnd=0, log=None, char_gap=0.025,
         prev_fg = 0
     deadline_typing = time.monotonic() + max_typing_seconds if max_typing_seconds is not None else None
     click_started = False
+    residue_left = False
+    typing = False
+    abort_reason = None
     # M3：整段写序列（物化 → open_chat → WM_CHAR → 点发送）进互斥：
     # 同进程模块锁防并发 worker，跨进程命名互斥防 --bg-send CLI 与常驻桥接交错。
     with _WriteGuard():
         try:
-            info = _ensure_tree(hwnd, log=log, unhide=unhide, want_edit=bool(chat))
+            info = _ensure_tree(hwnd, log=log, unhide=unhide, want_edit=bool(chat), expected_pid=expected_pid)
             if len(info["nodes"]) < MIN_NODES:
                 return False, "tree_not_ready"
 
@@ -1229,17 +1258,21 @@ def send(text, chat=None, hwnd=0, log=None, char_gap=0.025,
                     return False, "blocked:target-mismatch"
                 cur_chat = info.get("chat")
                 same, _cur = _chat_is_target(cur_chat, chat, exact=exact_chat)
-                if not same and not allow_switch:
-                    # 游戏/全屏时不许点列表切会话：点击会让微信抢前台。
-                    return False, "need_switch"
+                if not same:
+                    if not allow_switch:
+                        # 游戏/全屏时不许点列表切会话：点击会让微信抢前台。
+                        return False, "need_switch"
+                    if prev_fg == hwnd and info.get("edit") is not None and not _is_blank(info.get("value")):
+                        # 用户正在前台微信的其他聊天框里打字：先避让，绝不把会话从用户手底下切走。
+                        return False, "input_not_empty"
             if chat and allow_switch and not open_chat(sender, chat, log=log,
-                                      restore_to=prev_fg if prev_fg != hwnd else 0, exact=exact_chat):
+                                      restore_to=prev_fg if prev_fg != hwnd else 0, exact=exact_chat, expected_pid=expected_pid):
                 return False, "chat_not_found"
 
             info = read_ui(hwnd)                   # 切过会话要重读（按钮位置会变）
             if info["edit"] is None:
                 # 点完会话后微信会重建一次控件树（实测 150 → 81 再回来），补一次物化
-                info = _ensure_tree(hwnd, log=log, unhide=False)
+                info = _ensure_tree(hwnd, log=log, unhide=False, expected_pid=expected_pid)
             if info["edit"] is None:
                 return False, "no_input_field"
             if info["send_xy"] is None:
@@ -1283,7 +1316,7 @@ def send(text, chat=None, hwnd=0, log=None, char_gap=0.025,
                 return False, "blocked:expired"
             mode = char_mode
             if mode in (None, "", "auto"):
-                mode = detect_char_mode_cached(hwnd, log=log, initial=initial)
+                mode = detect_char_mode_cached(hwnd, log=log, initial=initial, expected_pid=expected_pid)
                 if not mode:
                     return False, "encoding_unverified"
             if mode not in ("gbk", "utf16"):
@@ -1320,8 +1353,6 @@ def send(text, chat=None, hwnd=0, log=None, char_gap=0.025,
                     return False, "blocked:expired"
                 char_gap = max(0.004, min(char_gap, (remaining - 2.5) / max(count, 1)))
 
-            abort_reason = None
-
             def typing_error():
                 if deadline_typing is not None and time.monotonic() >= deadline_typing:
                     return "blocked:expired"
@@ -1341,12 +1372,14 @@ def send(text, chat=None, hwnd=0, log=None, char_gap=0.025,
                 return abort_reason
 
             mark('typingStarted')
+            typing = True
             ok, skipped = sender.type_text(text, char_gap=char_gap,
                                            strip_unencodable=strip_unencodable, mode=mode,
                                            check_continue=check_continue)
             mark('typingFinished')
             if abort_reason:
                 return False, abort_reason
+            typing = False
             if not ok:
                 # 编码就失败了，一个字都没投出去，不算残留
                 return False, "gbk_unsupported"
@@ -1359,32 +1392,35 @@ def send(text, chat=None, hwnd=0, log=None, char_gap=0.025,
             expected = encode_gbk(text)[0].decode("gbk") if skipped else text
             info = checked_input(read_typing_ui(), retry=True)
             if info is None:
-                return False, "chat_mismatch"
+                abort_reason = "chat_mismatch"
+                return False, abort_reason
             draft = info["value"]
             if not _draft_matches(draft, expected):
                 _MODE_CONFIRMED = None
-                if (mode == "gbk" and draft == expected.encode("gbk").decode("latin-1")
+                if (mode == "gbk" and draft.replace("\r\n", "\n").rstrip("\r\n")
+                        == expected.encode("gbk").decode("latin-1").replace("\r\n", "\n").rstrip("\r\n")
                         or mode == "utf16" and _is_own_residual(draft, expected)):
-                    _clear_input(hwnd, initial, draft, log=log)
+                    _clear_input(hwnd, initial, draft, log=log, expected_pid=expected_pid)
                 return False, "draft_mismatch"
             mark('draftVerified')
 
             # 数据库核对期间窗口、草稿和按钮位置都可能改变。
             reason = before_click() if before_click else None
             if reason:
-                if reason != "chat_mismatch":
-                    _clear_input(hwnd, initial, draft, log=log)
+                if reason not in ("chat_mismatch", "window_changed"):
+                    _clear_input(hwnd, initial, draft, log=log, expected_pid=expected_pid)
                 return False, reason
             current = checked_input(read_typing_ui(), retry=True)
             if current is None:
-                return False, "chat_mismatch"
+                abort_reason = "chat_mismatch"
+                return False, abort_reason
             if current["value"] != draft:
                 return False, "draft_mismatch"
             xy = current.get("send_xy")
             reason = authorization_error() if authorization_error else None
             if reason or xy is None:
-                if reason != "chat_mismatch":
-                    _clear_input(hwnd, initial, draft, log=log)
+                if reason not in ("chat_mismatch", "window_changed"):
+                    _clear_input(hwnd, initial, draft, log=log, expected_pid=expected_pid)
                 return False, reason or "no_send_button"
 
             click_started = True
@@ -1408,6 +1444,7 @@ def send(text, chat=None, hwnd=0, log=None, char_gap=0.025,
                     if checked_input(again) is None:
                         return True, "sent_unverified"
                     if again["value"] == draft:
+                        residue_left = True
                         return False, "residue_left"
                     if not _is_blank(again["value"]):
                         return True, "sent_unverified"
@@ -1417,12 +1454,28 @@ def send(text, chat=None, hwnd=0, log=None, char_gap=0.025,
                 if current["value"] != draft:
                     return True, "sent_unverified"
                 time.sleep(0.2)
+            residue_left = True
             return False, "residue_left"
         except UipiDenied:
             return False, "input_dirty" if click_started else "uipi_denied"
         except Exception as e:
             log("后台通道异常：%s" % type(e).__name__)
             return False, "input_dirty" if click_started else "pre_click_error"
+        finally:
+            if (sender.focus_sent and (not click_started or residue_left)
+                    and abort_reason not in ("chat_mismatch", "window_changed")):
+                try:
+                    current = _read_ui_live(hwnd, log=log, expected_pid=expected_pid)
+                    if _same_input(hwnd, initial, current, clearing=True):
+                        if typing and sender.posted_units:
+                            # UTF-16 已过滤非 BMP；GBK 的最后一个字可能只投递了首字节。
+                            typed_text = (text[:sender.posted_units] if mode == "utf16" else
+                                          encode_gbk(text)[0][:sender.posted_units].decode("gbk", "ignore"))
+                            if typed_text and _is_own_residual(current["value"], typed_text):
+                                _clear_input(hwnd, initial, current["value"], log=log, expected_pid=expected_pid)
+                        sender.end_input()
+                except Exception:
+                    pass
 
 
 # ---------------------------------------------------------------- 自检（文档 §11）

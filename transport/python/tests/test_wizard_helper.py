@@ -107,7 +107,7 @@ class WizardTests(unittest.TestCase):
             sess.mkdir(parents=True)
             (sess / "session.db").write_bytes(tag + b"\x00" * 4096)
         out = self.root / "out" / "keys.json"
-        valid_hex = "cd" * 32
+        valid_hex = "cd" * 32 + "ab" * 16
 
         class FakeDB:
             def __init__(self, db_dir, account, keys_file, workdir):
@@ -117,7 +117,7 @@ class WizardTests(unittest.TestCase):
         fake_mod = type("FakeMod", (), {
             "WeChatDB": FakeDB,
             "PAGE_SZ": 4096,
-            "_verify_enc_key": staticmethod(lambda key, page1: page1.startswith(b"LIVE")),
+            "_verify_enc_key": staticmethod(lambda key, page1: key == bytes.fromhex("cd" * 32) and page1.startswith(b"LIVE")),
         })
         with patch.object(helper, "pinned_module", return_value=fake_mod):
             result = helper.run(["--action", "extract-keys", "--db-root", str(db_root),

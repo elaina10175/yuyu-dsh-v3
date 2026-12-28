@@ -218,7 +218,7 @@ def _keys_match_account(module, account_path, parsed):
             if len(page1) < page_sz:
                 continue
             checked = True
-            if verify(bytes.fromhex(parsed[rel]), page1):
+            if verify(bytes.fromhex(parsed[rel])[:32], page1):
                 return True
         except Exception:
             continue
