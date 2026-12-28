@@ -107,6 +107,80 @@ class ImageFetcherTests(unittest.TestCase):
             self.assertEqual(extract.call_count, 2)
             self.assertEqual(seen, [3])
 
+    def test_wechat_422_derives_via_kvcomm_when_legacy_cfg_returns_none(self):
+        import json
+        from types import SimpleNamespace
+        db = SimpleNamespace(account="wxid_422_abcd", wxid="wxid_422", _find_weixin_pids=lambda: [1001])
+        source = SimpleNamespace(account_id="wxid_422", db=db)
+        seen_xor = []
+
+        class V422Engine(FakeEngine):
+            def __init__(self):
+                super().__init__()
+                self._image_key_scan_deadline = None
+                self.derive_deadlines = []
+
+            def _derive_cfg_key(self):
+                self.derive_deadlines.append(self._image_key_scan_deadline)
+                return "fedcba9876543210", 80
+
+            def download_image(self, user, local_id, save_dir, aes_key=None, xor_key=None, tier=None, shard=None):
+                seen_xor.append((aes_key, xor_key))
+                return super().download_image(user, local_id, save_dir, aes_key=aes_key, xor_key=xor_key, tier=tier, shard=shard)
+
+        engine = V422Engine()
+        cache = self.dir / "v422-image-keys.json"
+        fetcher = ImageFetcher(source, self.store, engine=engine, key_cache=cache)
+        with patch("wechatauto.db.extract_master_key_from_cfg", return_value=None):
+            result = fetcher.fetch("chat-a", 12, "image", "message/message_0.db")
+        self.assertTrue(Path(result["path"]).is_file())
+        self.assertEqual(len(engine.derive_deadlines), 1)
+        self.assertIsNotNone(engine.derive_deadlines[0])
+        self.assertIsNone(engine._image_key_scan_deadline)
+        self.assertEqual(seen_xor, [("fedcba9876543210", 80)])
+        persisted = json.loads(cache.read_text(encoding="utf-8"))
+        self.assertEqual(persisted["wxid_422_abcd"], {"key": "fedcba9876543210", "xor": 80})
+
+    def test_wechat_422_fallback_skips_when_db_wxid_mismatches_account(self):
+        from types import SimpleNamespace
+        db = SimpleNamespace(account="wxid_other_1111", wxid="wxid_other", _find_weixin_pids=lambda: [1001])
+        source = SimpleNamespace(account_id="wxid_mine", db=db)
+        called = []
+        engine = FakeEngine()
+        engine._derive_cfg_key = lambda: (called.append(True), ("fedcba9876543210", 80))[1]
+        fetcher = ImageFetcher(source, self.store, engine=engine, key_cache=self.dir / "missing2.json")
+        with patch("wechatauto.db.extract_master_key_from_cfg", return_value=None):
+            self.assertIsNone(fetcher.image_key())
+        self.assertEqual(called, [])
+
+    def test_image_key_reads_dict_format_cache_and_passes_xor_key(self):
+        dict_cache = self.dir / "dict-keys.json"
+        dict_cache.write_text('{"wxid_test": {"key": "abcdef0123456789", "xor": 77}}', encoding="utf-8")
+        seen = []
+
+        class RecordingEngine(FakeEngine):
+            def download_image(self, user, local_id, save_dir, aes_key=None, xor_key=None, tier=None, shard=None):
+                seen.append((aes_key, xor_key))
+                return super().download_image(user, local_id, save_dir, aes_key=aes_key, xor_key=xor_key, tier=tier, shard=shard)
+
+        result = self.fetcher(RecordingEngine(), key_cache=dict_cache).fetch("chat-a", 9, "image", "message/message_0.db")
+        self.assertTrue(Path(result["path"]).is_file())
+        self.assertEqual(seen, [("abcdef0123456789", 77)])
+
+    def test_find_ffmpeg_falls_back_to_imageio_ffmpeg(self):
+        import sys
+        from types import SimpleNamespace
+        from yuyu_transport.media import find_ffmpeg
+        fake_bin = self.dir / "ffmpeg.exe"
+        fake_bin.write_bytes(b"MZ")
+        fake_mod = SimpleNamespace(get_ffmpeg_exe=lambda: str(fake_bin))
+        with patch.dict("os.environ", {}, clear=False), \
+             patch("yuyu_transport.media.os.environ.get", return_value=None), \
+             patch("yuyu_transport.media.shutil.which", return_value=None), \
+             patch.dict(sys.modules, {"imageio_ffmpeg": fake_mod}):
+            found = find_ffmpeg()
+        self.assertTrue(found and Path(found).is_file())
+
     def test_fetch_saves_content_addressed_file_and_removes_temp(self):
         engine = FakeEngine()
         result = self.fetch(engine)

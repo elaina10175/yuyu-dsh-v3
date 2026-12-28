@@ -150,7 +150,21 @@ class WeChatSnapshots:
         class ExistingKeysOnly(module.WeChatDB):
             def _load_or_extract_keys(db, master_key=None):
                 # 独立缓存，只读用户原有 Key 文件；不调用旧构造器的提取/自愈/换号路径。
-                values = json.loads(Path(db.keys_file).read_text(encoding="utf-8-sig"))
+                # 兼容 wechatauto-replica 1.3+ 写入的 dpapi1: DPAPI 加密缓存格式。
+                raw = Path(db.keys_file).read_bytes()
+                if raw.startswith(b"dpapi1:"):
+                    unprotect = getattr(module, "_unprotect_key_cache", None)
+                    if callable(unprotect):
+                        raw = unprotect(raw)
+                    else:
+                        try:
+                            import base64
+                            import win32crypt
+                            blob = base64.b64decode(raw[len(b"dpapi1:"):])
+                            _desc, raw = win32crypt.CryptUnprotectData(blob, None, None, None, 0)
+                        except Exception:
+                            raw = b""
+                values = json.loads(raw.decode("utf-8-sig"))
                 db._keys = {k:bytes.fromhex(v) for k,v in values.items()
                             if isinstance(v, str) and re.fullmatch(r"[0-9a-fA-F]{64}(?:[0-9a-fA-F]{32})?", v)}
 

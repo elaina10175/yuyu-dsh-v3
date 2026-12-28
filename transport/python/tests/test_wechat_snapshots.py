@@ -240,6 +240,18 @@ class SnapshotTests(unittest.TestCase):
                 with self.source.open(self.shard):
                     self.fail("same-size stale WAL must be rejected")
 
+    def test_dpapi_protected_keys_file_is_unprotected_before_json_load(self):
+        plain = self.keys.read_bytes()
+        dpapi_keys = self.root / "dpapi-keys.json"
+        dpapi_keys.write_bytes(b"dpapi1:FAKE_PROTECTED_BLOB")
+        import wechatauto.db as wdb
+        with patch.object(wdb, "_unprotect_key_cache", create=True, return_value=plain) as unprotect:
+            source = WeChatSnapshots(db_root=self.dbroot, account_directory="fixture_abcd", account_id="fixture",
+                                     generation="epoch-a", keys_file=dpapi_keys, workdir=self.root / "dpapi-cache")
+            self.assertEqual(unprotect.call_count, 1)
+            with source.open(self.shard) as conn:
+                self.assertEqual(conn.execute('SELECT count(*) FROM "%s"' % TABLE).fetchone()[0], 1)
+
 
 class DriverTests(unittest.TestCase):
     def test_default_accepts_compatible_driver_without_reading_hash_or_version(self):

@@ -111,7 +111,7 @@ class MediaStore:
 
 
 def find_ffmpeg(explicit=None):
-    """找 ffmpeg：显式配置 > 环境变量 > runtime 同级 > PATH。"""
+    """找 ffmpeg：显式配置 > 环境变量 > runtime 同级 > PATH > imageio_ffmpeg 内置。"""
     if explicit:
         return explicit if Path(explicit).is_file() else None
     env = os.environ.get("YUYU_FFMPEG")
@@ -121,7 +121,17 @@ def find_ffmpeg(explicit=None):
     sibling = Path(sys.executable).resolve().parent.parent / "ffmpeg" / "bin" / "ffmpeg.exe"
     if sibling.is_file():
         return str(sibling)
-    return shutil.which("ffmpeg")
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    try:
+        import imageio_ffmpeg
+        bundled = imageio_ffmpeg.get_ffmpeg_exe()
+        if bundled and Path(bundled).is_file():
+            return str(bundled)
+    except Exception:
+        pass
+    return None
 
 
 def convert_wxgf(data, ffmpeg=None, timeout=60):
@@ -242,6 +252,7 @@ class ImageFetcher:
         self._wxgf_converter = wxgf_converter
         self._key_cache = Path(key_cache) if key_cache else Path(store.directory) / "image-keys.json"
         self._derived_key = None
+        self._derived_xor = None
         self._derive_again_at = 0
 
     @property
@@ -249,12 +260,67 @@ class ImageFetcher:
         db = getattr(self.source, "db", None)
         return getattr(db, "account", None) or getattr(self.source, "account_id", "") or ""
 
+    @staticmethod
+    def _parse_saved_key(entry):
+        if isinstance(entry, str) and len(entry) == 16:
+            return entry, None
+        if isinstance(entry, dict):
+            key = entry.get("key")
+            xor = entry.get("xor")
+            if isinstance(key, str) and len(key) == 16:
+                return key, (xor if isinstance(xor, int) and not isinstance(xor, bool) else None)
+        return None, None
+
+    def _save_key_cache(self, aes_key, xor_key=None):
+        if not self.account or not self._key_cache:
+            return
+        try:
+            saved = {}
+            if self._key_cache.is_file():
+                raw = json.loads(self._key_cache.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    saved = raw
+            saved[self.account] = ({"key": aes_key, "xor": int(xor_key)}
+                                   if isinstance(xor_key, int) and not isinstance(xor_key, bool)
+                                   else aes_key)
+            self._key_cache.parent.mkdir(parents=True, exist_ok=True)
+            pending = self._key_cache.with_name(self._key_cache.name + ".pending")
+            pending.write_text(json.dumps(saved, indent=2, ensure_ascii=False), encoding="utf-8")
+            os.replace(pending, self._key_cache)
+        except Exception:
+            pass
+
+    def _derive_with_deadline(self, timeout=5.0):
+        downloader = self._downloader()
+        derive = getattr(downloader, "_derive_cfg_key", None)
+        if not callable(derive):
+            return None
+        has_deadline = hasattr(downloader, "_image_key_scan_deadline")
+        if has_deadline:
+            downloader._image_key_scan_deadline = time.monotonic() + timeout
+        try:
+            derived = derive()
+        finally:
+            if has_deadline:
+                downloader._image_key_scan_deadline = None
+        if not derived or not isinstance(derived, (tuple, list)) or len(derived) < 1:
+            return None
+        aes_key = derived[0]
+        xor_key = derived[1] if len(derived) > 1 and isinstance(derived[1], int) and not isinstance(derived[1], bool) else None
+        if not isinstance(aes_key, str) or len(aes_key) != 16:
+            return None
+        return aes_key, xor_key
+
     def image_key(self):
         """从本机缓存或已核对账号的运行配置取图片密钥。"""
         if self._derived_key:
             return self._derived_key
+        db = getattr(self.source, "db", None)
         candidates = [self._key_cache,
                       Path(tempfile.gettempdir()) / "wechatauto_db" / self.account / "image_keys.json"]
+        workdir = getattr(db, "workdir", None)
+        if workdir:
+            candidates.append(Path(workdir) / "image_keys.json")
         for file in candidates:
             try:
                 saved = json.loads(Path(file).read_text(encoding="utf-8"))
@@ -262,37 +328,57 @@ class ImageFetcher:
                 continue
             if not isinstance(saved, dict):
                 continue
-            key = saved.get(self.account) or saved.get("imageKey")
-            if isinstance(key, str) and len(key) == 16:
+            key, xor_key = self._parse_saved_key(saved.get(self.account))
+            if not key:
+                key, xor_key = self._parse_saved_key(saved.get("imageKey"))
+            if key:
+                self._derived_key = key
+                if xor_key is not None:
+                    self._derived_xor = xor_key
                 return key
         # 只读快照的构造器刻意跳过数据库取钥，因此 cfg_dword 通常为空。
         # 单独从当前微信配置派生图片密钥，限定账号并用本地密文验证。
         # 绝不调用会等待用户点图的 detect_image_key；失败稍后再试。
-        db = getattr(self.source, "db", None)
         find_pids = getattr(db, "_find_weixin_pids", None)
         account_id = getattr(self.source, "account_id", None)
-        if not account_id or not callable(find_pids) or time.monotonic() < self._derive_again_at:
+        if not account_id or time.monotonic() < self._derive_again_at:
             return None
         self._derive_again_at = time.monotonic() + 15
-        try:
-            from wechatauto.db import extract_master_key_from_cfg
-            for pid in find_pids():
-                config = extract_master_key_from_cfg(pid)
-                if not config or config[2] != account_id or not config[1]:
-                    continue
-                db.cfg_dword = config[1]
-                derived = self._downloader()._derive_cfg_key()
-                if derived:
-                    self._derived_key = derived[0]
-                    break
-        except Exception:
-            pass
+        derived = None
+        if callable(find_pids):
+            try:
+                from wechatauto.db import extract_master_key_from_cfg
+                for pid in find_pids():
+                    config = extract_master_key_from_cfg(pid)
+                    if not config or config[2] != account_id or not config[1]:
+                        continue
+                    db.cfg_dword = config[1]
+                    derived = self._derive_with_deadline()
+                    if derived:
+                        break
+            except Exception:
+                pass
+        # 微信 4.2.1.52+ / 4.2.2.x 已移除旧 cfg_dword 地标链，extract_master_key_from_cfg 返回 None；
+        # 当 db.wxid 严格匹配当前绑定账号时，直接走新版 wechatauto 的 _derive_cfg_key()
+        #（优先从本账号 kvcomm 离线文件毫秒级派生并用本账号 .dat 密文头验真，再限时只读兜底）。
+        if not derived and getattr(db, "wxid", None) == account_id:
+            try:
+                derived = self._derive_with_deadline()
+            except Exception:
+                pass
+        if derived:
+            self._derived_key, self._derived_xor = derived
+            self._save_key_cache(self._derived_key, self._derived_xor)
         return self._derived_key
 
     def _downloader(self):
         if self._engine is None:
             from wechatauto.media import MediaDownloader
-            self._engine = MediaDownloader(self.source.db, save_dir=str(self.store.directory))
+            try:
+                self._engine = MediaDownloader(self.source.db, save_dir=str(self.store.directory),
+                                               image_key_scan_timeout=5.0)
+            except TypeError:
+                self._engine = MediaDownloader(self.source.db, save_dir=str(self.store.directory))
         return self._engine
 
     def fetch(self, chat_id, local_id, kind, shard=None):
@@ -312,8 +398,10 @@ class ImageFetcher:
         for attempt in range(4):
             for tier in ("full", "best"):
                 try:
-                    path = self._downloader().download_image(chat_id, int(local_id), str(self.store.directory),
-                                                             aes_key=key, tier=tier, shard=label)
+                    kwargs = {"aes_key": key, "tier": tier, "shard": label}
+                    if self._derived_xor is not None:
+                        kwargs["xor_key"] = self._derived_xor
+                    path = self._downloader().download_image(chat_id, int(local_id), str(self.store.directory), **kwargs)
                 except MediaUnavailable:
                     raise
                 except Exception:
