@@ -96,6 +96,7 @@ const sendBlockSummaries={
   expired:'发送租约已超时过期，已取消发送',
   'host-unavailable':'宿主不可用，已取消发送',
   'source-unavailable':'无法核对原消息，已拦截发送',
+  'memory-source-invalid':'历史记忆来源校验未通过，已拦截发送（可尝试重置该会话）',
   'authorization-revoked':'发送授权已撤销，已取消发送',
   'pre-send':'发送前检查失败，已拦截发送',
 };
@@ -855,7 +856,7 @@ export class Ledger {
   result({commandId,leaseId,status,code,evidence},now=Date.now(),onConfirmed=null,sourceRevoked=null) {
     if(!['confirmed','failed','unknown','unsupported'].includes(status))throw new TypeError('结果状态无效');
     const allowed=['failed','unsupported'].includes(status)&&typeof code==='string'&&/^[a-z0-9:-]{1,64}$/u.test(code)&&
-      /^(?:blocked:)?(?:target-mismatch|duplicate-name|draft-busy|zero-(?:gbk-unsupported|chat-mismatch|draft-mismatch|encoding-unverified|no-send-button|no-input-field|input-not-empty|input-unreadable|tree-not-ready|uipi-denied|window-changed|pre-click-error|empty-after-sanitize|chat-not-found|need-switch|no-window|minimized)|authorization-revoked|expired|pre-send|host-unavailable|source-unavailable|proactive-cancelled|(?:memory-|group-)?source-changed|changed-memory-source)$/u.test(code);
+      /^(?:blocked:)?(?:target-mismatch|duplicate-name|draft-busy|zero-(?:gbk-unsupported|chat-mismatch|draft-mismatch|encoding-unverified|no-send-button|no-input-field|input-not-empty|input-unreadable|tree-not-ready|uipi-denied|window-changed|pre-click-error|empty-after-sanitize|chat-not-found|need-switch|no-window|minimized)|authorization-revoked|expired|pre-send|host-unavailable|source-unavailable|memory-source-invalid|proactive-cancelled|(?:memory-|group-)?source-changed|changed-memory-source)$/u.test(code);
     const receipt={status,...(allowed?{code}:{}),evidence:evidence??null};
     const encoded=JSON.stringify(canonical(receipt));
     return this.tx(()=>{
@@ -1010,7 +1011,7 @@ export class Ledger {
     }
     // 只更新传输侧事实（名字/成员），不覆盖用户显式设置过的 replying 与焦点策略，
     // 除非调用方明确给了这两个值。
-    const next={displayName,source:chat.source==='configured'?'configured':existing.source,alias:chat?.alias??existing.alias,isMaster:chat?.isMaster===undefined?existing.is_master:(chat.isMaster?1:0),
+    const next={displayName,source:chat.source==='configured'?'configured':(existing.source==='removed'&&chat.source==='discovered'?'discovered':existing.source),alias:chat?.alias??existing.alias,isMaster:chat?.isMaster===undefined?existing.is_master:(chat.isMaster?1:0),
       focusPolicy:chat?.focusPolicy?focusPolicy:existing.focus_policy,
       groupMode:chat?.groupMode===undefined?existing.group_mode:chat.groupMode,
       members:members??existing.members,
@@ -1038,19 +1039,24 @@ export class Ledger {
     if(changed.changes)this.db.prepare('UPDATE event_work SET reason=?,skipped_at=?,expires_at=MIN(expires_at,?) WHERE event_id=?')
       .run(reason,now,now,id);
   }
+  setReplyingInTx(accountId,generation,chatType,chatId,replying,now=Date.now()) {
+    const scope=[accountId,generation,chatType,chatId];
+    const result=this.db.prepare('UPDATE chats SET replying=?,updated_at=? WHERE account_id=? AND generation=? AND chat_type=? AND chat_id=?')
+      .run(replying?1:0,now,...scope);
+    if(!replying&&result.changes){
+      const drafts=this.db.prepare(`SELECT event_id FROM inbox WHERE ${inboxChatSql} AND
+        (state IN ('received','processing','proactive','pending','leased','generating') OR
+         EXISTS(SELECT 1 FROM outbox WHERE event_id=inbox.event_id AND status IN ('pending','leased') AND executed_at IS NULL))`).all(...scope);
+      for(const {event_id:id} of drafts)this.#discardDraft(id,'replying-disabled',now);
+    }
+    return result;
+  }
   setReplying(accountId,generation,chatType,chatId,replying,now=Date.now()) {
-    return this.tx(()=>{
-      const scope=[accountId,generation,chatType,chatId];
-      const result=this.db.prepare('UPDATE chats SET replying=?,updated_at=? WHERE account_id=? AND generation=? AND chat_type=? AND chat_id=?')
-        .run(replying?1:0,now,...scope);
-      if(!replying&&result.changes){
-        const drafts=this.db.prepare(`SELECT event_id FROM inbox WHERE ${inboxChatSql} AND
-          (state IN ('received','processing','proactive','pending','leased','generating') OR
-           EXISTS(SELECT 1 FROM outbox WHERE event_id=inbox.event_id AND status IN ('pending','leased') AND executed_at IS NULL))`).all(...scope);
-        for(const {event_id:id} of drafts)this.#discardDraft(id,'replying-disabled',now);
-      }
-      return result;
-    });
+    return this.tx(()=>this.setReplyingInTx(accountId,generation,chatType,chatId,replying,now));
+  }
+  setChatSource(accountId,generation,chatType,chatId,source,now=Date.now()) {
+    return this.db.prepare('UPDATE chats SET source=?,updated_at=? WHERE account_id=? AND generation=? AND chat_type=? AND chat_id=?')
+      .run(source,now,accountId,generation,chatType,chatId);
   }
   getChatDefaultModel(accountId,generation,chatType,chatId) {
     const row=this.db.prepare('SELECT default_model FROM chats WHERE account_id=? AND generation=? AND chat_type=? AND chat_id=?')

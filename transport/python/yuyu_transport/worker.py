@@ -95,6 +95,31 @@ def main():
         stop.set()  # 父进程退出或 pipe 关闭同样停止。
     def emit(state):
         print(json.dumps(dict(type='state',state=state),ensure_ascii=False),flush=True)
+
+    log_budget = {'window': 0, 'count': 0}
+
+    def emit_log(level, module, stage, **fields):
+        now_sec = int(time.monotonic() // 5)
+        if log_budget['window'] != now_sec:
+            log_budget['window'] = now_sec
+            log_budget['count'] = 0
+        if log_budget['count'] >= 40:
+            return
+        log_budget['count'] += 1
+        entry = {'type': 'log', 'at': int(time.time() * 1000), 'level': level, 'module': module, 'stage': stage}
+        for key in ('commandId', 'chatType', 'chatId', 'outcome', 'reason', 'detail'):
+            val = fields.get(key)
+            if isinstance(val, str) and val.strip():
+                entry[key] = val.strip()[:160]
+        marks = fields.get('marks')
+        if isinstance(marks, dict) and marks:
+            clean_marks = {}
+            for k, v in list(marks.items())[:24]:
+                if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool):
+                    clean_marks[k[:48]] = int(v)
+            if clean_marks:
+                entry['marks'] = clean_marks
+        print(json.dumps(entry, ensure_ascii=False), flush=True)
     emit('loading-ui')
     # NumPy/原生 SDK 的模块初始化必须先完成，再让另一线程阻塞读取 stdin。
     # Windows CRT 的输入锁会使扩展模块加载挂住；单独只读启动探针已复现。
@@ -119,9 +144,11 @@ def main():
                        if config.get('mediaEnabled') is not False else None)
             group_capture = config.get('groupCapture')
             evidence = MessageEvidence(source,chats,group_observer=spool.record_observation if group_capture is not None else None,
-                                       source_observation=spool.source_observation)
+                                       source_observation=spool.source_observation,
+                                       collected_source=spool.has_collected_source)
             sender = Sender(spool,host,ui,evidence,peers,stop,before_action=assert_no_legacy_writer,
-                            verify_group=source.verify_group,verify_proactive_private=source.verify_proactive_private)
+                            verify_group=source.verify_group,verify_proactive_private=source.verify_proactive_private,
+                            log=lambda level, stage, **kw: emit_log(level, 'worker.sender', stage, **kw))
             reader = DatabaseReader(source,spool,config['accountId'],chats,test_group=group,media=fetcher,group_capture=group_capture,
                                     group_admission=host.admit_groups if group_capture is not None else None,
                                     active_groups=host.active_groups if group_capture is not None else None,
@@ -164,6 +191,9 @@ def main():
                     state = 'blocked:' + type(exc).__name__ + (':' + detail if detail else '')
                 if state != previous:
                     emit(state);previous=state
+                    if state != 'ready':
+                        emit_log('warn' if state.startswith('blocked') or 'unavailable' in state else 'info',
+                                 'worker.loop', 'state_change', outcome=state)
                 # 每 5 秒一次心跳；失败次数变化时立即补一条，便于区分瞬时与持续故障。
                 now = time.time()
                 if now - last_health_at >= 5 or (loop.consecutive_read_failures, len(loop.chat_failures)) != last_health_failures:

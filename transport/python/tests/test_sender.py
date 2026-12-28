@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 from yuyu_transport.spool import Spool
 from yuyu_transport.sender import Sender
+from yuyu_transport.message_evidence import MemorySourceInvalid
 from yuyu_transport.database_reader import SourceUnavailable
 from yuyu_transport.windows_uia import UIBlocked
 from yuyu_transport.wechat_snapshots import WeChatSnapshots
@@ -652,3 +653,61 @@ class SenderTests(unittest.TestCase):
         self.assertEqual(sender.process(cmd), 'blocked:group-source-changed')
         self.assertEqual(host.receipts[-1]['status'], 'failed')
         self.assertEqual(self.spool.db.execute('SELECT state FROM commands').fetchone()[0], 'failed')
+
+    def test_memory_source_invalid_fails_permanently_without_retry_or_unknown(self):
+        from yuyu_transport.windows_uia import ZeroFocusUI
+        calls = 0
+        logs = []
+
+        def bad_sources(_sources):
+            nonlocal calls
+            calls += 1
+            raise MemorySourceInvalid('memory source chat not allowed')
+
+        self.evidence.memory_sources_current = bad_sources
+        host = BlockedHost()
+        sender = Sender(self.spool, host, self.ui, self.evidence,
+                        [dict(chatId='chat-a', displayName='fixture', alias='fixture')], self.stop,
+                        clock=lambda: 2000, ack_seconds=0,
+                        log=lambda level, stage, **kw: logs.append((level, stage, kw)))
+        first = dict(command(), memorySources=[{'sourceEventId': 'wxdb:invalid'}])
+        self.assertEqual(sender.process(first), 'blocked:memory-source-invalid')
+        self.assertEqual(calls, 1)
+        self.assertEqual(self.ui.actions, 0)
+        self.assertEqual(host.receipts[-1]['status'], 'failed')
+        self.assertEqual(host.receipts[-1]['code'], 'blocked:memory-source-invalid')
+        self.assertEqual(self.spool.db.execute("SELECT state FROM commands WHERE command_id='c1'").fetchone()[0], 'failed')
+        self.assertTrue(any(stage == 'check_memory_sources' and kw.get('outcome') == 'blocked:memory-source-invalid' for _, stage, kw in logs))
+        self.spool.acknowledge_receipt(host.receipts[-1])
+
+        # zero-focus before_click 阶段遇到 MemorySourceInvalid 必须走 _fail_before_click，绝不能落成 unknown
+        class FakeZeroUI(ZeroFocusUI):
+            def __init__(self):
+                self.actions = 0
+            def prepare(self, account_id, peer, focus_policy):
+                pass
+            def write(self, text):
+                pass
+            def commit(self, mark=None, before_click=None, authorization_error=None, max_typing_seconds=0):
+                reason = before_click()
+                if reason:
+                    raise UIBlocked(f'zero focus send failed: {reason}')
+                self.actions += 1
+
+        checks = iter([None, None, MemorySourceInvalid('late invalid')])
+        def staged_sources(_sources):
+            val = next(checks)
+            if isinstance(val, Exception):
+                raise val
+            return val
+
+        self.evidence.memory_sources_current = staged_sources
+        zui = FakeZeroUI()
+        zsender = Sender(self.spool, host, zui, self.evidence,
+                         [dict(chatId='chat-a', displayName='fixture', alias='fixture')], self.stop,
+                         clock=lambda: 2000, ack_seconds=0)
+        second = dict(first, commandId='c2', leaseId='l2')
+        self.assertEqual(zsender.process(second), 'blocked:memory-source-invalid')
+        self.assertEqual(zui.actions, 0)
+        self.assertEqual(self.spool.db.execute("SELECT state FROM commands WHERE command_id='c2'").fetchone()[0], 'failed')
+        self.assertEqual(host.receipts[-1]['code'], 'blocked:memory-source-invalid')

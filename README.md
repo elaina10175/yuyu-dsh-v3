@@ -1,19 +1,24 @@
-# 羽羽 (Yuyu / `yuyu-dsh-v3`) · v5.1.1
+# 羽羽 (Yuyu / `yuyu-dsh-v3`) · v5.1.2
 
 <p align="center">
   <strong>开箱即用、本地优先、零焦点不抢前台的跨端 AI 伴侣 DeepSeek Harness (DSH) 原生插件</strong><br/>
-  <em>原生 SQLite 长期记忆与可选多模型向量混合召回 · 一人一档活人物手帐与双本日记 · 统一模型中心（DSH 多模态免 Key 直连识图）· 微信 3 步零命令行一键向导 · 零焦点防误删草稿与金融级幂等投递账本 · 全自定义名字/称呼/人设/10 槽位立绘 · 可插拔扩展宿主 v2（B 站 / Coopanion 桌宠 / 杀戮尖塔）</em>
+  <em>原生 SQLite 长期记忆与可选多模型向量混合召回 · 一人一档活人物手帐与双本日记 · 统一模型中心（DSH 多模态免 Key 直连识图）· 微信 3 步零命令行一键向导与 1 步加群 · 零焦点防误删草稿与金融级幂等投递账本 · 本地脱敏排障日志一键导出 · 全自定义名字/称呼/人设/10 槽位立绘 · 可插拔扩展宿主 v2（B 站 / Coopanion 桌宠 / 杀戮尖塔）</em>
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-v5.1.1-6d3b54?style=flat-square" />
+  <img alt="Version" src="https://img.shields.io/badge/version-v5.1.2-6d3b54?style=flat-square" />
   <img alt="DSH" src="https://img.shields.io/badge/DSH-0.3.0--rc.5%20%7C%200.4.x-3b6e8c?style=flat-square" />
   <img alt="Node" src="https://img.shields.io/badge/Node.js-%3E%3D24.0-2e7d32?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/offline%20tests-1%2C336%20passed-2e7d32?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/offline%20tests-1%2C344%20passed-2e7d32?style=flat-square" />
   <img alt="License" src="https://img.shields.io/badge/license-MIT-555555?style=flat-square" />
 </p>
 
-> *An out-of-the-box, local-first AI companion plugin for DeepSeek Harness (DSH >= `0.3.0-rc.5`), featuring native SQLite memory with optional multi-provider hybrid vector retrieval, living person dossiers & dual diaries, a Unified Model Center (including zero-API-key DSH multimodal vision), a 3-step no-CLI WeChat setup wizard decoupled from `wechatauto-replica` (Apache-2.0), a fail-closed zero-focus Windows UIA transport compatible with WeChat `4.1.x`–`4.2.2+` Redesign UI that never steals focus or touches user drafts, customizable bot name / owner title / 10-slot sprites, Extension Host v2 (Bilibili, Coopanion Desktop Pet, Slay the Spire template), and human-like multi-bubble pacing — verified by 1,336 automated Node & Python offline tests.*
+> *An out-of-the-box, local-first AI companion plugin for DeepSeek Harness (DSH >= `0.3.0-rc.5`), featuring native SQLite memory with optional multi-provider hybrid vector retrieval, living person dossiers & dual diaries, a Unified Model Center (including zero-API-key DSH multimodal vision), a 3-step no-CLI WeChat setup wizard & 1-step group adder decoupled from `wechatauto-replica` (Apache-2.0), a fail-closed zero-focus Windows UIA transport compatible with WeChat `4.1.x`–`4.2.2+` Redesign UI that never steals focus or touches user drafts, redacted local diagnostic logs with 1-click export, customizable bot name / owner title / 10-slot sprites, Extension Host v2 (Bilibili, Coopanion Desktop Pet, Slay the Spire template), and human-like multi-bubble pacing — verified by 1,344 automated Node & Python offline tests.*
+
+> **v5.1.2 重点更新**（经 Claude Opus 5.5 + Codex `gpt-6.3-astra` 跨厂商复审，0 P0）：
+> 1. **彻底修复「移除群后私聊永久 `blocked:source-unavailable`」死锁**：Worker 侧拆分历史记忆只读取证双闸门（对不在当前白名单但本机 `spool` 曾合法采集过的旧群来源继续严格核验撤回并正常放行，真撤回依然拦截），新增独立错误码 `blocked:memory-source-invalid` 立刻释放租约不再误报「消息数据库暂不可用」；宿主侧 `ChatRegistry` 在白名单模式下自动对账已移除聊天并过滤 `groupCrossTalk` 超 12 小时僵尸群消息；
+> 2. **白名单 1 步直达加群体验升级**：「会话与提醒 → 全部聊天」右上角新增 **「+ 添加私聊 / 群聊」**，免重扫目录直接复用已绑定账号、密钥与 Python 解释器勾选新群平滑生效，向导第 3 步亦按真实配置回填防止漏勾暂停聊天的群；
+> 3. **本地脱敏排障日志与一键导出系统**：按天自动脱敏落盘于 `~/.dsh/yuyu-v3/logs/`（0600 权限，5 MiB 轮转，保留 7 天，绝不记录聊天正文、微信号明文、Cookie 与密钥），打通 Worker 精确子原因与零焦点 `marks` 耗时；「设置 → 诊断与备份」支持按级别/模块实时筛选查看，并提供 **一键复制/导出脱敏排障报告 (.txt)**。
 
 > **v5.1.1 安全与稳定性全量加固更新**（经两轮跨厂商双路只读对抗复审，0 P0）：
 > 1. **撤回与隐私边界加固**：补齐关闭记忆时跨会话/同群历史撤回过滤与识图前/后撤回拦截；统一 `crossTalk` 缺省策略版本与 `perChat` 逐字段继承、`isSecretText` 凭据过滤、未闭合 `<system>` 与跨会话标题净化，以及关键凭据文件的 Windows `ownerOnly` 独占 ACL 落盘保护；
@@ -54,9 +59,9 @@
 
 市面上的微信机器人或 AI 伴侣往往面临四大痛点：**部署繁琐（改代码配数据库）**、**抢鼠标抢焦点毁掉正常办公体验**、**动辄发重发错把思维链和报错发到群里社死**、**只会拼接死板摘要没有“活人感”和隐私边界**。
 
-**羽羽 v5.1.1** 针对这些痛点做了从底层传输到上层记忆与交互的全栈工程重构：
+**羽羽 v5.1.2** 针对这些痛点做了从底层传输到上层记忆与交互的全栈工程重构：
 
-| 对比维度 | 传统脚本 / 模拟点击机器人 | 普通无记忆 AI 套壳 | **羽羽 (`yuyu-dsh-v3`) v5.1.1** |
+| 对比维度 | 传统脚本 / 模拟点击机器人 | 普通无记忆 AI 套壳 | **羽羽 (`yuyu-dsh-v3`) v5.1.2** |
 | :--- | :--- | :--- | :--- |
 | **安装与上手门槛** | 改配置文件、手动装 Python 环境、敲命令找路径 | 仅限网页/单端聊天 | **安装 `.tgz` 即用**：DSH 内置即开即聊；接入微信全程 **3 步可视化点击，零命令行** |
 | **电脑干扰度（核心优势）** | 抢前台窗口、移动鼠标、覆写剪贴板、误按 `Esc` 甚至把你的草稿发出 | 不支持微信桌面端 | **真·零焦点 ZeroFocusUI**：不抢前台、不移鼠标、不发 `Esc`、**绝不误删你在输入框里打到一半的草稿**；打游戏/写代码全程无感后台回消息 |
@@ -66,7 +71,7 @@
 | **识图与挂机成本控制** | 往往不支持识图，或要到处单独买 Key | 全程贵模型硬扛 | **统一模型中心**：识图默认**直连 DSH 多模态模型（免填 API Key）**自动读图/表情包/长截图；4 项后台轻任务支持**一键套用廉价小模型**大幅降本 |
 | **角色外观与个性化** | 写死在代码里的名字与人设 | 改 Prompt 需重启 | **面板免重启实时改机器人名字、改对主人称呼、6 场景隔离试聊、版本回滚 + 10 槽位自定义立绘与插画** |
 | **生态扩展性** | 单一功能改不动 | 封闭不可扩展 | **Extension Host v2**：内置 B 站 / Coopanion 桌宠 / 杀戮尖塔扩展（全部默认关闭零干扰），支持本机 JS 与零代码 JSON 扩展 |
-| **工程可靠性** | 缺少测试，升级易坏数据 | — | **1,336 项全离线自动化测试**（1,095 Node + 241 Python）+ `fsync` 原子落盘防掉电 + 一键隔离沙盒试跑 |
+| **工程可靠性** | 缺少测试，升级易坏数据 | — | **1,344 项全离线自动化测试**（1,101 Node + 243 Python）+ 本地脱敏排障日志一键导出 + `fsync` 原子落盘防掉电 + 一键隔离沙盒试跑 |
 
 ---
 

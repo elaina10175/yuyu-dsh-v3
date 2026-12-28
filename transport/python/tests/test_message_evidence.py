@@ -6,7 +6,7 @@ import unittest
 import hashlib
 import json
 from test_database_reader import FixtureSource,CHAT,TABLE
-from yuyu_transport.message_evidence import MessageEvidence
+from yuyu_transport.message_evidence import MemorySourceInvalid, MessageEvidence
 from yuyu_transport.database_reader import SourceUnavailable
 from yuyu_transport.spool import encoded
 from yuyu_transport.wechat_snapshots import mentions_account
@@ -211,7 +211,7 @@ class EvidenceTests(unittest.TestCase):
             db.execute('UPDATE "%s" SET message_content=? WHERE local_id=1' % TABLE, ("friend-a:\n编辑后",))
             db.commit()
         self.assertEqual(self.evidence.memory_sources_current([old, current]), old['sourceEventId'])
-        with self.assertRaises(SourceUnavailable):
+        with self.assertRaises(MemorySourceInvalid):
             self.evidence.memory_sources_current([dict(old, sourceEventId='wxdb:forged')])
 
     def test_private_source_edited_body_or_sender_is_rejected(self):
@@ -399,3 +399,39 @@ class EvidenceTests(unittest.TestCase):
         finally:
             self.source.decode = original_decode
             self.evidence.source_observation = None
+
+    def test_removed_group_memory_source_allowed_with_spool_proof_and_still_detects_recall(self):
+        from test_database_reader import create_table_for
+        removed_group = "999990001@chatroom"
+        grp_table = create_table_for(self.root / "shard-a.db", removed_group)
+        text = "旧群里曾经说过的话"
+        with closing(sqlite3.connect(self.root / "shard-a.db")) as db, db:
+            db.execute(f'INSERT INTO "{grp_table}" VALUES (7,1,1,1000,?,NULL,NULL,NULL,7,7)', ("friend-a:\n" + text,))
+        ev_id = "wxdb:" + hashlib.sha256(encoded(["fixture-account", "epoch-a", removed_group, "shard-a.db", 7]).encode()).hexdigest()
+        proof = dict(
+            sourceEventId=ev_id,
+            sourceCursor=json.dumps(dict(shard="shard-a.db", localId=7)),
+            chatId=removed_group,
+            chatType="group",
+            senderId="friend-a",
+            sentAt=1000000,
+            textHash=hashlib.sha256(text.encode()).hexdigest(),
+        )
+        # 未授权且未在 spool 采集过：必须报 MemorySourceInvalid（不能被当成 SourceUnavailable）
+        with self.assertRaises(MemorySourceInvalid):
+            self.evidence.memory_sources_current([proof])
+        # 有本机 spool 采集证明：即使该群已移出 self.allowed，仍正常完成只读撤回比对
+        self.evidence.collected_source = lambda sid: sid == ev_id
+        try:
+            self.assertIsNone(self.evidence.memory_sources_current([proof]))
+            # 若原群消息被撤回或修改，必须依然拦截
+            with closing(sqlite3.connect(self.root / "shard-a.db")) as db, db:
+                db.execute(f'UPDATE "{grp_table}" SET message_content=? WHERE local_id=7', ("friend-a:\n撤回后",))
+            self.assertEqual(self.evidence.memory_sources_current([proof]), ev_id)
+            # 非法 chatId 格式（group 不以 @chatroom 结尾）即便有 collected_source 也必须拒绝
+            bad_id = "wxdb:" + hashlib.sha256(encoded(["fixture-account", "epoch-a", "not-a-group", "shard-a.db", 7]).encode()).hexdigest()
+            self.evidence.collected_source = lambda sid: True
+            with self.assertRaises(MemorySourceInvalid):
+                self.evidence.memory_sources_current([dict(proof, chatId="not-a-group", sourceEventId=bad_id)])
+        finally:
+            self.evidence.collected_source = None

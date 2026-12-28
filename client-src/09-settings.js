@@ -392,6 +392,114 @@
             :null)));
   };
 
+  const DiagLogCard=({data})=>{
+    const [items,setItems]=React.useState([]);
+    const [chatLabels,setChatLabels]=React.useState({});
+    const [todayFile,setTodayFile]=React.useState('');
+    const [level,setLevel]=React.useState('all');
+    const [modFilter,setModFilter]=React.useState('all');
+    const [loading,setLoading]=React.useState(false);
+    const [exporting,setExporting]=React.useState(false);
+    const [notice,setNotice]=React.useState('');
+    const [err,setErr]=React.useState('');
+
+    const loadLogs=React.useCallback(async(nextLevel=level,nextMod=modFilter)=>{
+      setLoading(true);setErr('');
+      try{
+        const res=await call('diagLogs',{values:{op:'list',level:nextLevel,module:nextMod,limit:200}});
+        setItems(Array.isArray(res?.items)?res.items:[]);
+        setChatLabels(res?.chatLabels&&typeof res.chatLabels==='object'?res.chatLabels:{});
+        setTodayFile(res?.todayFile||'');
+      }catch(e){
+        setErr(e?.message||'读取运行日志失败');
+      }finally{
+        setLoading(false);
+      }
+    },[level,modFilter]);
+
+    React.useEffect(()=>{void loadLogs(level,modFilter);},[level,modFilter]);
+
+    const doExport=async mode=>{
+      setExporting(true);setErr('');setNotice('');
+      try{
+        const res=await call('diagLogs',{values:{op:'export',level,module:modFilter,limit:250}});
+        const text=String(res?.text||'');
+        if(!text)throw new Error('暂无可导出的诊断内容');
+        if(mode==='copy'){
+          if(navigator?.clipboard?.writeText){
+            await navigator.clipboard.writeText(text);
+            setNotice('已复制脱敏排障报告到剪贴板，可直接发给开发者排查。');
+          }else{
+            throw new Error('当前环境不支持剪贴板写入，请改用「下载排障文件」。');
+          }
+        }else{
+          const blob=new Blob([text],{type:'text/plain;charset=utf-8'});
+          const url=URL.createObjectURL(blob);
+          const a=document.createElement('a');
+          a.href=url;
+          a.download=res?.fileName||`yuyu-diag-${new Date().toISOString().slice(0,10)}.txt`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(()=>URL.revokeObjectURL(url),1000);
+          setNotice(`已导出脱敏排障文件 ${a.download}。`);
+        }
+      }catch(e){
+        setErr(e?.message||'导出排障报告失败');
+      }finally{
+        setExporting(false);
+      }
+    };
+
+    const fmtEntryTime=ms=>{
+      if(!Number.isFinite(ms))return '--:--:--';
+      const d=new Date(ms);
+      return `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}:${String(d.getSeconds()).padStart(2,'0')}`;
+    };
+
+    const shown=[...items].reverse();
+    return h(Card,{title:'运行日志与一键排障',icon:'activity',
+      right:h('div',{className:'yuyu-row',style:{gap:6}},
+        h('button',{type:'button',className:'yuyu-btn','data-size':'sm',disabled:loading,onClick:()=>void loadLogs(level,modFilter)},
+          h(Icon,{name:'refresh',size:12}),loading?'刷新中…':'刷新'),
+        h('button',{type:'button',className:'yuyu-btn','data-size':'sm',disabled:exporting,onClick:()=>void doExport('copy')},'一键复制脱敏报告'),
+        h('button',{type:'button',className:'yuyu-btn','data-size':'sm','data-primary':true,disabled:exporting,onClick:()=>void doExport('download')},
+          h(Icon,{name:'download',size:12}),'导出排障文件 (.txt)'))},
+      h('p',{className:'yuyu-muted',style:{margin:'0 0 8px',fontSize:12}},
+        `日志自动按天脱敏落盘于 ~/.dsh/yuyu-v3/logs/${todayFile||'yuyu-YYYY-MM-DD.jsonl'}（保留 7 天，已自动隐藏聊天正文、微信号与所有密钥；本机查看时自动映射群名，导出报告仅保留匿名短指纹）。`),
+      h('div',{className:'yuyu-row',style:{flexWrap:'wrap',gap:6,marginBottom:8}},
+        ...[['all','全部级别'],['warn','仅警告与错误'],['error','仅错误']].map(([id,label])=>
+          h('button',{key:id,type:'button',className:'yuyu-pill','aria-pressed':level===id,onClick:()=>setLevel(id)},label)),
+        h('span',{className:'yuyu-muted',style:{margin:'0 4px'}},'|'),
+        ...[['all','全部模块'],['worker','微信投递/零焦点'],['host.delivery','宿主投递'],['host.dispatcher','模型与生成'],['host','桥接与向导']].map(([id,label])=>
+          h('button',{key:id,type:'button',className:'yuyu-pill','aria-pressed':modFilter===id,onClick:()=>setModFilter(id)},label))),
+      notice?h('p',{className:'yuyu-muted',role:'status',style:{margin:'0 0 8px',color:'var(--yuyu-ok, #2e7d5b)',fontSize:12}},notice):null,
+      err?h('div',{className:'yuyu-alert yuyu-banner',role:'alert',style:{margin:'0 0 8px'}},h(Icon,{name:'alert',size:14}),h('span',null,err)):null,
+      shown.length===0
+        ?h('p',{className:'yuyu-muted',style:{margin:0,fontSize:12.5}},'当前筛选条件下暂无日志记录。')
+        :h('div',{style:{maxHeight:300,overflowY:'auto',border:'1px solid var(--yuyu-border, rgba(120,90,110,0.18))',borderRadius:10,padding:'6px 8px',background:'var(--yuyu-surface-sub, rgba(255,255,255,0.45))',fontFamily:'ui-monospace, Consolas, monospace',fontSize:11.5,lineHeight:1.55}},
+            ...shown.map((it,idx)=>{
+              const lv=String(it.level||'info');
+              const lvColor=lv==='error'?'var(--yuyu-err, #b42318)':(lv==='warn'?'var(--yuyu-warn, #b54708)':'var(--yuyu-muted, #666)');
+              const chatLabel=it.chatHash&&chatLabels[it.chatHash]?chatLabels[it.chatHash]:(it.chatHash?`${it.chatType||'chat'}:${it.chatHash}`:(it.chatType||''));
+              const bits=[
+                it.outcome?`outcome=${it.outcome}`:'',
+                it.code&&it.code!==it.outcome?`code=${it.code}`:'',
+                chatLabel?`[${chatLabel}]`:'',
+                it.bubbles!=null?`${it.bubbles}气泡`:'',
+                it.latencyMs!=null?`${it.latencyMs}ms`:'',
+                it.reason?`reason=${it.reason}`:'',
+                it.detail?`detail=${it.detail}`:'',
+                it.marks?`marks=${JSON.stringify(it.marks)}`:'',
+              ].filter(Boolean).join(' · ');
+              return h('div',{key:`${it.at}-${idx}`,style:{padding:'3px 0',borderBottom:idx<shown.length-1?'1px dashed rgba(120,90,110,0.12)':'none',overflowWrap:'anywhere'}},
+                h('span',{style:{color:'var(--yuyu-muted, #777)',marginRight:6}},fmtEntryTime(it.at)),
+                h('span',{style:{color:lvColor,fontWeight:600,marginRight:6}},lv.toUpperCase()),
+                h('span',{style:{fontWeight:600,marginRight:6}},`${it.module}.${it.stage}`),
+                h('span',null,bits||'—'));
+            })));
+  };
+
   const Settings=props=>{
     const data=props.data,vision=data?.vision,health=data?.health,build=data?.build;
     // hooks 顺序严格保持为 draft, gateDraft, groupDraft, crossDraft, rotationDraft, catRaw
@@ -829,6 +937,7 @@
           h('div',{className:'yuyu-grid-2'},
             h(Card,{title:'人设与能力',icon:'core'},h(KV,{items:abilityItems})),
             h(Card,{title:'健康与构建',icon:'activity'},h(KV,{items:healthItems}))),
+          h(DiagLogCard,{data}),
           h(Card,{title:'备份',icon:'download'},
             h('p',{className:'yuyu-muted',style:{margin:'0 0 10px'}},hasWechat?'备份会先暂停微信连接，完成后需手动在「总览」页点击「恢复微信」。':'一键热备原生记忆库、人物手帐、双本日记与人设快照到本地目录（无需微信即可使用）。'),
             h('button',{className:'yuyu-btn','data-tone':hasWechat?'danger':undefined,'data-primary':!hasWechat,disabled:!!props.busy,onClick:()=>props.onAction('backup')},h(Icon,{name:'download',size:14}),hasWechat?'暂停并备份':'立即本地备份'),

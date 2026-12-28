@@ -24,6 +24,7 @@
     const [selectedPeers,setSelectedPeers]=React.useState({});
     const [selectedGroups,setSelectedGroups]=React.useState({});
     const [startNow,setStartNow]=React.useState(true);
+    const [wizardBaseVersion,setWizardBaseVersion]=React.useState(null);
 
     const loadStatus=React.useCallback(async signal=>{
       setLoading(true);
@@ -137,6 +138,7 @@
 
     const accounts=Array.isArray(scanResult?.accounts)?scanResult.accounts:[];
     const currentAccount=accounts.find(a=>`${a.dbRoot}::${a.accountDirectory}`===selectedAccountKey)??accounts[0]??null;
+    const effectiveAccount=currentAccount??status?.boundAccount??null;
     const driver=status?.driver??{installed:false};
     const driverReady=Boolean(driver.installed&&driver.dbImportable&&driver.uiaImportable&&driver.workerCompatible!==false);
     const pythons=Array.isArray(status?.pythons)?status.pythons:[];
@@ -299,14 +301,17 @@
         right:discovered?h(Tag,{tone:'ok'},`私聊 ${discovered.privateChats?.length??0} · 群聊 ${discovered.groups?.length??0}`):null},
         h('div',{className:'yuyu-row',style:{flexWrap:'wrap',gap:8,marginBottom:10}},
           h('button',{type:'button',className:'yuyu-btn','data-primary':driverReady&&status?.hasKeys&&!discovered,
-            disabled:!currentAccount||!status?.hasKeys||!!busyOp,
-            onClick:()=>void runWizard('discoverChats',{
+            disabled:!effectiveAccount||!status?.hasKeys||!!busyOp,
+            onClick:()=>{
+              setWizardBaseVersion(Number.isSafeInteger(data?.configVersion)?data.configVersion:null);
+              void runWizard('discoverChats',{
               ...(selectedPython?{pythonPath:selectedPython}:{}),
-              dbRoot:currentAccount.dbRoot,
-              accountDirectory:currentAccount.accountDirectory,
-              accountId:currentAccount.accountId,
+              dbRoot:effectiveAccount.dbRoot,
+              accountDirectory:effectiveAccount.accountDirectory,
+              accountId:effectiveAccount.accountId,
             },res=>{
-              const sameBound=Boolean(currentAccount?.accountId&&(status?.boundAccountId===currentAccount.accountId||(!status?.boundAccountId&&status?.hasConfig)));
+              const sameBound=Boolean(effectiveAccount?.accountId&&(status?.boundAccountId===effectiveAccount.accountId||(!status?.boundAccountId&&status?.hasConfig)));
+              const cfgChats=sameBound?status?.configuredChats:null;
               const existing=sameBound&&Array.isArray(data?.peers)?data.peers:[];
               const privList=[...(res.privateChats??[])];
               const grpList=[...(res.groups??[])];
@@ -315,15 +320,29 @@
               const prePeers={};
               const preGroups={};
               let preOwner='';
-              for(const p of existing){
-                if(!p?.chatId||p.replying===false)continue;
-                if(p.chatType==='group'){
-                  preGroups[p.chatId]=true;
-                  if(!grpIds.has(p.chatId)){grpList.unshift({chatId:p.chatId,name:p.name||p.displayName||p.chatId});grpIds.add(p.chatId);}
-                }else{
+              if(cfgChats){
+                for(const p of cfgChats.peers??[]){
+                  if(!p?.chatId)continue;
                   prePeers[p.chatId]=true;
                   if(p.isMaster===true)preOwner=p.chatId;
-                  if(!privIds.has(p.chatId)){privList.unshift({chatId:p.chatId,name:p.name||p.displayName||p.chatId});privIds.add(p.chatId);}
+                  if(!privIds.has(p.chatId)){privList.unshift({chatId:p.chatId,name:p.name||p.chatId});privIds.add(p.chatId);}
+                }
+                for(const g of cfgChats.groups??[]){
+                  if(!g?.chatId)continue;
+                  preGroups[g.chatId]=true;
+                  if(!grpIds.has(g.chatId)){grpList.unshift({chatId:g.chatId,name:g.name||g.chatId});grpIds.add(g.chatId);}
+                }
+              }else{
+                for(const p of existing){
+                  if(!p?.chatId)continue;
+                  if(p.chatType==='group'){
+                    preGroups[p.chatId]=true;
+                    if(!grpIds.has(p.chatId)){grpList.unshift({chatId:p.chatId,name:p.name||p.displayName||p.chatId});grpIds.add(p.chatId);}
+                  }else{
+                    prePeers[p.chatId]=true;
+                    if(p.isMaster===true)preOwner=p.chatId;
+                    if(!privIds.has(p.chatId)){privList.unshift({chatId:p.chatId,name:p.name||p.displayName||p.chatId});privIds.add(p.chatId);}
+                  }
                 }
               }
               setDiscovered({...res,privateChats:privList,groups:grpList});
@@ -333,9 +352,10 @@
                 setOwnerChatId(preOwner);
               }
               const restoredCount=Object.keys(prePeers).length+Object.keys(preGroups).length;
-              setNotice(`已读取 ${privList.length} 个私聊与 ${grpList.length} 个群聊${restoredCount?`（已自动回填原有 ${restoredCount} 个授权聊天${preOwner?'与主人绑定':''}）`:'（仅聊天身份，不含正文）'}。`);
-            })},h(Icon,{name:'sessions',size:14}),busyOp==='discoverChats'?'读取中…':'读取微信聊天与群列表'),
-          !currentAccount?h('span',{className:'yuyu-muted',style:{fontSize:12}},'请先完成第 2 步扫描微信账号并自动读取或导入密钥'):null),
+              setNotice(`已读取 ${privList.length} 个私聊与 ${grpList.length} 个群聊${restoredCount?`（已自动回填原有 ${restoredCount} 个已配置聊天${preOwner?'与主人绑定':''}）`:'（仅聊天身份，不含正文）'}。`);
+            });}},h(Icon,{name:'sessions',size:14}),busyOp==='discoverChats'?'读取中…':'读取微信聊天与群列表'),
+          !effectiveAccount?h('span',{className:'yuyu-muted',style:{fontSize:12}},'请先完成第 2 步扫描微信账号并自动读取或导入密钥'):null),
+        h('p',{className:'yuyu-muted',style:{margin:'0 0 8px',fontSize:12}},'提示：刚加入的微信新群若暂未出现在列表中，请先在微信里打开该群发一句消息，再点上方「读取微信聊天与群列表」。'),
         discovered?h('div',null,
           h('input',{className:'yuyu-input',style:{width:'100%',marginBottom:10},placeholder:'搜索联系人或群聊名…',value:chatFilter,onChange:e=>setChatFilter(e.target.value)}),
           h('div',{className:'yuyu-grid-2',style:{gap:12}},
@@ -370,15 +390,15 @@
                 .filter(g=>selectedGroups[g.chatId])
                 .map(g=>({chatId:g.chatId,name:g.name||g.chatId}));
               if(!peers.length&&!groups.length){setErr('请至少勾选一个私聊或群聊');return;}
-              const sameBound=Boolean(currentAccount?.accountId&&(status?.boundAccountId===currentAccount.accountId||(!status?.boundAccountId&&status?.hasConfig)));
+              const sameBound=Boolean(effectiveAccount?.accountId&&(status?.boundAccountId===effectiveAccount.accountId||(!status?.boundAccountId&&status?.hasConfig)));
               if(sameBound&&Array.isArray(data?.peers)&&data.peers.length){
                 const nextIds=new Set([...peers.map(p=>`private:${p.chatId}`),...groups.map(g=>`group:${g.chatId}`)]);
-                const revoked=data.peers.filter(p=>p?.chatId&&p.replying!==false&&!nextIds.has(`${p.chatType==='group'?'group':'private'}:${p.chatId}`));
+                const revoked=data.peers.filter(p=>p?.chatId&&!nextIds.has(`${p.chatType==='group'?'group':'private'}:${p.chatId}`));
                 const prevOwner=data.peers.find(p=>p?.chatType!=='group'&&p.isMaster===true)?.chatId??'';
                 const ownerChanged=Boolean(prevOwner&&prevOwner!==ownerChatId);
                 if((revoked.length>0||ownerChanged)&&typeof window!=='undefined'&&typeof window.confirm==='function'){
                   const parts=[];
-                  if(revoked.length>0)parts.push(`撤销原有 ${revoked.length} 个已授权聊天的回复权限并取消其待发草稿`);
+                  if(revoked.length>0)parts.push(`移除原有 ${revoked.length} 个已配置聊天的监听与回复权限并取消其待发草稿`);
                   if(ownerChanged)parts.push(ownerChatId?'变更主人账号绑定':'解除原有主人绑定');
                   if(!window.confirm(`本次保存将${parts.join('，并')}。确认继续保存吗？`))return;
                 }
@@ -386,14 +406,15 @@
               const ownerObj=peers.find(p=>p.isMaster);
               void runWizard('applyConfig',{
                 ...(selectedPython?{pythonPath:selectedPython}:{}),
-                dbRoot:currentAccount.dbRoot,
-                accountDirectory:currentAccount.accountDirectory,
-                accountId:currentAccount.accountId,
+                dbRoot:effectiveAccount.dbRoot,
+                accountDirectory:effectiveAccount.accountDirectory,
+                accountId:effectiveAccount.accountId,
                 ownerChatId:ownerObj?.chatId,
                 ownerName:ownerObj?.name,
                 selectedPeers:peers,
                 selectedGroups:groups,
                 startNow,
+                ...(wizardBaseVersion!=null?{expectedConfigVersion:wizardBaseVersion}:{}),
               },async res=>{
                 const st=res?.bridgeState??'';
                 if(!res?.started){

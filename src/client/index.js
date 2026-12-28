@@ -9,7 +9,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
   const runtimeStates={ready:'运行中',starting:'正在启动','loading-ui':'正在准备微信',stopped:'已暂停',stopping:'正在停止','worker-stopped':'微信连接已停止','worker-start-failed':'微信连接启动失败','worker-start-timeout':'微信连接启动超时','dispatcher-error':'会话处理暂时中断','chat-unavailable':'部分会话暂不可用',disabled:'未配置私聊','source-unavailable':'消息读取暂不可用','queue-capacity':'入站队列已满','storage-capacity':'缓存空间已满'};
   const outStatus={pending:'待发',leased:'正在核对目标',executing:'正在发送',confirmed:'已确认',unknown:'发送结果待核对',failed:'失败',expired:'已过期',cancelled:'已取消'};
   const inboundState={received:'已收到',processing:'正在生成',ignored:'已跳过',failed:'处理失败',expired:'入站已过期','outbox-created':'已生成回复'};
-  const problems={'blocked:uia-unavailable':'微信聊天界面不可用','blocked:profile-unavailable':'无法核对微信名片','blocked:dialog-open':'微信里有其他弹窗','blocked:account-mismatch':'微信登录账号不一致','blocked:target-mismatch':'当前聊天与授权目标不一致','blocked:foreground-unavailable':'微信暂时无法显示在前台','blocked:draft-busy':'输入框里已有草稿','blocked:fullscreen':'前台正在全屏，等待可发送时机','blocked:source-unavailable':'消息数据库暂不可用','blocked:ui-guard':'操作前核对未通过','blocked:group-anchor-unavailable':'群聊锚点消息已滚出视口','blocked:group-window-unverified':'群聊窗口核对未通过','blocked:group-chat-unavailable':'打不开目标群聊','blocked:popup-open':'微信里有弹窗需要先关掉','blocked:source-changed':'原消息已撤回或被改，已取消回复','blocked:ValueError:source-observation-identity-conflict':'消息观察记录冲突，已暂停推进','blocked:ValueError:':'内部数据校验异常','blocked:RuntimeError:':'桥接同步暂时受阻','source-unavailable':'消息读取暂不可用','chat-unavailable':'部分私聊或群聊同步暂不可用','queue-capacity':'入站队列已满','storage-warning':'本地传输缓存接近 256 MiB 上限，已触发预警','storage-capacity':'本地传输缓存已达上限','event-too-large':'存在单条超限事件被暂时隔离','worker-stopped':'微信连接已停止','worker-start-failed':'微信连接未能启动','worker-start-timeout':'微信连接启动超时','dispatcher-error':'会话处理暂时中断'};
+  const problems={'blocked:uia-unavailable':'微信聊天界面不可用','blocked:profile-unavailable':'无法核对微信名片','blocked:dialog-open':'微信里有其他弹窗','blocked:account-mismatch':'微信登录账号不一致','blocked:target-mismatch':'当前聊天与授权目标不一致','blocked:foreground-unavailable':'微信暂时无法显示在前台','blocked:draft-busy':'输入框里已有草稿','blocked:fullscreen':'前台正在全屏，等待可发送时机','blocked:source-unavailable':'发送前核对消息库暂不可用','blocked:memory-source-invalid':'历史记忆来源校验未通过，已拦截发送（可尝试重置该会话）','blocked:ui-guard':'操作前核对未通过','blocked:group-anchor-unavailable':'群聊锚点消息已滚出视口','blocked:group-window-unverified':'群聊窗口核对未通过','blocked:group-chat-unavailable':'打不开目标群聊','blocked:popup-open':'微信里有弹窗需要先关掉','blocked:source-changed':'原消息已撤回或被改，已取消回复','blocked:ValueError:source-observation-identity-conflict':'消息观察记录冲突，已暂停推进','blocked:ValueError:':'内部数据校验异常','blocked:RuntimeError:':'桥接同步暂时受阻','source-unavailable':'消息读取暂不可用','chat-unavailable':'部分私聊或群聊同步暂不可用','queue-capacity':'入站队列已满','storage-warning':'本地传输缓存接近 256 MiB 上限，已触发预警','storage-capacity':'本地传输缓存已达上限','event-too-large':'存在单条超限事件被暂时隔离','worker-stopped':'微信连接已停止','worker-start-failed':'微信连接未能启动','worker-start-timeout':'微信连接启动超时','dispatcher-error':'会话处理暂时中断'};
   const problemText=code=>{
     if(code==='blocked:memory-source-changed')return '历史来源已撤回或被改，已阻止本次发送';
     if(!code)return null;
@@ -1660,6 +1660,111 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
     const [savingModelKey,setSavingModelKey]=React.useState('');
     const [modelNotice,setModelNotice]=React.useState('');
     const [modelErr,setModelErr]=React.useState('');
+    // 方案 A：会话页 1 步直达「+ 添加私聊 / 群聊」
+    const [pickerOpen,setPickerOpen]=React.useState(false);
+    const [pickerBusy,setPickerBusy]=React.useState('');
+    const [pickerErr,setPickerErr]=React.useState('');
+    const [pickerNotice,setPickerNotice]=React.useState('');
+    const [pickerFilter,setPickerFilter]=React.useState('');
+    const [pickerAccount,setPickerAccount]=React.useState(null);
+    const [pickerData,setPickerData]=React.useState(null);
+    const [pickerPeers,setPickerPeers]=React.useState({});
+    const [pickerGroups,setPickerGroups]=React.useState({});
+    const [pickerOwner,setPickerOwner]=React.useState('');
+    const [pickerBaseVersion,setPickerBaseVersion]=React.useState(null);
+
+    const loadPickerChats=async()=>{
+      setPickerOpen(true);setPickerBusy('discover');setPickerErr('');setPickerNotice('');
+      const baseVer=Number.isSafeInteger(data?.configVersion)?data.configVersion:null;
+      setPickerBaseVersion(baseVer);
+      try{
+        const st=await call('wechatWizard',{values:{op:'status'}});
+        if(!st?.boundAccount){
+          throw new Error('尚未完成微信初始配置，请先前往「设置 → 微信一键接入向导」完成绑定。');
+        }
+        setPickerAccount(st.boundAccount);
+        const res=await call('wechatWizard',{values:{
+          op:'discoverChats',
+          dbRoot:st.boundAccount.dbRoot,
+          accountDirectory:st.boundAccount.accountDirectory,
+          accountId:st.boundAccount.accountId,
+        }});
+        if(res?.ok===false)throw new Error((res.error||'读取微信聊天列表失败')+(res.hint?`（${res.hint}）`:''));
+        const privList=[...(res.privateChats??[])];
+        const grpList=[...(res.groups??[])];
+        const privIds=new Set(privList.map(c=>c.chatId));
+        const grpIds=new Set(grpList.map(g=>g.chatId));
+        const prePeers={},preGroups={};
+        let preOwner='';
+        const cfgChats=st.configuredChats;
+        for(const p of cfgChats?.peers??[]){
+          if(!p?.chatId)continue;
+          prePeers[p.chatId]=true;
+          if(p.isMaster===true)preOwner=p.chatId;
+          if(!privIds.has(p.chatId)){privList.unshift({chatId:p.chatId,name:p.name||p.chatId});privIds.add(p.chatId);}
+        }
+        for(const g of cfgChats?.groups??[]){
+          if(!g?.chatId)continue;
+          preGroups[g.chatId]=true;
+          if(!grpIds.has(g.chatId)){grpList.unshift({chatId:g.chatId,name:g.name||g.chatId});grpIds.add(g.chatId);}
+        }
+        setPickerData({privateChats:privList,groups:grpList});
+        setPickerPeers(prePeers);
+        setPickerGroups(preGroups);
+        setPickerOwner(preOwner);
+        setPickerNotice(`已读取 ${privList.length} 个私聊与 ${grpList.length} 个群聊（已保留原有 ${Object.keys(prePeers).length+Object.keys(preGroups).length} 个已配置聊天）。`);
+      }catch(e){
+        setPickerErr(e?.message||'读取微信聊天列表失败');
+      }finally{
+        setPickerBusy('');
+      }
+    };
+
+    const savePickerChats=async()=>{
+      if(!pickerAccount||!pickerData)return;
+      const nextPeers=(pickerData.privateChats??[])
+        .filter(c=>pickerPeers[c.chatId]||c.chatId===pickerOwner)
+        .map(c=>({chatId:c.chatId,name:c.name||c.chatId,isMaster:c.chatId===pickerOwner}));
+      const nextGroups=(pickerData.groups??[])
+        .filter(g=>pickerGroups[g.chatId])
+        .map(g=>({chatId:g.chatId,name:g.name||g.chatId}));
+      if(!nextPeers.length&&!nextGroups.length){setPickerErr('请至少保留一个私聊或群聊');return;}
+      const nextIds=new Set([...nextPeers.map(p=>`private:${p.chatId}`),...nextGroups.map(g=>`group:${g.chatId}`)]);
+      const removed=peers.filter(p=>p?.chatId&&!nextIds.has(`${p.chatType==='group'?'group':'private'}:${p.chatId}`));
+      const prevOwner=peers.find(p=>p?.chatType!=='group'&&p.isMaster===true)?.chatId??'';
+      const ownerChanged=Boolean(prevOwner&&prevOwner!==pickerOwner);
+      if((removed.length>0||ownerChanged)&&typeof window!=='undefined'&&typeof window.confirm==='function'){
+        const parts=[];
+        if(removed.length>0)parts.push(`移除原有 ${removed.length} 个已配置聊天的监听与回复权限并取消其待发草稿`);
+        if(ownerChanged)parts.push(pickerOwner?'变更主人账号绑定':'解除原有主人绑定');
+        if(!window.confirm(`本次保存将${parts.join('，并')}。确认继续吗？`))return;
+      }
+      setPickerBusy('save');setPickerErr('');setPickerNotice('');
+      try{
+        const ownerObj=nextPeers.find(p=>p.isMaster);
+        const startNow=data?.state!=='stopped';
+        const res=await call('wechatWizard',{values:{
+          op:'applyConfig',
+          dbRoot:pickerAccount.dbRoot,
+          accountDirectory:pickerAccount.accountDirectory,
+          accountId:pickerAccount.accountId,
+          ownerChatId:ownerObj?.chatId,
+          ownerName:ownerObj?.name,
+          selectedPeers:nextPeers,
+          selectedGroups:nextGroups,
+          startNow,
+          ...(pickerBaseVersion!=null?{expectedConfigVersion:pickerBaseVersion}:{}),
+        }});
+        if(res?.ok===false)throw new Error((res.error||'保存聊天名单失败')+(res.hint?`（${res.hint}）`:''));
+        setPickerOpen(false);
+        setModelNotice(`已更新聊天名单（私聊 ${nextPeers.length} · 群聊 ${nextGroups.length}），微信桥接已平滑生效。`);
+        await props.onRefresh?.();
+      }catch(e){
+        setPickerErr(e?.message||'保存聊天名单失败');
+      }finally{
+        setPickerBusy('');
+      }
+    };
     React.useEffect(()=>{
       const ac=new AbortController();
       call('models',null,ac.signal).then(res=>{
@@ -1811,7 +1916,10 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
         h('button',{type:'button',className:'yuyu-pill','aria-pressed':sortByActive,onClick:()=>setSortByActive(v=>!v)},'按最近活跃')));
 
     const rowsList=peers.length===0
-      ?h('p',{className:'yuyu-muted',style:{margin:0}},'还没有发现任何聊天。微信里出现过会话后，这里会自动列出来。')
+      ?h('p',{className:'yuyu-muted',style:{margin:0}},
+          data?.hasWechatConfig
+            ?(registry?.enabled?'还没有发现任何聊天。微信里出现过会话后，这里会自动列出来。':'当前为白名单模式，点击右上角「+ 添加私聊 / 群聊」即可勾选需要聊天的群或好友。')
+            :'尚未接入微信。前往「设置 → 微信一键接入向导」完成 3 步绑定后即可在此管理聊天。')
       :(filtered.length===0
         ?h('p',{className:'yuyu-muted',style:{margin:0}},'没有符合筛选条件的聊天。')
         :h('div',null,...filtered.map((p,i)=>{
@@ -1907,6 +2015,52 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
 
     const pendingRemCount=Array.isArray(data?.proactive?.reminders?.pending)?data.proactive.reminders.pending.length:0;
 
+    const pickerQ=pickerFilter.trim().toLowerCase();
+    const pickerPrivList=(pickerData?.privateChats??[]).filter(c=>!pickerQ||(c.name||'').toLowerCase().includes(pickerQ)||(c.chatId||'').toLowerCase().includes(pickerQ));
+    const pickerGrpList=(pickerData?.groups??[]).filter(g=>!pickerQ||(g.name||'').toLowerCase().includes(pickerQ)||(g.chatId||'').toLowerCase().includes(pickerQ));
+    const pickerDrawer=pickerOpen
+      ?h('div',{className:'yuyu-subcard',style:{marginBottom:12,borderColor:'var(--yuyu-accent-border, rgba(110,55,95,0.35))'}},
+          h('div',{className:'yuyu-row',style:{justifyContent:'space-between',flexWrap:'wrap',gap:8,marginBottom:8}},
+            h('strong',{style:{fontSize:13.5}},'添加或调整授权聊天（白名单 1 步直达）'),
+            h('div',{className:'yuyu-row',style:{gap:6}},
+              h('button',{type:'button',className:'yuyu-btn','data-size':'sm',disabled:!!pickerBusy,onClick:()=>void loadPickerChats()},
+                h(Icon,{name:'refresh',size:12}),pickerBusy==='discover'?'读取中…':'重新读取微信列表'),
+              h('button',{type:'button',className:'yuyu-btn','data-size':'sm',disabled:!!pickerBusy,onClick:()=>setPickerOpen(false)},'收起'))),
+          h('p',{className:'yuyu-muted',style:{margin:'0 0 8px',fontSize:12}},
+            '勾上新加的微信群保存后会自动平滑重启微信连接（约 2~3 秒）并立刻开启接话。刚加的新群若暂未出现，请先在微信里打开该群发一句消息再点「重新读取微信列表」。'),
+          pickerErr?h('div',{className:'yuyu-alert yuyu-banner',role:'alert',style:{margin:'0 0 8px'}},h(Icon,{name:'alert',size:14}),h('span',null,pickerErr)):null,
+          pickerNotice?h('p',{className:'yuyu-muted',role:'status',style:{margin:'0 0 8px',fontSize:12}},pickerNotice):null,
+          pickerData?h('div',null,
+            h('input',{className:'yuyu-input',style:{width:'100%',marginBottom:8},placeholder:'搜索微信群名或联系人…',value:pickerFilter,onChange:e=>setPickerFilter(e.target.value)}),
+            h('div',{className:'yuyu-grid-2',style:{gap:10}},
+              h('div',{className:'yuyu-subcard'},
+                h('strong',{style:{fontSize:12.5}},`授权群聊（已选 ${Object.keys(pickerGroups).filter(k=>pickerGroups[k]).length}/100）`),
+                h('div',{style:{maxHeight:210,overflowY:'auto',marginTop:6,display:'flex',flexDirection:'column',gap:5}},
+                  pickerGrpList.length===0?h('span',{className:'yuyu-muted',style:{fontSize:12}},'无匹配群聊'):null,
+                  ...pickerGrpList.slice(0,80).map(g=>h('label',{key:g.chatId,style:{display:'flex',alignItems:'center',gap:6,cursor:'pointer',fontSize:12.5}},
+                    h('input',{type:'checkbox',checked:!!pickerGroups[g.chatId],onChange:()=>setPickerGroups(prev=>({...prev,[g.chatId]:!prev[g.chatId]}))}),
+                    h('span',{style:{overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}},`${g.name||g.chatId}${g.memberCount?`（${g.memberCount}人）`:''}`))),
+                  pickerGrpList.length>80?h('span',{className:'yuyu-muted',style:{fontSize:11.5}},`仅展示前 80 / ${pickerGrpList.length} 个，请用上方搜索框定位`):null)),
+              h('div',{className:'yuyu-subcard'},
+                h('strong',{style:{fontSize:12.5}},`私聊对象（已选 ${Object.keys(pickerPeers).filter(k=>pickerPeers[k]||k===pickerOwner).length}/20）`),
+                h('div',{style:{maxHeight:210,overflowY:'auto',marginTop:6,display:'flex',flexDirection:'column',gap:5}},
+                  pickerPrivList.length===0?h('span',{className:'yuyu-muted',style:{fontSize:12}},'无匹配私聊'):null,
+                  ...pickerPrivList.slice(0,80).map(c=>h('div',{key:c.chatId,style:{display:'flex',alignItems:'center',justifyContent:'space-between',gap:6,fontSize:12.5}},
+                    h('label',{style:{display:'flex',alignItems:'center',gap:6,cursor:'pointer',minWidth:0}},
+                      h('input',{type:'checkbox',checked:!!pickerPeers[c.chatId],onChange:()=>setPickerPeers(prev=>{
+                        const next=!prev[c.chatId];
+                        if(!next&&c.chatId===pickerOwner)setPickerOwner('');
+                        return {...prev,[c.chatId]:next};
+                      })}),
+                      h('span',{style:{overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}},c.name||c.chatId)),
+                    h('button',{type:'button',className:'yuyu-btn','data-size':'sm','data-primary':pickerOwner===c.chatId,
+                      onClick:()=>{setPickerOwner(c.chatId);setPickerPeers(prev=>({...prev,[c.chatId]:true}));}},pickerOwner===c.chatId?'★ 主人':'设为主人'))),
+                  pickerPrivList.length>80?h('span',{className:'yuyu-muted',style:{fontSize:11.5}},`仅展示前 80 / ${pickerPrivList.length} 个，请用上方搜索框定位`):null))),
+            h('div',{className:'yuyu-form-footer',style:{marginTop:10}},
+              h('button',{type:'button',className:'yuyu-btn','data-primary':true,disabled:!!pickerBusy,onClick:()=>void savePickerChats()},
+                h(Icon,{name:'check',size:13}),pickerBusy==='save'?'保存并重启连接中…':'保存并生效'))):null)
+      :null;
+
     return h('div',{className:'yuyu-pane'},
       h(SubTabs,{
         ariaLabel:'会话与提醒子分区',
@@ -1919,7 +2073,17 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
         ],
       }),
       sub==='chats'?h('div',null,
-        h(Card,{title:'全部聊天',icon:'sessions',right:h(Tag,{tone:registry?.enabled?'info':'idle'},registry?.enabled?'自动发现已开启':'白名单模式')},
+        h(Card,{title:'全部聊天',icon:'sessions',
+          right:h('div',{className:'yuyu-row',style:{gap:8}},
+            data?.hasWechatConfig
+              ?h('button',{type:'button',className:'yuyu-btn','data-size':'sm','data-primary':!pickerOpen,disabled:!!pickerBusy,
+                  onClick:()=>pickerOpen?setPickerOpen(false):void loadPickerChats()},
+                  h(Icon,{name:'sessions',size:13}),pickerBusy==='discover'?'读取中…':(pickerOpen?'收起添加面板':'+ 添加私聊 / 群聊'))
+              :(props.onOpenWechatWizard
+                ?h('button',{type:'button',className:'yuyu-btn','data-size':'sm','data-primary':true,onClick:()=>props.onOpenWechatWizard()},'去接入微信 →')
+                :null),
+            h(Tag,{tone:registry?.enabled?'info':'idle'},registry?.enabled?'自动发现已开启':'白名单模式'))},
+          pickerDrawer,
           toolbar,
           modelErr?h('div',{className:'yuyu-alert yuyu-banner',role:'alert',style:{margin:'0 0 8px'}},h(Icon,{name:'alert',size:15}),h('span',null,modelErr)):null,
           modelNotice?h('p',{className:'yuyu-muted',role:'status',style:{margin:'0 0 8px'}},modelNotice):null,
@@ -5728,6 +5892,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
     const [selectedPeers,setSelectedPeers]=React.useState({});
     const [selectedGroups,setSelectedGroups]=React.useState({});
     const [startNow,setStartNow]=React.useState(true);
+    const [wizardBaseVersion,setWizardBaseVersion]=React.useState(null);
 
     const loadStatus=React.useCallback(async signal=>{
       setLoading(true);
@@ -5841,6 +6006,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
 
     const accounts=Array.isArray(scanResult?.accounts)?scanResult.accounts:[];
     const currentAccount=accounts.find(a=>`${a.dbRoot}::${a.accountDirectory}`===selectedAccountKey)??accounts[0]??null;
+    const effectiveAccount=currentAccount??status?.boundAccount??null;
     const driver=status?.driver??{installed:false};
     const driverReady=Boolean(driver.installed&&driver.dbImportable&&driver.uiaImportable&&driver.workerCompatible!==false);
     const pythons=Array.isArray(status?.pythons)?status.pythons:[];
@@ -6003,14 +6169,17 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
         right:discovered?h(Tag,{tone:'ok'},`私聊 ${discovered.privateChats?.length??0} · 群聊 ${discovered.groups?.length??0}`):null},
         h('div',{className:'yuyu-row',style:{flexWrap:'wrap',gap:8,marginBottom:10}},
           h('button',{type:'button',className:'yuyu-btn','data-primary':driverReady&&status?.hasKeys&&!discovered,
-            disabled:!currentAccount||!status?.hasKeys||!!busyOp,
-            onClick:()=>void runWizard('discoverChats',{
+            disabled:!effectiveAccount||!status?.hasKeys||!!busyOp,
+            onClick:()=>{
+              setWizardBaseVersion(Number.isSafeInteger(data?.configVersion)?data.configVersion:null);
+              void runWizard('discoverChats',{
               ...(selectedPython?{pythonPath:selectedPython}:{}),
-              dbRoot:currentAccount.dbRoot,
-              accountDirectory:currentAccount.accountDirectory,
-              accountId:currentAccount.accountId,
+              dbRoot:effectiveAccount.dbRoot,
+              accountDirectory:effectiveAccount.accountDirectory,
+              accountId:effectiveAccount.accountId,
             },res=>{
-              const sameBound=Boolean(currentAccount?.accountId&&(status?.boundAccountId===currentAccount.accountId||(!status?.boundAccountId&&status?.hasConfig)));
+              const sameBound=Boolean(effectiveAccount?.accountId&&(status?.boundAccountId===effectiveAccount.accountId||(!status?.boundAccountId&&status?.hasConfig)));
+              const cfgChats=sameBound?status?.configuredChats:null;
               const existing=sameBound&&Array.isArray(data?.peers)?data.peers:[];
               const privList=[...(res.privateChats??[])];
               const grpList=[...(res.groups??[])];
@@ -6019,15 +6188,29 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
               const prePeers={};
               const preGroups={};
               let preOwner='';
-              for(const p of existing){
-                if(!p?.chatId||p.replying===false)continue;
-                if(p.chatType==='group'){
-                  preGroups[p.chatId]=true;
-                  if(!grpIds.has(p.chatId)){grpList.unshift({chatId:p.chatId,name:p.name||p.displayName||p.chatId});grpIds.add(p.chatId);}
-                }else{
+              if(cfgChats){
+                for(const p of cfgChats.peers??[]){
+                  if(!p?.chatId)continue;
                   prePeers[p.chatId]=true;
                   if(p.isMaster===true)preOwner=p.chatId;
-                  if(!privIds.has(p.chatId)){privList.unshift({chatId:p.chatId,name:p.name||p.displayName||p.chatId});privIds.add(p.chatId);}
+                  if(!privIds.has(p.chatId)){privList.unshift({chatId:p.chatId,name:p.name||p.chatId});privIds.add(p.chatId);}
+                }
+                for(const g of cfgChats.groups??[]){
+                  if(!g?.chatId)continue;
+                  preGroups[g.chatId]=true;
+                  if(!grpIds.has(g.chatId)){grpList.unshift({chatId:g.chatId,name:g.name||g.chatId});grpIds.add(g.chatId);}
+                }
+              }else{
+                for(const p of existing){
+                  if(!p?.chatId)continue;
+                  if(p.chatType==='group'){
+                    preGroups[p.chatId]=true;
+                    if(!grpIds.has(p.chatId)){grpList.unshift({chatId:p.chatId,name:p.name||p.displayName||p.chatId});grpIds.add(p.chatId);}
+                  }else{
+                    prePeers[p.chatId]=true;
+                    if(p.isMaster===true)preOwner=p.chatId;
+                    if(!privIds.has(p.chatId)){privList.unshift({chatId:p.chatId,name:p.name||p.displayName||p.chatId});privIds.add(p.chatId);}
+                  }
                 }
               }
               setDiscovered({...res,privateChats:privList,groups:grpList});
@@ -6037,9 +6220,10 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
                 setOwnerChatId(preOwner);
               }
               const restoredCount=Object.keys(prePeers).length+Object.keys(preGroups).length;
-              setNotice(`已读取 ${privList.length} 个私聊与 ${grpList.length} 个群聊${restoredCount?`（已自动回填原有 ${restoredCount} 个授权聊天${preOwner?'与主人绑定':''}）`:'（仅聊天身份，不含正文）'}。`);
-            })},h(Icon,{name:'sessions',size:14}),busyOp==='discoverChats'?'读取中…':'读取微信聊天与群列表'),
-          !currentAccount?h('span',{className:'yuyu-muted',style:{fontSize:12}},'请先完成第 2 步扫描微信账号并自动读取或导入密钥'):null),
+              setNotice(`已读取 ${privList.length} 个私聊与 ${grpList.length} 个群聊${restoredCount?`（已自动回填原有 ${restoredCount} 个已配置聊天${preOwner?'与主人绑定':''}）`:'（仅聊天身份，不含正文）'}。`);
+            });}},h(Icon,{name:'sessions',size:14}),busyOp==='discoverChats'?'读取中…':'读取微信聊天与群列表'),
+          !effectiveAccount?h('span',{className:'yuyu-muted',style:{fontSize:12}},'请先完成第 2 步扫描微信账号并自动读取或导入密钥'):null),
+        h('p',{className:'yuyu-muted',style:{margin:'0 0 8px',fontSize:12}},'提示：刚加入的微信新群若暂未出现在列表中，请先在微信里打开该群发一句消息，再点上方「读取微信聊天与群列表」。'),
         discovered?h('div',null,
           h('input',{className:'yuyu-input',style:{width:'100%',marginBottom:10},placeholder:'搜索联系人或群聊名…',value:chatFilter,onChange:e=>setChatFilter(e.target.value)}),
           h('div',{className:'yuyu-grid-2',style:{gap:12}},
@@ -6074,15 +6258,15 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
                 .filter(g=>selectedGroups[g.chatId])
                 .map(g=>({chatId:g.chatId,name:g.name||g.chatId}));
               if(!peers.length&&!groups.length){setErr('请至少勾选一个私聊或群聊');return;}
-              const sameBound=Boolean(currentAccount?.accountId&&(status?.boundAccountId===currentAccount.accountId||(!status?.boundAccountId&&status?.hasConfig)));
+              const sameBound=Boolean(effectiveAccount?.accountId&&(status?.boundAccountId===effectiveAccount.accountId||(!status?.boundAccountId&&status?.hasConfig)));
               if(sameBound&&Array.isArray(data?.peers)&&data.peers.length){
                 const nextIds=new Set([...peers.map(p=>`private:${p.chatId}`),...groups.map(g=>`group:${g.chatId}`)]);
-                const revoked=data.peers.filter(p=>p?.chatId&&p.replying!==false&&!nextIds.has(`${p.chatType==='group'?'group':'private'}:${p.chatId}`));
+                const revoked=data.peers.filter(p=>p?.chatId&&!nextIds.has(`${p.chatType==='group'?'group':'private'}:${p.chatId}`));
                 const prevOwner=data.peers.find(p=>p?.chatType!=='group'&&p.isMaster===true)?.chatId??'';
                 const ownerChanged=Boolean(prevOwner&&prevOwner!==ownerChatId);
                 if((revoked.length>0||ownerChanged)&&typeof window!=='undefined'&&typeof window.confirm==='function'){
                   const parts=[];
-                  if(revoked.length>0)parts.push(`撤销原有 ${revoked.length} 个已授权聊天的回复权限并取消其待发草稿`);
+                  if(revoked.length>0)parts.push(`移除原有 ${revoked.length} 个已配置聊天的监听与回复权限并取消其待发草稿`);
                   if(ownerChanged)parts.push(ownerChatId?'变更主人账号绑定':'解除原有主人绑定');
                   if(!window.confirm(`本次保存将${parts.join('，并')}。确认继续保存吗？`))return;
                 }
@@ -6090,14 +6274,15 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
               const ownerObj=peers.find(p=>p.isMaster);
               void runWizard('applyConfig',{
                 ...(selectedPython?{pythonPath:selectedPython}:{}),
-                dbRoot:currentAccount.dbRoot,
-                accountDirectory:currentAccount.accountDirectory,
-                accountId:currentAccount.accountId,
+                dbRoot:effectiveAccount.dbRoot,
+                accountDirectory:effectiveAccount.accountDirectory,
+                accountId:effectiveAccount.accountId,
                 ownerChatId:ownerObj?.chatId,
                 ownerName:ownerObj?.name,
                 selectedPeers:peers,
                 selectedGroups:groups,
                 startNow,
+                ...(wizardBaseVersion!=null?{expectedConfigVersion:wizardBaseVersion}:{}),
               },async res=>{
                 const st=res?.bridgeState??'';
                 if(!res?.started){
@@ -6507,6 +6692,114 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
           effective?.hiddenOrdinaryCount>0
             ?h('p',{className:'yuyu-muted',style:{margin:'8px 0 0'}},'另有 ',effective.hiddenOrdinaryCount,' 个普通会话未展开，均遵循默认会话隔离。')
             :null)));
+  };
+
+  const DiagLogCard=({data})=>{
+    const [items,setItems]=React.useState([]);
+    const [chatLabels,setChatLabels]=React.useState({});
+    const [todayFile,setTodayFile]=React.useState('');
+    const [level,setLevel]=React.useState('all');
+    const [modFilter,setModFilter]=React.useState('all');
+    const [loading,setLoading]=React.useState(false);
+    const [exporting,setExporting]=React.useState(false);
+    const [notice,setNotice]=React.useState('');
+    const [err,setErr]=React.useState('');
+
+    const loadLogs=React.useCallback(async(nextLevel=level,nextMod=modFilter)=>{
+      setLoading(true);setErr('');
+      try{
+        const res=await call('diagLogs',{values:{op:'list',level:nextLevel,module:nextMod,limit:200}});
+        setItems(Array.isArray(res?.items)?res.items:[]);
+        setChatLabels(res?.chatLabels&&typeof res.chatLabels==='object'?res.chatLabels:{});
+        setTodayFile(res?.todayFile||'');
+      }catch(e){
+        setErr(e?.message||'读取运行日志失败');
+      }finally{
+        setLoading(false);
+      }
+    },[level,modFilter]);
+
+    React.useEffect(()=>{void loadLogs(level,modFilter);},[level,modFilter]);
+
+    const doExport=async mode=>{
+      setExporting(true);setErr('');setNotice('');
+      try{
+        const res=await call('diagLogs',{values:{op:'export',level,module:modFilter,limit:250}});
+        const text=String(res?.text||'');
+        if(!text)throw new Error('暂无可导出的诊断内容');
+        if(mode==='copy'){
+          if(navigator?.clipboard?.writeText){
+            await navigator.clipboard.writeText(text);
+            setNotice('已复制脱敏排障报告到剪贴板，可直接发给开发者排查。');
+          }else{
+            throw new Error('当前环境不支持剪贴板写入，请改用「下载排障文件」。');
+          }
+        }else{
+          const blob=new Blob([text],{type:'text/plain;charset=utf-8'});
+          const url=URL.createObjectURL(blob);
+          const a=document.createElement('a');
+          a.href=url;
+          a.download=res?.fileName||`yuyu-diag-${new Date().toISOString().slice(0,10)}.txt`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(()=>URL.revokeObjectURL(url),1000);
+          setNotice(`已导出脱敏排障文件 ${a.download}。`);
+        }
+      }catch(e){
+        setErr(e?.message||'导出排障报告失败');
+      }finally{
+        setExporting(false);
+      }
+    };
+
+    const fmtEntryTime=ms=>{
+      if(!Number.isFinite(ms))return '--:--:--';
+      const d=new Date(ms);
+      return `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}:${String(d.getSeconds()).padStart(2,'0')}`;
+    };
+
+    const shown=[...items].reverse();
+    return h(Card,{title:'运行日志与一键排障',icon:'activity',
+      right:h('div',{className:'yuyu-row',style:{gap:6}},
+        h('button',{type:'button',className:'yuyu-btn','data-size':'sm',disabled:loading,onClick:()=>void loadLogs(level,modFilter)},
+          h(Icon,{name:'refresh',size:12}),loading?'刷新中…':'刷新'),
+        h('button',{type:'button',className:'yuyu-btn','data-size':'sm',disabled:exporting,onClick:()=>void doExport('copy')},'一键复制脱敏报告'),
+        h('button',{type:'button',className:'yuyu-btn','data-size':'sm','data-primary':true,disabled:exporting,onClick:()=>void doExport('download')},
+          h(Icon,{name:'download',size:12}),'导出排障文件 (.txt)'))},
+      h('p',{className:'yuyu-muted',style:{margin:'0 0 8px',fontSize:12}},
+        `日志自动按天脱敏落盘于 ~/.dsh/yuyu-v3/logs/${todayFile||'yuyu-YYYY-MM-DD.jsonl'}（保留 7 天，已自动隐藏聊天正文、微信号与所有密钥；本机查看时自动映射群名，导出报告仅保留匿名短指纹）。`),
+      h('div',{className:'yuyu-row',style:{flexWrap:'wrap',gap:6,marginBottom:8}},
+        ...[['all','全部级别'],['warn','仅警告与错误'],['error','仅错误']].map(([id,label])=>
+          h('button',{key:id,type:'button',className:'yuyu-pill','aria-pressed':level===id,onClick:()=>setLevel(id)},label)),
+        h('span',{className:'yuyu-muted',style:{margin:'0 4px'}},'|'),
+        ...[['all','全部模块'],['worker','微信投递/零焦点'],['host.delivery','宿主投递'],['host.dispatcher','模型与生成'],['host','桥接与向导']].map(([id,label])=>
+          h('button',{key:id,type:'button',className:'yuyu-pill','aria-pressed':modFilter===id,onClick:()=>setModFilter(id)},label))),
+      notice?h('p',{className:'yuyu-muted',role:'status',style:{margin:'0 0 8px',color:'var(--yuyu-ok, #2e7d5b)',fontSize:12}},notice):null,
+      err?h('div',{className:'yuyu-alert yuyu-banner',role:'alert',style:{margin:'0 0 8px'}},h(Icon,{name:'alert',size:14}),h('span',null,err)):null,
+      shown.length===0
+        ?h('p',{className:'yuyu-muted',style:{margin:0,fontSize:12.5}},'当前筛选条件下暂无日志记录。')
+        :h('div',{style:{maxHeight:300,overflowY:'auto',border:'1px solid var(--yuyu-border, rgba(120,90,110,0.18))',borderRadius:10,padding:'6px 8px',background:'var(--yuyu-surface-sub, rgba(255,255,255,0.45))',fontFamily:'ui-monospace, Consolas, monospace',fontSize:11.5,lineHeight:1.55}},
+            ...shown.map((it,idx)=>{
+              const lv=String(it.level||'info');
+              const lvColor=lv==='error'?'var(--yuyu-err, #b42318)':(lv==='warn'?'var(--yuyu-warn, #b54708)':'var(--yuyu-muted, #666)');
+              const chatLabel=it.chatHash&&chatLabels[it.chatHash]?chatLabels[it.chatHash]:(it.chatHash?`${it.chatType||'chat'}:${it.chatHash}`:(it.chatType||''));
+              const bits=[
+                it.outcome?`outcome=${it.outcome}`:'',
+                it.code&&it.code!==it.outcome?`code=${it.code}`:'',
+                chatLabel?`[${chatLabel}]`:'',
+                it.bubbles!=null?`${it.bubbles}气泡`:'',
+                it.latencyMs!=null?`${it.latencyMs}ms`:'',
+                it.reason?`reason=${it.reason}`:'',
+                it.detail?`detail=${it.detail}`:'',
+                it.marks?`marks=${JSON.stringify(it.marks)}`:'',
+              ].filter(Boolean).join(' · ');
+              return h('div',{key:`${it.at}-${idx}`,style:{padding:'3px 0',borderBottom:idx<shown.length-1?'1px dashed rgba(120,90,110,0.12)':'none',overflowWrap:'anywhere'}},
+                h('span',{style:{color:'var(--yuyu-muted, #777)',marginRight:6}},fmtEntryTime(it.at)),
+                h('span',{style:{color:lvColor,fontWeight:600,marginRight:6}},lv.toUpperCase()),
+                h('span',{style:{fontWeight:600,marginRight:6}},`${it.module}.${it.stage}`),
+                h('span',null,bits||'—'));
+            })));
   };
 
   const Settings=props=>{
@@ -6946,6 +7239,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
           h('div',{className:'yuyu-grid-2'},
             h(Card,{title:'人设与能力',icon:'core'},h(KV,{items:abilityItems})),
             h(Card,{title:'健康与构建',icon:'activity'},h(KV,{items:healthItems}))),
+          h(DiagLogCard,{data}),
           h(Card,{title:'备份',icon:'download'},
             h('p',{className:'yuyu-muted',style:{margin:'0 0 10px'}},hasWechat?'备份会先暂停微信连接，完成后需手动在「总览」页点击「恢复微信」。':'一键热备原生记忆库、人物手帐、双本日记与人设快照到本地目录（无需微信即可使用）。'),
             h('button',{className:'yuyu-btn','data-tone':hasWechat?'danger':undefined,'data-primary':!hasWechat,disabled:!!props.busy,onClick:()=>props.onAction('backup')},h(Icon,{name:'download',size:14}),hasWechat?'暂停并备份':'立即本地备份'),
@@ -7269,7 +7563,7 @@ window.__ModuleLoader__.load({id:'@yvyv/dsh-plugin-yuyu',factory:require=>{
     if(activeTab==='overview'){
       body=h(Overview,{data,onAction:control,busy:['pause','resume','pauseDesktop','resumeDesktop'].includes(busy),lowPowerBusy:busy,onLowPowerAction:lowPowerAction,onOpenLowPowerSettings:openLowPowerSettings,onOpenSettings:openSettings,onOpenModelCenter:openModelCenter,onOpenWechatWizard:openWechatWizard,onOpenSessions:openSessions,onOpenBili:openBili,onRetryBiliSync:retryBiliSync,actionError:''});
     }else if(activeTab==='sessions'){
-      body=h(Sessions,{data,uiWorkspace:props.uiWorkspace,busy,defaultSub:tab==='proactive'?'reminders':'chats',pendingSubRef:pendingSessionSub,onReplying:setReplying,onSetChatModel:setChatModel,onToggleTrustedChat:toggleTrustedChat,onToggleTrustedRecentBridge:toggleTrustedRecentBridge,onReset:resetSessions,onResetChat:resetChat,initialSearchRef:pendingSessionFilter,onSaveProactive:(values,expectedVersion)=>saveSettings('proactive',values,expectedVersion),onTriggerProactive:triggerProactive,onReminderCreate:createReminder,onReminderCancel:cancelReminder});
+      body=h(Sessions,{data,uiWorkspace:props.uiWorkspace,busy,defaultSub:tab==='proactive'?'reminders':'chats',pendingSubRef:pendingSessionSub,onReplying:setReplying,onSetChatModel:setChatModel,onToggleTrustedChat:toggleTrustedChat,onToggleTrustedRecentBridge:toggleTrustedRecentBridge,onReset:resetSessions,onResetChat:resetChat,onRefresh:refresh,onOpenWechatWizard:openWechatWizard,initialSearchRef:pendingSessionFilter,onSaveProactive:(values,expectedVersion)=>saveSettings('proactive',values,expectedVersion),onTriggerProactive:triggerProactive,onReminderCreate:createReminder,onReminderCancel:cancelReminder});
     }else if(activeTab==='memory'){
       body=h(Memory,{data,query,setQuery,items,onSearch:doSearch,onClearItems:clearSearchItems,onMemoryMutated:handleMemoryMutated,onOpenGallery:openGallery,busy:busy==='search'});
     }else if(activeTab==='journal'){

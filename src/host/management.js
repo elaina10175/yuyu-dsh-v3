@@ -323,6 +323,13 @@ function jsonHandler(service,persona,upload){return async(req,res)=>{
     reply(200,await service.proactiveAdmin(body.action,body.values));break;
    }
    case'backup':reply(200,await service.backupLocal());break;
+   case'diagLogs':{
+    const values=body.values??{};
+    if(body.query!==undefined||typeof values!=='object'||Array.isArray(values))throw new Error('诊断日志参数无效');
+    const allowedKeys=['op','level','module','limit'];
+    if(Object.keys(values).some(k=>!allowedKeys.includes(k)))throw new Error('诊断日志参数无效');
+    reply(200,service.diagLogs(values));break;
+   }
    case'chats':reply(200,{items:service.chats()});break;
    // 逐条打开/关闭回应：这是「先建会话但默认不回」的开关。
    case'replying':{

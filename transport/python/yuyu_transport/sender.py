@@ -5,6 +5,7 @@ from .spool import failure_code
 from .windows_uia import UIBlocked, ZeroFocusUI
 from .chat_names import norm_chat_name
 from .database_reader import SourceUnavailable
+from .message_evidence import MemorySourceInvalid
 
 # Must match the host's WeChat session proof ceiling.
 MAX_WECHAT_SESSION_SOURCES = 768
@@ -12,7 +13,7 @@ MAX_WECHAT_SESSION_SOURCES = 768
 
 class Sender:
     def __init__(self, spool, host, ui, evidence, peers, stop, *, clock=None, ack_seconds=20, before_action=None, verify_group=None,
-                 verify_proactive_private=None):
+                 verify_proactive_private=None, log=None):
         self.spool, self.host, self.ui, self.evidence = spool, host, ui, evidence
         self.peers = {p['chatId']:p for p in peers}; self.stop = stop
         # 自动发现出来的聊天不在启动配置里，但仍然要能发。这里按需合成一条最小 peer：
@@ -22,6 +23,15 @@ class Sender:
         self.ack_seconds, self.before_action = ack_seconds, before_action or (lambda:None)
         self.verify_group = verify_group
         self.verify_proactive_private = verify_proactive_private
+        self.log = log
+
+    def _log(self, level, stage, **fields):
+        if self.log is None:
+            return
+        try:
+            self.log(level, stage, **fields)
+        except Exception:
+            pass
 
     def peer_for(self, chat_id):
         """已配置的聊天优先；否则退回自动发现时登记的形状（没有就 None）。"""
@@ -145,6 +155,16 @@ class Sender:
                 except Exception:
                     # A diagnostic write must never change the delivery outcome or cause a retry.
                     pass
+                level = 'info' if outcome == 'confirmed' else 'warn'
+                self._log(
+                    level,
+                    'delivery_finish',
+                    commandId=command.get('commandId'),
+                    chatType=command.get('chatType'),
+                    chatId=command.get('chatId'),
+                    outcome=outcome,
+                    marks=marks,
+                )
 
     def _process(self, command, mark):
         is_proactive = (command.get('proactiveOrigin') is True
@@ -163,7 +183,7 @@ class Sender:
                 raise UIBlocked('invalid proactive delivery policy')
             sources = command.get('memorySources', [])
             if not isinstance(sources, list) or len(sources) > MAX_WECHAT_SESSION_SOURCES:
-                raise SourceUnavailable('invalid memory source proofs')
+                raise MemorySourceInvalid('invalid memory source proofs')
             if self.check_memory_sources(command, sources):
                 return 'blocked:memory-source-changed'
             mark('initialMemoryChecked')
@@ -194,6 +214,18 @@ class Sender:
             if deferred:
                 baseline['zeroFocus'] = True
             mark('baselineReady')
+        except MemorySourceInvalid as exc:
+            self._log(
+                'warn',
+                'check_memory_sources',
+                commandId=command.get('commandId'),
+                chatType=command.get('chatType'),
+                chatId=command.get('chatId'),
+                outcome='blocked:memory-source-invalid',
+                reason=str(exc),
+            )
+            self.fail_permanent(command, 'blocked:memory-source-invalid')
+            return 'blocked:memory-source-invalid'
         except (UIBlocked, SourceUnavailable) as exc:
             # 只暴露适配器固定诊断，不把 SDK 路径、正文或凭据写入公共状态。
             reasons={'profile identity unavailable or ambiguous':'profile-unavailable','logged-in account mismatch':'account-mismatch',
@@ -215,6 +247,15 @@ class Sender:
                      'test group source message was recalled or changed':'group-source-changed',
                      'private source message was recalled or changed':'source-changed'}
             code = 'blocked:'+reasons.get(str(exc),'source-unavailable' if isinstance(exc,SourceUnavailable) else 'ui-guard')
+            self._log(
+                'warn',
+                'pre_send_guard',
+                commandId=command.get('commandId'),
+                chatType=command.get('chatType'),
+                chatId=command.get('chatId'),
+                outcome=code,
+                reason=str(exc),
+            )
             # 源消息已撤回/改动、目标成员已变化：重试不会变好，反而会让这条 received
             # 命令永久占住同会话，后面的消息全部发不出去。直接失败收尾，让 host 解锁。
             if code in ('blocked:group-source-changed', 'blocked:source-changed', 'blocked:target-mismatch'):
@@ -294,12 +335,41 @@ class Sender:
                     except Exception:
                         return authorization_error() or 'blocked:host-unavailable'
                 return authorization_error()
+            except MemorySourceInvalid as exc:
+                self._log(
+                    'warn',
+                    'before_click',
+                    commandId=command.get('commandId'),
+                    chatType=command.get('chatType'),
+                    chatId=command.get('chatId'),
+                    outcome='blocked:memory-source-invalid',
+                    reason=str(exc),
+                )
+                return 'blocked:memory-source-invalid'
             except (UIBlocked, SourceUnavailable, sqlite3.OperationalError) as exc:
                 if str(exc) in ('target profile ID mismatch', 'proactive target identity changed or ambiguous',
                                 'test group identity changed or ambiguous', 'test group membership changed'):
                     return 'blocked:target-mismatch'
+                self._log(
+                    'warn',
+                    'before_click',
+                    commandId=command.get('commandId'),
+                    chatType=command.get('chatType'),
+                    chatId=command.get('chatId'),
+                    outcome='blocked:source-unavailable',
+                    reason=str(exc),
+                )
                 return authorization_error() or 'blocked:source-unavailable'
-            except Exception:
+            except Exception as exc:
+                self._log(
+                    'warn',
+                    'before_click',
+                    commandId=command.get('commandId'),
+                    chatType=command.get('chatType'),
+                    chatId=command.get('chatId'),
+                    outcome='blocked:pre-send',
+                    reason=type(exc).__name__,
+                )
                 return 'blocked:pre-send'
 
         try:
@@ -310,9 +380,29 @@ class Sender:
                 mark('executionMemoryChecked')
                 self.ui.write(command['text'])
                 reason = authorization_error() if deferred else before_click()
+        except MemorySourceInvalid as exc:
+            self._log(
+                'warn',
+                'executing_memory_check',
+                commandId=command.get('commandId'),
+                chatType=command.get('chatType'),
+                chatId=command.get('chatId'),
+                outcome='blocked:memory-source-invalid',
+                reason=str(exc),
+            )
+            reason = 'blocked:memory-source-invalid'
         except Exception as exc:
             reason = ('blocked:source-unavailable' if isinstance(exc, (SourceUnavailable, sqlite3.OperationalError))
                       else 'blocked:pre-send')
+            self._log(
+                'warn',
+                'executing_write',
+                commandId=command.get('commandId'),
+                chatType=command.get('chatType'),
+                chatId=command.get('chatId'),
+                outcome=reason,
+                reason=str(exc) if isinstance(exc, (SourceUnavailable, sqlite3.OperationalError)) else type(exc).__name__,
+            )
         if reason:
             return self._fail_before_click(command, reason, proof)
         try:
@@ -326,8 +416,8 @@ class Sender:
                 if reason in {
                     'stopped', 'blocked:expired', 'blocked:authorization-revoked', 'blocked:host-unavailable',
                     'blocked:proactive-cancelled', 'blocked:source-unavailable', 'blocked:pre-send',
-                    'blocked:target-mismatch', 'blocked:memory-source-changed', 'blocked:source-changed',
-                    'blocked:group-source-changed',
+                    'blocked:target-mismatch', 'blocked:memory-source-changed', 'blocked:memory-source-invalid',
+                    'blocked:source-changed', 'blocked:group-source-changed',
                 }:
                     return self._fail_before_click(command, reason, proof)
                 if reason in {

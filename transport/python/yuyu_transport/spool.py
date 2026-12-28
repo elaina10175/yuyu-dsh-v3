@@ -213,6 +213,18 @@ class Spool:
         row = self.db.execute("SELECT payload FROM observations WHERE source_id=?", (source_id,)).fetchone()
         return json.loads(row[0]) if row else None
 
+    def has_collected_source(self, source_id):
+        """Return whether this local spool ever collected or observed this wxdb source."""
+        if not isinstance(source_id, str) or not source_id.startswith("wxdb:"):
+            return False
+        return bool(
+            self.db.execute(
+                "SELECT 1 FROM inbound WHERE event_id=? UNION ALL "
+                "SELECT 1 FROM observations WHERE source_id=? LIMIT 1",
+                (source_id, source_id),
+            ).fetchone()
+        )
+
     def observed_ids(self, chat, shard, limit, before=None):
         # Keyset pagination, including observation-only group context and pre-upgrade rows.
         bound = "" if before is None else "AND json_extract(payload,'$.localId')<?"

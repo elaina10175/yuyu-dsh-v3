@@ -113,7 +113,7 @@ export async function loadWakeJudge(config,visionConfig,ctx=null){
   });
 }
 
-export async function startBridge(ctx,workspace,config,{paths={},dataDir=paths.runtimeDir,memoryDir=paths.memoryDir,personaDir=paths.personaDir,embeddingDir=paths.embeddingDir,ownerDir,spawnWorker=spawn,persona=null,core,identityAlign,proactiveServices,tokenUsageStore,extensionHost=null}={}){
+export async function startBridge(ctx,workspace,config,{paths={},dataDir=paths.runtimeDir,memoryDir=paths.memoryDir,personaDir=paths.personaDir,embeddingDir=paths.embeddingDir,ownerDir,spawnWorker=spawn,persona=null,core,identityAlign,proactiveServices,tokenUsageStore,extensionHost=null,diagLog=null}={}){
   validateBridgeConfig(config);
   // Standalone transport tests can own an isolated Core. The host injects its long-lived instance.
   const ownsCore=!core;
@@ -122,11 +122,11 @@ export async function startBridge(ctx,workspace,config,{paths={},dataDir=paths.r
     if(ownsCore)await core.stop();
     throw new Error('请先完成羽羽记忆迁移或恢复');
   }
-  try{return await startWechat(ctx,workspace,config,{dataDir,ownerDir,spawnWorker,core,ownsCore,identityAlign,proactiveServices,tokenUsageStore,extensionHost});}
+  try{return await startWechat(ctx,workspace,config,{dataDir,ownerDir,spawnWorker,core,ownsCore,identityAlign,proactiveServices,tokenUsageStore,extensionHost,diagLog});}
   catch(error){if(ownsCore)await core.stop();throw error;}
 }
 
-async function startWechat(ctx,workspace,config,{dataDir,ownerDir,spawnWorker,core,ownsCore,identityAlign,proactiveServices,tokenUsageStore,extensionHost=null}){
+async function startWechat(ctx,workspace,config,{dataDir,ownerDir,spawnWorker,core,ownsCore,identityAlign,proactiveServices,tokenUsageStore,extensionHost=null,diagLog=null}){
   await mkdir(dataDir,{recursive:true});
   const ledger=new Ledger(path.join(dataDir,'host.sqlite'));
   const reminders=createOwnerRemindersStore(ledger.db);
@@ -142,7 +142,7 @@ async function startWechat(ctx,workspace,config,{dataDir,ownerDir,spawnWorker,co
   const regularGroupSessions=new NativeSessions(ctx,{preset:'yuyu-v3-group'});
   const peers=configuredPeers(config);
   // 聊天登记簿：配置里的 peers/groups 作种子，真实清单由 transport 自动发现补齐。
-  const registry=new ChatRegistry({ledger,accountId:config.accountId,generation:config.generation,seeds:peers});
+  const registry=new ChatRegistry({ledger,accountId:config.accountId,generation:config.generation,seeds:peers,discovery:config.discovery!==false});
   const reminderOwner=()=>registry.list().find(chat=>chat.chatType==='private'&&chat.isMaster===true);
   const {store:memoryStore,persona,embedding,retrieval,indexer,groupLexicon}=core;
   const growth=core.growthFor(config);
@@ -175,7 +175,47 @@ async function startWechat(ctx,workspace,config,{dataDir,ownerDir,spawnWorker,co
   const admin=createMemoryAdmin({memoryStore,personDossier:core.personDossier,growth,groupLexicon,registry,config,retrieval,memory,indexer,embedding,episodes});
   const vision=await loadVision(config.vision,{ctx});
   const wakeJudge=await loadWakeJudge(config,config.vision,ctx);
-  const telemetry=new TelemetryTracker({file:path.join(dataDir,'telemetry.jsonl')});
+  const telemetry=new TelemetryTracker({
+    file:path.join(dataDir,'telemetry.jsonl'),
+    onRecord:diagLog?(ev=>{
+      if(!ev)return;
+      if(ev.type==='delivery'){
+        diagLog.record({
+          at:ev.at,
+          level:ev.outcome==='failed'?'warn':'info',
+          module:'host.delivery',
+          stage:ev.stage||'delivery',
+          outcome:ev.outcome,
+          code:ev.code,
+          detail:ev.hint,
+          chatType:ev.chatType,
+          latencyMs:ev.durationMs,
+        });
+      }else if(ev.type==='turn'||ev.type==='failure'||ev.type==='leak_blocked'){
+        diagLog.record({
+          at:ev.at,
+          level:ev.outcome==='failed'||ev.type==='failure'||ev.type==='leak_blocked'?'warn':'info',
+          module:'host.dispatcher',
+          stage:ev.stage||ev.type,
+          outcome:ev.outcome||(ev.type==='leak_blocked'?'leak-blocked':undefined),
+          code:ev.code||ev.reason,
+          detail:ev.hint,
+          chatType:ev.chatType,
+          bubbles:ev.bubbles,
+          latencyMs:ev.durationMs,
+        });
+      }else if(ev.type==='wake'){
+        diagLog.record({
+          at:ev.at,
+          level:'info',
+          module:'host.wake',
+          stage:'wake',
+          outcome:ev.trigger,
+          chatType:ev.chatType,
+        });
+      }
+    }):null,
+  });
   const privateChat=normalizePrivateChatConfig(config.privateChat);
   const closure=normalizeClosureConfig(config.closure);
   const groupPolicy=normalizeGroupPolicy(config.groupPolicy);
@@ -488,9 +528,14 @@ async function startWechat(ctx,workspace,config,{dataDir,ownerDir,spawnWorker,co
     statusWrites=statusWrites.then(()=>writeFileDurableAtomic(statusFile,payload,{mode:0o600})).catch(()=>{});
   };
   const record=value=>{
-    if(value!==state){state=value;stateSince=Date.now();}
+    const changed=value!==state;
+    if(changed){state=value;stateSince=Date.now();}
     if(value.startsWith('blocked')||['source-unavailable','chat-unavailable','storage-capacity','worker-stopped','dispatcher-error','worker-start-failed','worker-start-timeout'].includes(value))lastProblem={code:value,at:new Date().toISOString()};
     if(value==='confirmed')lastProblem=null;
+    if(changed&&diagLog){
+      const level=(value.startsWith('blocked')||['source-unavailable','chat-unavailable','storage-capacity','worker-stopped','dispatcher-error','worker-start-failed','worker-start-timeout'].includes(value))?'warn':'info';
+      diagLog.record({level,module:'host.bridge',stage:'state',outcome:value});
+    }
     writeStatus();
   };
   let child;
@@ -515,6 +560,7 @@ async function startWechat(ctx,workspace,config,{dataDir,ownerDir,spawnWorker,co
         const item=JSON.parse(line);
         if(item.type==='health'){if(!stopping){workerHealth=sanitizeHealth(item);if(Date.now()-statusWrittenAt>1000)writeStatus();}continue;}
         if(item.type==='hello'){if(!stopping)workerHello=sanitizeHello(item);continue;}
+        if(item.type==='log'){if(!stopping&&diagLog)diagLog.record({...item,module:typeof item.module==='string'&&item.module.startsWith('worker')?item.module:'worker'});continue;}
         if(item.type!=='state'||typeof item.state!=='string'||!/^[a-zA-Z0-9:-]{1,80}$/.test(item.state))continue;
         record(item.state);
         if(item.state==='ready'&&!timer&&!controller.signal.aborted){
@@ -536,6 +582,7 @@ async function startWechat(ctx,workspace,config,{dataDir,ownerDir,spawnWorker,co
               console.error('[yuyu] dispatcher tick failed ('+consecutiveTickErrors+'):',summary);
               workerDiagnostics.push({at:Date.now(),category:'dispatcher-error',summary});
               if(workerDiagnostics.length>10)workerDiagnostics.shift();
+              diagLog?.record({level:'error',module:'host.dispatcher',stage:'tick',outcome:'error',reason:summary});
               if(!stopping&&consecutiveTickErrors>=3)pause('dispatcher-error');
             });
           };
@@ -554,8 +601,9 @@ async function startWechat(ctx,workspace,config,{dataDir,ownerDir,spawnWorker,co
     }
   });
   const workerDiagnostics=[];
-  const pushStderrDiag=chunk=>{
-    const lines=redactDiagnostic(chunk.toString('utf8'))
+  let stderrBuf='';
+  const recordStderrLines=text=>{
+    const lines=redactDiagnostic(text)
       .split(/\r?\n/).map(line=>line.trim()).filter(Boolean);
     const tail=lines.find(line=>/(Error|Exception|Traceback|Failed|Timeout)/i.test(line))??lines.at(-1);
     if(!tail)return;
@@ -563,8 +611,23 @@ async function startWechat(ctx,workspace,config,{dataDir,ownerDir,spawnWorker,co
     const category=/Traceback|Error|Exception/i.test(summary)?'python-exception':'stderr';
     workerDiagnostics.push({at:Date.now(),category,summary});
     if(workerDiagnostics.length>10)workerDiagnostics.shift();
+    diagLog?.record({level:category==='python-exception'?'error':'warn',module:'worker.stderr',stage:category,reason:summary});
+  };
+  const pushStderrDiag=chunk=>{
+    stderrBuf+=chunk.toString('utf8');
+    if(stderrBuf.length>8192){
+      recordStderrLines(stderrBuf);
+      stderrBuf='';
+      return;
+    }
+    const lastNl=stderrBuf.lastIndexOf('\n');
+    if(lastNl>=0){
+      recordStderrLines(stderrBuf.slice(0,lastNl+1));
+      stderrBuf=stderrBuf.slice(lastNl+1);
+    }
   };
   child.stderr.on('data',pushStderrDiag);
+  child.stderr.on('end',()=>{if(stderrBuf.trim()){recordStderrLines(stderrBuf);stderrBuf='';}});
   child.stdin.on('error',()=>{});
   child.stdin.write(JSON.stringify({...config,vision:undefined,groupCapture,dataDir,ownerDir,url:server.url,token})+'\n');
   record('starting');

@@ -61,10 +61,11 @@ function summarizeLatencies(values) {
 }
 
 export class TelemetryTracker {
-  constructor({ file = null, maxFileBytes = MAX_FILE_BYTES, now = Date.now } = {}) {
+  constructor({ file = null, maxFileBytes = MAX_FILE_BYTES, now = Date.now, onRecord = null } = {}) {
     this.file = file;
     this.maxFileBytes = maxFileBytes;
     this.now = now;
+    this.onRecord = typeof onRecord === 'function' ? onRecord : null;
     this.events = [];
     this.observerTimings = [];
     this.#loadRecent();
@@ -105,6 +106,9 @@ export class TelemetryTracker {
         }
         appendFileSync(this.file, JSON.stringify(entry) + '\n', { mode: 0o600 });
       } catch {}
+    }
+    if (this.onRecord) {
+      try { this.onRecord(entry); } catch {}
     }
     return entry;
   }

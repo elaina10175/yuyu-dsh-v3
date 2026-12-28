@@ -24,9 +24,9 @@ const cleanName = (value, fallback) => {
 };
 
 export class ChatRegistry {
-  constructor({ledger, accountId, generation, seeds, now = Date.now}) {
+  constructor({ledger, accountId, generation, seeds, discovery = true, now = Date.now}) {
     if (!ledger) throw new TypeError('聊天登记簿需要账本');
-    Object.assign(this, {ledger, accountId, generation, now});
+    Object.assign(this, {ledger, accountId, generation, discovery: discovery !== false, now});
     this.cache = null;
     this.seeds = Array.isArray(seeds) ? seeds : [];
     if (Array.isArray(seeds)) this.seed();
@@ -36,6 +36,8 @@ export class ChatRegistry {
    * 把配置里的 peers/groups/testGroup 写成种子条目。
    * 种子每次启动都会 upsert，但**只补传输侧事实**（名字/成员/触发词），
    * 不覆盖用户已经改过的 replying 与焦点策略——否则重启会把手动关掉的回应又打开。
+   * 同时把已从配置移除的旧 configured 聊天停用并标为 removed（或 discovery=true 时降为 discovered），
+   * 避免 host.sqlite 与 bridge.local.json 脱节。
    */
   seed() {
     const at = this.now();
@@ -44,9 +46,42 @@ export class ChatRegistry {
     const ownerId = !conflict && owners.size === 1 ? [...owners][0] : null;
     this.ledger.tx(() => {
       this.ledger.reconcileOwner(this.accountId, this.generation, ownerId, conflict, at);
+      this.reconcileRemovedSeeds(at);
       this.seedChats(at, ownerId);
     });
     this.cache = null;
+  }
+
+  reconcileRemovedSeeds(at) {
+    const seedKeys = new Set(
+      this.seeds
+        .filter(p => p?.chatId)
+        .map(p => `${p.chatType === GROUP ? GROUP : PRIVATE}:${p.chatId}`),
+    );
+    const rows = this.ledger.listChats(this.accountId, this.generation);
+    for (const row of rows) {
+      if (seedKeys.has(`${row.chat_type}:${row.chat_id}`)) continue;
+      if (this.discovery) {
+        if (row.source !== 'configured') continue;
+      } else {
+        if (row.source === 'removed' && !row.replying) continue;
+      }
+      if (row.replying) {
+        if (typeof this.ledger.setReplyingInTx === 'function') {
+          this.ledger.setReplyingInTx(this.accountId, this.generation, row.chat_type, row.chat_id, false, at);
+        } else {
+          this.ledger.setReplying(this.accountId, this.generation, row.chat_type, row.chat_id, false, at);
+        }
+      }
+      this.ledger.setChatSource?.(
+        this.accountId,
+        this.generation,
+        row.chat_type,
+        row.chat_id,
+        this.discovery ? 'discovered' : 'removed',
+        at,
+      );
+    }
   }
 
   seedChats(at, ownerId) {
@@ -54,6 +89,7 @@ export class ChatRegistry {
       if (!peer?.chatId) continue;
       const chatType = peer.chatType === GROUP ? GROUP : PRIVATE;
       const existing = this.ledger.getChat(this.accountId, this.generation, chatType, peer.chatId);
+      const treatAsFresh = !existing || existing.source === 'removed';
       this.ledger.upsertChat(this.accountId, this.generation, {
         chatType,
         chatId: peer.chatId,
@@ -65,18 +101,18 @@ export class ChatRegistry {
         members: peer.members ?? null,
         triggerText: peer.triggerText ?? null,
         triggerSenderId: peer.triggerSenderId ?? null,
-        // 种子里没写 replying 的，保持既有值；首次登记默认「回」——
+        // 种子里没写 replying 的，保持既有值；首次登记或曾被移除后重新加入时默认「回」——
         // 配置里显式列出来的聊天本来就是被授权过的。
-        replying: peer.replying ?? (existing ? undefined : true),
+        replying: peer.replying ?? (treatAsFresh ? true : undefined),
         source: 'configured',
       }, at);
     }
   }
 
-  /** 登记的聊天清单（面板/调度共用）。 */
-  list({cached = false} = {}) {
-    if (cached && this.cache) return this.cache;
-    this.cache = this.ledger.listChats(this.accountId, this.generation).map(row => ({
+  /** 登记的聊天清单（面板/调度共用；默认过滤已从白名单移除的 removed 行）。 */
+  list({cached = false, includeRemoved = false} = {}) {
+    if (cached && !includeRemoved && this.cache) return this.cache;
+    const all = this.ledger.listChats(this.accountId, this.generation).map(row => ({
       chatId: row.chat_id,
       chatType: row.chat_type,
       displayName: cleanName(row.display_name, row.chat_id),
@@ -91,7 +127,9 @@ export class ChatRegistry {
       source: row.source,
       defaultModel: parseDefaultModel(row.default_model),
     }));
-    return this.cache;
+    const active = all.filter(chat => chat.source !== 'removed');
+    this.cache = active;
+    return includeRemoved ? all : active;
   }
 
   /** dispatcher 用的按 chatId 查表（每 tick 重建，发现新聊天立刻生效）。 */
@@ -107,7 +145,8 @@ export class ChatRegistry {
   }
 
   has(chatType, chatId) {
-    return this.ledger.getChat(this.accountId, this.generation, chatType, chatId) != null;
+    const row = this.ledger.getChat(this.accountId, this.generation, chatType, chatId);
+    return row != null && row.source !== 'removed';
   }
 
   /**
@@ -154,6 +193,10 @@ export class ChatRegistry {
   }
 
   setReplying(chatType, chatId, replying) {
+    if (replying && !this.discovery) {
+      const existing = this.ledger.getChat(this.accountId, this.generation, chatType, chatId);
+      if (existing?.source === 'removed') return false;
+    }
     const result = this.ledger.setReplying(this.accountId, this.generation, chatType, chatId, replying, this.now());
     this.cache = null;
     return result.changes > 0;

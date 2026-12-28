@@ -74,11 +74,19 @@ function bindings({ selectedPeers = [], selectedGroups = [], ownerChatId, ownerN
 }
 
 export function createWechatWizard(options) {
-  const { home, getConfig = () => null, bridgeState = () => 'disabled', restart } = options;
+  const { home, getConfig = () => null, bridgeState = () => 'disabled', restart, diagLog = null } = options;
   const driver = createDriverManager(options);
   const keysFile = path.join(home, 'keys.json');
   const configFile = path.join(home, 'bridge.local.json');
   const save = options.saveConfig ?? (config => writeFileDurableAtomic(configFile, JSON.stringify(config, null, 2), { ownerOnly: true }));
+
+  function resolveAccountInput(values) {
+    const current = getConfig();
+    if (!values?.dbRoot && !values?.accountDirectory && !values?.accountId && current?.dbRoot && current?.accountDirectory && current?.accountId) {
+      return account({ dbRoot: current.dbRoot, accountDirectory: current.accountDirectory, accountId: current.accountId });
+    }
+    return account(values);
+  }
 
   async function assertNoOtherBoundAccount(targetAccountId) {
     const file = path.join(home, 'runtime', 'transport.sqlite');
@@ -104,13 +112,15 @@ export function createWechatWizard(options) {
   }
 
   async function applyConfig(values) {
-    const source = account(values);
+    const source = resolveAccountInput(values);
     const current = getConfig();
     const same = current?.accountId === source.accountId;
     const chats = bindings(values, same ? current : null);
     const generation = await assertNoOtherBoundAccount(source.accountId);
     if (values.startNow !== undefined && typeof values.startNow !== 'boolean') throw Error('启动选项无效');
-    const pythonPath = pythonCommand(await driver.select(values.pythonPath, values.startNow !== false, { preferManaged: true }));
+    const requestedPython = values.pythonPath ?? (same && current?.pythonPath && await isFile(current.pythonPath) ? current.pythonPath : undefined);
+    const pythonPath = pythonCommand(await driver.select(requestedPython, values.startNow !== false, { preferManaged: true }));
+    const resolvedKeysFile = localPath(values.keysFile ?? (same && current?.keysFile ? current.keysFile : keysFile));
     let inheritedVision;
     if (!same && !current?.vision) {
       try {
@@ -124,7 +134,7 @@ export function createWechatWizard(options) {
       memoryBackend: 'native', memoryEnabled: true, mediaEnabled: inheritedVision?.enabled === true,
       ...(same ? current : { vision: inheritedVision, lowPower: await readLowPowerConfig(path.join(home, 'low-power.config.json')) }),
       version: 1, mode: 'test-private', generation: same ? current.generation : generation ?? randomUUID(),
-      ...source, pythonPath, keysFile: localPath(values.keysFile ?? keysFile),
+      ...source, pythonPath, keysFile: resolvedKeysFile,
       ...chats, testGroup: undefined, discovery: false, paused: values.startNow === false,
     });
     if (!await isFile(pythonPath)) throw Error('Python 解释器不存在');
@@ -133,13 +143,23 @@ export function createWechatWizard(options) {
     await loadKeys(config.keysFile);
     await save(config);
     await restart(config);
+    diagLog?.record({
+      level: 'info',
+      module: 'host.wizard',
+      stage: 'apply_config',
+      outcome: config.paused ? 'saved-paused' : 'saved-started',
+      detail: `peers=${config.peers.length},groups=${config.groups.length},discovery=${config.discovery}`,
+    });
     return { ok: true, configPath: configFile, started: !config.paused, bridgeState: bridgeState() };
   }
 
   async function discover(values) {
-    const source = account(values);
-    const python = await driver.select(values.pythonPath, true);
-    const file = localPath(values.keysFile ?? keysFile);
+    const source = resolveAccountInput(values);
+    const current = getConfig();
+    const same = current?.accountId === source.accountId;
+    const requestedPython = values.pythonPath ?? (same && current?.pythonPath && await isFile(current.pythonPath) ? current.pythonPath : undefined);
+    const python = await driver.select(requestedPython, true);
+    const file = localPath(values.keysFile ?? (same && current?.keysFile ? current.keysFile : keysFile));
     await loadKeys(file);
     await mkdir(home, { recursive: true });
     const temp = await mkdtemp(path.join(home, 'discover-'));
@@ -164,10 +184,33 @@ export function createWechatWizard(options) {
       case 'status': {
         const pythons = await driver.statusProbe(values.pythonPath);
         const selected = driver.preferred(pythons);
+        const current = getConfig();
+        const boundAccount = current?.dbRoot && current?.accountDirectory && current?.accountId
+          ? {
+            dbRoot: current.dbRoot,
+            accountDirectory: current.accountDirectory,
+            accountId: current.accountId,
+            discovery: current.discovery !== false,
+          }
+          : null;
+        const configuredChats = current
+          ? {
+            peers: (current.peers ?? []).map(p => ({
+              chatId: p.chatId,
+              name: p.displayName ?? p.alias ?? p.chatId,
+              isMaster: p.isMaster === true,
+            })),
+            groups: (current.groups ?? []).map(g => ({
+              chatId: g.chatId,
+              name: g.displayName ?? g.chatId,
+            })),
+          }
+          : null;
         return {
           ok: true, pythons, pythonPath: selected?.pythonPath ?? null, driver: selected ?? { installed: false },
           installJob: driver.snapshot(), hasKeys: await isFile(keysFile), keysFile,
-          hasConfig: await isFile(configFile), boundAccountId: getConfig()?.accountId ?? null, bridgeState: bridgeState(),
+          hasConfig: await isFile(configFile), boundAccountId: current?.accountId ?? null,
+          boundAccount, configuredChats, bridgeState: bridgeState(),
         };
       }
       case 'installDriver': return driver.start(values, upload);

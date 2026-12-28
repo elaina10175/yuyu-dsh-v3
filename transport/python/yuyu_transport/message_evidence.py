@@ -11,8 +11,13 @@ from .media import MEDIA_TYPES
 from .wechat_pat import PAT_TYPE, decode_pat_row
 
 
+class MemorySourceInvalid(ValueError):
+    """Deterministic invalid or unauthorized memory source proof (never retry)."""
+
+
 class MessageEvidence:
-    def __init__(self, source, allowed_chats, clock=None, window_ms=35000, group_observer=None, source_observation=None):
+    def __init__(self, source, allowed_chats, clock=None, window_ms=35000, group_observer=None,
+                 source_observation=None, collected_source=None):
         self.source = source
         # allowed_chats 与 capture 共用同一个 ChatSet；自动发现新增的聊天立刻可取证。
         self.allowed = allowed_chats if hasattr(allowed_chats, "add") else ChatSet(allowed_chats)
@@ -20,11 +25,39 @@ class MessageEvidence:
         self.window_ms = window_ms
         self.group_observer = group_observer
         self.source_observation = source_observation
+        self.collected_source = collected_source
+
+    @staticmethod
+    def _table_name(chat_id):
+        return 'Msg_' + hashlib.md5(chat_id.encode()).hexdigest()
+
+    @staticmethod
+    def _valid_chat_id(chat_id, chat_type):
+        if not isinstance(chat_id, str) or not chat_id or len(chat_id) > 128:
+            return False
+        if any(ord(ch) < 32 or ch in '\r\n\t/\\' for ch in chat_id):
+            return False
+        if chat_type == 'group':
+            return chat_id.endswith('@chatroom') and len(chat_id) > len('@chatroom')
+        if chat_type == 'private':
+            return not chat_id.endswith('@chatroom')
+        return False
 
     def table(self, chat_id):
         if chat_id not in self.allowed:
             raise ValueError('chat not allowed for evidence')
-        return 'Msg_' + hashlib.md5(chat_id.encode()).hexdigest()
+        return self._table_name(chat_id)
+
+    def _memory_source_table(self, proof):
+        chat_id = proof['chatId']
+        chat_type = proof['chatType']
+        if chat_id in self.allowed:
+            return self._table_name(chat_id)
+        if not self._valid_chat_id(chat_id, chat_type):
+            raise MemorySourceInvalid('invalid memory source chat id')
+        if self.collected_source and self.collected_source(proof['sourceEventId']):
+            return self._table_name(chat_id)
+        raise MemorySourceInvalid('memory source chat not allowed')
 
     def group_origin_current(self, command, peer):
         """Recalled or edited rows cannot authorize a group reply."""
@@ -171,16 +204,18 @@ class MessageEvidence:
                 shard, local_id = cursor['shard'], cursor['localId']
                 if (not isinstance(shard, str) or type(local_id) is not int or local_id <= 0
                         or proof['chatType'] not in ('private', 'group')):
-                    raise ValueError('invalid memory source')
+                    raise MemorySourceInvalid('invalid memory source')
                 identity = 'wxdb:' + hashlib.sha256(encoded([
                     self.source.account_id, self.source.generation, proof['chatId'], shard, local_id
                 ]).encode()).hexdigest()
                 if identity != proof['sourceEventId']:
-                    raise ValueError('memory source identity mismatch')
-                self.table(proof['chatId'])
+                    raise MemorySourceInvalid('memory source identity mismatch')
+                table = self._memory_source_table(proof)
+            except MemorySourceInvalid:
+                raise
             except (KeyError, TypeError, ValueError) as exc:
-                raise SourceUnavailable('invalid memory source proof') from exc
-            by_shard.setdefault(shard, []).append((local_id, proof))
+                raise MemorySourceInvalid('invalid memory source proof') from exc
+            by_shard.setdefault(shard, []).append((local_id, proof, table))
         shards = set(self.source.shards())
         for shard, entries in by_shard.items():
             if shard not in shards:
@@ -188,8 +223,7 @@ class MessageEvidence:
             with self.source.open(shard) as conn:
                 maps = {shard: {int(r[0]): r[1] for r in conn.execute('SELECT rowid,user_name FROM Name2Id')}}
                 verified_tables = set()
-                for local_id, proof in entries:
-                    table = self.table(proof['chatId'])
+                for local_id, proof, table in entries:
                     if table not in verified_tables:
                         if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
                             raise SourceUnavailable('memory source table unavailable')

@@ -37,6 +37,7 @@ import {createBiliInterestSync} from '../bili/interest-sync.js';
 import {createIdentityAlign} from '../bili/identity-align.js';
 import {createExtensionHost} from '../extensions/host.js';
 import {installYuyuCuaIsolation} from './dsh-compat.js';
+import {DiagnosticLogger,chatHashOf} from './diag-log.js';
 
 import {createHash,randomUUID} from 'node:crypto';
 
@@ -73,6 +74,14 @@ export async function apply(ctx,config={}) {
   const version=JSON.parse(await readFile(new URL('../../package.json',import.meta.url),'utf8')).version;
   const paths=nativePaths(ctx);
   const dataDir=paths.runtimeDir;
+  const diagLog=new DiagnosticLogger({dir:ctx.dshHomePath('yuyu-v3','logs')});
+  diagLog.record({
+    level:'info',
+    module:'host.lifecycle',
+    stage:'boot',
+    outcome:'initialized',
+    detail:`version=${version},hasWechatConfig=${Boolean(configured)},discovery=${configured?configured.discovery!==false:'none'}`,
+  });
   const core=await createCore(ctx,{...paths,dataDir,config:configured,localPersonaDir:fileURLToPath(new URL('../../persona/',import.meta.url))});
   const surfcoreDir=core.native?null:ctx.dshHomePath('surfcore');
   const biliExtDataDir=path.join(paths.extDataDir,'bilibili');
@@ -115,7 +124,7 @@ export async function apply(ctx,config={}) {
   const ownerConflict=bridge=>Boolean(bridge && (bridge.peers.filter(p=>p.isMaster===true).length>1 ||
     core.identity?.wechatOwnerConflict?.(bridge.accountId)));
   const safeBridge=bridge=>ownerConflict(bridge)?{...bridge,peers:bridge.peers.map(p=>({...p,isMaster:false}))}:bridge;
-  const boot=bridge=>startBridge(ctx,workspace,safeBridge(bridge),{paths,dataDir,ownerDir:ctx.dshHomePath('yuyu-v3','owners'),core,identityAlign,tokenUsageStore,extensionHost,
+  const boot=bridge=>startBridge(ctx,workspace,safeBridge(bridge),{paths,dataDir,ownerDir:ctx.dshHomePath('yuyu-v3','owners'),core,identityAlign,tokenUsageStore,extensionHost,diagLog,
     proactiveServices:{biliApi,biliFeed,biliConfig:effectiveBiliBridgeConfig,config:proactiveConfig,
       active:()=>!stopped.signal.aborted&&!backupInProgress&&configured?.paused!==true}});
   const running=()=>runtime&&!['stopped','stopping','worker-stopped','worker-start-failed','worker-start-timeout','dispatcher-error'].includes(runtime.state);
@@ -370,7 +379,10 @@ export async function apply(ctx,config={}) {
     queueExports();
   });
   const seedOwner=bridge=>{
-    if(bridge)new ChatRegistry({ledger,accountId:bridge.accountId,generation:bridge.generation,seeds:configuredPeers(safeBridge(bridge))});
+    if(bridge){
+      const safe=safeBridge(bridge);
+      new ChatRegistry({ledger,accountId:safe.accountId,generation:safe.generation,seeds:configuredPeers(safe),discovery:safe.discovery!==false});
+    }
   };
   seedOwner(configured);
   let biliTimer,interestTimer;
@@ -635,19 +647,13 @@ export async function apply(ctx,config={}) {
     return {restarted,sync};
   }
   const wizard=createWechatWizard({
-    home:ctx.dshHomePath('yuyu-v3'),signal:stopped.signal,getConfig:()=>configured,saveConfig,
+    home:ctx.dshHomePath('yuyu-v3'),signal:stopped.signal,getConfig:()=>configured,saveConfig,diagLog,
     bridgeState:()=>runtime?.state??(configured?'stopped':'disabled'),
     async restart(next){
       await runtime?.stop();
       runtime=undefined;
       core.updateWechatPolicy(next);
       seedOwner(next);
-      const {accountId,generation}=next;
-      const selected=new Set(configuredPeers(next).map(chat=>[chat.chatType,chat.chatId].join(':')));
-      for(const chat of ledger.listChats(accountId,generation)){
-        const replying=selected.has([chat.chat_type,chat.chat_id].join(':'));
-        if(replying!==Boolean(chat.replying))ledger.setReplying(accountId,generation,chat.chat_type,chat.chat_id,replying);
-      }
       stopped.signal.throwIfAborted();
       if(!next.paused)runtime=await boot(next);
       queueExports();
@@ -891,6 +897,48 @@ export async function apply(ctx,config={}) {
         memory:core.store&&!backupInProgress?{...bridge.memory,...manage('memoryAdmin','diagnostics')}:null};
     },
     searchMemory(query,options){return manage('searchMemory',query,options);},
+    diagLogs(options={}){
+      const op=options?.op==='export'?'export':'list';
+      const level=['all','warn','error'].includes(options?.level)?options.level:'all';
+      const moduleFilter=typeof options?.module==='string'&&/^[a-zA-Z0-9._-]{1,32}$/.test(options.module)?options.module:'all';
+      const limit=Math.max(1,Math.min(400,Math.trunc(Number(options?.limit)||200)));
+      const bridge=bridgeSnapshot();
+      if(op==='export'){
+        const meta={
+          pluginVersion:version,
+          bridgeState:bridge.state,
+          hasWechatConfig:Boolean(configured),
+          discovery:configured?configured.discovery!==false:null,
+          peersCount:Array.isArray(bridge.peers)?bridge.peers.length:0,
+          replyingCount:Array.isArray(bridge.peers)?bridge.peers.filter(p=>p.replying!==false).length:0,
+          lastProblem:bridge.lastProblem?.code??null,
+          health:bridge.health?{
+            state:bridge.health.state,
+            lastReadOkAgeSec:bridge.health.lastReadOkAgeSec,
+            consecutiveReadFailures:bridge.health.consecutiveReadFailures,
+            openCommands:bridge.health.openCommands,
+            inboundUnacked:bridge.health.inboundUnacked,
+            chats:bridge.health.chats,
+            chatsFailing:bridge.health.chatsFailing,
+          }:null,
+          build:bridge.build?{
+            loaded:bridge.build.loaded?.version??null,
+            disk:bridge.build.disk?.version??null,
+            python:bridge.build.worker?.python??null,
+            transportMatches:bridge.build.transportMatches,
+          }:null,
+        };
+        const text=diagLog.exportText({meta,traces:bridge.deliveryTraces??[],limit,level,module:moduleFilter});
+        return {ok:true,fileName:`yuyu-diag-${new Date().toISOString().slice(0,10)}.txt`,text};
+      }
+      const res=diagLog.query({limit,level,module:moduleFilter});
+      const chatLabels={};
+      for(const p of bridge.peers??[]){
+        const h=chatHashOf(p?.chatId);
+        if(h&&p?.name)chatLabels[h]=p.name;
+      }
+      return {...res,chatLabels};
+    },
     modelCenterAdmin(op,values={},signal){
       const run=async()=>{
         stopped.signal.throwIfAborted();

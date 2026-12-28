@@ -14,8 +14,13 @@ export function withWechatRegistry(file, config, run) {
       const ledger = { listChats: (account, epoch) => db.prepare(
         'SELECT * FROM chats WHERE account_id=? AND generation=? ORDER BY chat_type,display_name'
       ).all(account, epoch) };
-      const persisted = new ChatRegistry({ ledger, accountId: config.accountId, generation: config.generation });
-      for (const chat of persisted.list()) byKey.set(JSON.stringify([chat.chatType, chat.chatId]), chat);
+      const persisted = new ChatRegistry({ ledger, accountId: config.accountId, generation: config.generation, discovery: config?.discovery !== false });
+      const activeIds = new Set(seeds.map(chat => JSON.stringify([chat.chatType, chat.chatId])));
+      for (const chat of persisted.list()) {
+        const k = JSON.stringify([chat.chatType, chat.chatId]);
+        if (config?.discovery === false && !activeIds.has(k)) continue;
+        byKey.set(k, chat);
+      }
     }
   } catch (error) {
     if (![5, 6].includes(error?.errcode) && !/SQLITE_(?:BUSY|LOCKED)|database is locked/iu.test(error?.message)) throw error;

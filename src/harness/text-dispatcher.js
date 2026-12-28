@@ -2096,6 +2096,10 @@ export class TextDispatcher {
     const chars = chat?.chars ?? fallback?.chars ?? this.crossTalk.chars;
     if (!mode || mode === 'off') return null;
     if (event.chatType === 'group' && mode !== 'all') return null;
+    const maxCrossTalkAgeMs = 12 * 3600 * 1000;
+    const minSentAt = Number.isFinite(event.sentAt) && event.sentAt > maxCrossTalkAgeMs
+      ? event.sentAt - maxCrossTalkAgeMs
+      : 0;
     const rows = this.ledger.db.prepare(`SELECT rowid AS rid,event_id AS eventId,
       json_extract(payload,'$.chatId') AS chatId,
       json_extract(payload,'$.chatType') AS chatType,
@@ -2106,19 +2110,22 @@ export class TextDispatcher {
       WHERE json_extract(payload,'$.accountId')=? AND json_extract(payload,'$.generation')=?
         AND ${inboundOriginSql}
         AND json_extract(payload,'$.chatId')<>? AND json_extract(payload,'$.sentAt')<=?
+        AND json_extract(payload,'$.sentAt')>=?
         AND state<>'cancelled' AND NOT EXISTS (SELECT 1 FROM wechat_revocations r WHERE r.source_id=inbox.event_id)
         AND (?<>'private-sees-groups' OR json_extract(payload,'$.chatType')='group')
         ${this.groupCaptureScope}
-      ORDER BY rowid DESC LIMIT 40`).all(this.accountId, this.generation, event.chatId, event.sentAt, mode);
+      ORDER BY rowid DESC LIMIT 40`).all(this.accountId, this.generation, event.chatId, event.sentAt, minSentAt, mode);
     const lines = [];
     for (const row of rows) {
       if (lines.length >= messages) break;
       if (row.kind !== 'text' || !row.chatId || row.chatId === event.chatId) continue;
       if (row.senderId && row.senderId === row.chatId) continue;
+      // 跳过已从当前授权名单移除的聊天，避免停采群的旧消息被持续注入私聊上下文
+      const peer = this.chatOf(row.chatId);
+      if (this.registry && (!peer || peer.source === 'removed')) continue;
       if (!this.boundary.canRead(event, { ...row, accountId: this.accountId, generation: this.generation }, { mode })) continue;
       const body = String(row.text ?? '').replace(/\s+/gu, ' ').trim();
       if (!body || isProxyToolNudge(body) || PROXY_STREAM_ERROR.test(body)) continue;
-      const peer = this.chatOf(row.chatId);
       const name = this.memberName(peer, row.senderId) ?? row.senderId ?? '群友';
       const where = peer?.displayName ?? row.chatId;
       const text = body.length > chars ? body.slice(0, chars - 1) + '…' : body;

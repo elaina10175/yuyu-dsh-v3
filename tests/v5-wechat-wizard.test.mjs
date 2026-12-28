@@ -320,9 +320,9 @@ test('全新宿主保存暂停配置后立即同步 configured 和面板版本�
     const reapply = selectedPeers => service.wechatWizard({ op: 'applyConfig', ...account, startNow: false, selectedPeers });
     const replying = () => Object.fromEntries(service.managementSnapshot().peers.map(p => [p.chatId, p.replying]));
     await reapply(['q']);
-    assert.deepEqual(replying(), { p: false, q: true });
+    assert.deepEqual(replying(), { q: true });
     await reapply(['p']);
-    assert.deepEqual(replying(), { p: true, q: false });
+    assert.deepEqual(replying(), { p: true });
   } finally {
     for (const stop of stops.reverse()) await stop();
   }

@@ -290,6 +290,111 @@
     const [savingModelKey,setSavingModelKey]=React.useState('');
     const [modelNotice,setModelNotice]=React.useState('');
     const [modelErr,setModelErr]=React.useState('');
+    // 方案 A：会话页 1 步直达「+ 添加私聊 / 群聊」
+    const [pickerOpen,setPickerOpen]=React.useState(false);
+    const [pickerBusy,setPickerBusy]=React.useState('');
+    const [pickerErr,setPickerErr]=React.useState('');
+    const [pickerNotice,setPickerNotice]=React.useState('');
+    const [pickerFilter,setPickerFilter]=React.useState('');
+    const [pickerAccount,setPickerAccount]=React.useState(null);
+    const [pickerData,setPickerData]=React.useState(null);
+    const [pickerPeers,setPickerPeers]=React.useState({});
+    const [pickerGroups,setPickerGroups]=React.useState({});
+    const [pickerOwner,setPickerOwner]=React.useState('');
+    const [pickerBaseVersion,setPickerBaseVersion]=React.useState(null);
+
+    const loadPickerChats=async()=>{
+      setPickerOpen(true);setPickerBusy('discover');setPickerErr('');setPickerNotice('');
+      const baseVer=Number.isSafeInteger(data?.configVersion)?data.configVersion:null;
+      setPickerBaseVersion(baseVer);
+      try{
+        const st=await call('wechatWizard',{values:{op:'status'}});
+        if(!st?.boundAccount){
+          throw new Error('尚未完成微信初始配置，请先前往「设置 → 微信一键接入向导」完成绑定。');
+        }
+        setPickerAccount(st.boundAccount);
+        const res=await call('wechatWizard',{values:{
+          op:'discoverChats',
+          dbRoot:st.boundAccount.dbRoot,
+          accountDirectory:st.boundAccount.accountDirectory,
+          accountId:st.boundAccount.accountId,
+        }});
+        if(res?.ok===false)throw new Error((res.error||'读取微信聊天列表失败')+(res.hint?`（${res.hint}）`:''));
+        const privList=[...(res.privateChats??[])];
+        const grpList=[...(res.groups??[])];
+        const privIds=new Set(privList.map(c=>c.chatId));
+        const grpIds=new Set(grpList.map(g=>g.chatId));
+        const prePeers={},preGroups={};
+        let preOwner='';
+        const cfgChats=st.configuredChats;
+        for(const p of cfgChats?.peers??[]){
+          if(!p?.chatId)continue;
+          prePeers[p.chatId]=true;
+          if(p.isMaster===true)preOwner=p.chatId;
+          if(!privIds.has(p.chatId)){privList.unshift({chatId:p.chatId,name:p.name||p.chatId});privIds.add(p.chatId);}
+        }
+        for(const g of cfgChats?.groups??[]){
+          if(!g?.chatId)continue;
+          preGroups[g.chatId]=true;
+          if(!grpIds.has(g.chatId)){grpList.unshift({chatId:g.chatId,name:g.name||g.chatId});grpIds.add(g.chatId);}
+        }
+        setPickerData({privateChats:privList,groups:grpList});
+        setPickerPeers(prePeers);
+        setPickerGroups(preGroups);
+        setPickerOwner(preOwner);
+        setPickerNotice(`已读取 ${privList.length} 个私聊与 ${grpList.length} 个群聊（已保留原有 ${Object.keys(prePeers).length+Object.keys(preGroups).length} 个已配置聊天）。`);
+      }catch(e){
+        setPickerErr(e?.message||'读取微信聊天列表失败');
+      }finally{
+        setPickerBusy('');
+      }
+    };
+
+    const savePickerChats=async()=>{
+      if(!pickerAccount||!pickerData)return;
+      const nextPeers=(pickerData.privateChats??[])
+        .filter(c=>pickerPeers[c.chatId]||c.chatId===pickerOwner)
+        .map(c=>({chatId:c.chatId,name:c.name||c.chatId,isMaster:c.chatId===pickerOwner}));
+      const nextGroups=(pickerData.groups??[])
+        .filter(g=>pickerGroups[g.chatId])
+        .map(g=>({chatId:g.chatId,name:g.name||g.chatId}));
+      if(!nextPeers.length&&!nextGroups.length){setPickerErr('请至少保留一个私聊或群聊');return;}
+      const nextIds=new Set([...nextPeers.map(p=>`private:${p.chatId}`),...nextGroups.map(g=>`group:${g.chatId}`)]);
+      const removed=peers.filter(p=>p?.chatId&&!nextIds.has(`${p.chatType==='group'?'group':'private'}:${p.chatId}`));
+      const prevOwner=peers.find(p=>p?.chatType!=='group'&&p.isMaster===true)?.chatId??'';
+      const ownerChanged=Boolean(prevOwner&&prevOwner!==pickerOwner);
+      if((removed.length>0||ownerChanged)&&typeof window!=='undefined'&&typeof window.confirm==='function'){
+        const parts=[];
+        if(removed.length>0)parts.push(`移除原有 ${removed.length} 个已配置聊天的监听与回复权限并取消其待发草稿`);
+        if(ownerChanged)parts.push(pickerOwner?'变更主人账号绑定':'解除原有主人绑定');
+        if(!window.confirm(`本次保存将${parts.join('，并')}。确认继续吗？`))return;
+      }
+      setPickerBusy('save');setPickerErr('');setPickerNotice('');
+      try{
+        const ownerObj=nextPeers.find(p=>p.isMaster);
+        const startNow=data?.state!=='stopped';
+        const res=await call('wechatWizard',{values:{
+          op:'applyConfig',
+          dbRoot:pickerAccount.dbRoot,
+          accountDirectory:pickerAccount.accountDirectory,
+          accountId:pickerAccount.accountId,
+          ownerChatId:ownerObj?.chatId,
+          ownerName:ownerObj?.name,
+          selectedPeers:nextPeers,
+          selectedGroups:nextGroups,
+          startNow,
+          ...(pickerBaseVersion!=null?{expectedConfigVersion:pickerBaseVersion}:{}),
+        }});
+        if(res?.ok===false)throw new Error((res.error||'保存聊天名单失败')+(res.hint?`（${res.hint}）`:''));
+        setPickerOpen(false);
+        setModelNotice(`已更新聊天名单（私聊 ${nextPeers.length} · 群聊 ${nextGroups.length}），微信桥接已平滑生效。`);
+        await props.onRefresh?.();
+      }catch(e){
+        setPickerErr(e?.message||'保存聊天名单失败');
+      }finally{
+        setPickerBusy('');
+      }
+    };
     React.useEffect(()=>{
       const ac=new AbortController();
       call('models',null,ac.signal).then(res=>{
@@ -441,7 +546,10 @@
         h('button',{type:'button',className:'yuyu-pill','aria-pressed':sortByActive,onClick:()=>setSortByActive(v=>!v)},'按最近活跃')));
 
     const rowsList=peers.length===0
-      ?h('p',{className:'yuyu-muted',style:{margin:0}},'还没有发现任何聊天。微信里出现过会话后，这里会自动列出来。')
+      ?h('p',{className:'yuyu-muted',style:{margin:0}},
+          data?.hasWechatConfig
+            ?(registry?.enabled?'还没有发现任何聊天。微信里出现过会话后，这里会自动列出来。':'当前为白名单模式，点击右上角「+ 添加私聊 / 群聊」即可勾选需要聊天的群或好友。')
+            :'尚未接入微信。前往「设置 → 微信一键接入向导」完成 3 步绑定后即可在此管理聊天。')
       :(filtered.length===0
         ?h('p',{className:'yuyu-muted',style:{margin:0}},'没有符合筛选条件的聊天。')
         :h('div',null,...filtered.map((p,i)=>{
@@ -537,6 +645,52 @@
 
     const pendingRemCount=Array.isArray(data?.proactive?.reminders?.pending)?data.proactive.reminders.pending.length:0;
 
+    const pickerQ=pickerFilter.trim().toLowerCase();
+    const pickerPrivList=(pickerData?.privateChats??[]).filter(c=>!pickerQ||(c.name||'').toLowerCase().includes(pickerQ)||(c.chatId||'').toLowerCase().includes(pickerQ));
+    const pickerGrpList=(pickerData?.groups??[]).filter(g=>!pickerQ||(g.name||'').toLowerCase().includes(pickerQ)||(g.chatId||'').toLowerCase().includes(pickerQ));
+    const pickerDrawer=pickerOpen
+      ?h('div',{className:'yuyu-subcard',style:{marginBottom:12,borderColor:'var(--yuyu-accent-border, rgba(110,55,95,0.35))'}},
+          h('div',{className:'yuyu-row',style:{justifyContent:'space-between',flexWrap:'wrap',gap:8,marginBottom:8}},
+            h('strong',{style:{fontSize:13.5}},'添加或调整授权聊天（白名单 1 步直达）'),
+            h('div',{className:'yuyu-row',style:{gap:6}},
+              h('button',{type:'button',className:'yuyu-btn','data-size':'sm',disabled:!!pickerBusy,onClick:()=>void loadPickerChats()},
+                h(Icon,{name:'refresh',size:12}),pickerBusy==='discover'?'读取中…':'重新读取微信列表'),
+              h('button',{type:'button',className:'yuyu-btn','data-size':'sm',disabled:!!pickerBusy,onClick:()=>setPickerOpen(false)},'收起'))),
+          h('p',{className:'yuyu-muted',style:{margin:'0 0 8px',fontSize:12}},
+            '勾上新加的微信群保存后会自动平滑重启微信连接（约 2~3 秒）并立刻开启接话。刚加的新群若暂未出现，请先在微信里打开该群发一句消息再点「重新读取微信列表」。'),
+          pickerErr?h('div',{className:'yuyu-alert yuyu-banner',role:'alert',style:{margin:'0 0 8px'}},h(Icon,{name:'alert',size:14}),h('span',null,pickerErr)):null,
+          pickerNotice?h('p',{className:'yuyu-muted',role:'status',style:{margin:'0 0 8px',fontSize:12}},pickerNotice):null,
+          pickerData?h('div',null,
+            h('input',{className:'yuyu-input',style:{width:'100%',marginBottom:8},placeholder:'搜索微信群名或联系人…',value:pickerFilter,onChange:e=>setPickerFilter(e.target.value)}),
+            h('div',{className:'yuyu-grid-2',style:{gap:10}},
+              h('div',{className:'yuyu-subcard'},
+                h('strong',{style:{fontSize:12.5}},`授权群聊（已选 ${Object.keys(pickerGroups).filter(k=>pickerGroups[k]).length}/100）`),
+                h('div',{style:{maxHeight:210,overflowY:'auto',marginTop:6,display:'flex',flexDirection:'column',gap:5}},
+                  pickerGrpList.length===0?h('span',{className:'yuyu-muted',style:{fontSize:12}},'无匹配群聊'):null,
+                  ...pickerGrpList.slice(0,80).map(g=>h('label',{key:g.chatId,style:{display:'flex',alignItems:'center',gap:6,cursor:'pointer',fontSize:12.5}},
+                    h('input',{type:'checkbox',checked:!!pickerGroups[g.chatId],onChange:()=>setPickerGroups(prev=>({...prev,[g.chatId]:!prev[g.chatId]}))}),
+                    h('span',{style:{overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}},`${g.name||g.chatId}${g.memberCount?`（${g.memberCount}人）`:''}`))),
+                  pickerGrpList.length>80?h('span',{className:'yuyu-muted',style:{fontSize:11.5}},`仅展示前 80 / ${pickerGrpList.length} 个，请用上方搜索框定位`):null)),
+              h('div',{className:'yuyu-subcard'},
+                h('strong',{style:{fontSize:12.5}},`私聊对象（已选 ${Object.keys(pickerPeers).filter(k=>pickerPeers[k]||k===pickerOwner).length}/20）`),
+                h('div',{style:{maxHeight:210,overflowY:'auto',marginTop:6,display:'flex',flexDirection:'column',gap:5}},
+                  pickerPrivList.length===0?h('span',{className:'yuyu-muted',style:{fontSize:12}},'无匹配私聊'):null,
+                  ...pickerPrivList.slice(0,80).map(c=>h('div',{key:c.chatId,style:{display:'flex',alignItems:'center',justifyContent:'space-between',gap:6,fontSize:12.5}},
+                    h('label',{style:{display:'flex',alignItems:'center',gap:6,cursor:'pointer',minWidth:0}},
+                      h('input',{type:'checkbox',checked:!!pickerPeers[c.chatId],onChange:()=>setPickerPeers(prev=>{
+                        const next=!prev[c.chatId];
+                        if(!next&&c.chatId===pickerOwner)setPickerOwner('');
+                        return {...prev,[c.chatId]:next};
+                      })}),
+                      h('span',{style:{overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}},c.name||c.chatId)),
+                    h('button',{type:'button',className:'yuyu-btn','data-size':'sm','data-primary':pickerOwner===c.chatId,
+                      onClick:()=>{setPickerOwner(c.chatId);setPickerPeers(prev=>({...prev,[c.chatId]:true}));}},pickerOwner===c.chatId?'★ 主人':'设为主人'))),
+                  pickerPrivList.length>80?h('span',{className:'yuyu-muted',style:{fontSize:11.5}},`仅展示前 80 / ${pickerPrivList.length} 个，请用上方搜索框定位`):null))),
+            h('div',{className:'yuyu-form-footer',style:{marginTop:10}},
+              h('button',{type:'button',className:'yuyu-btn','data-primary':true,disabled:!!pickerBusy,onClick:()=>void savePickerChats()},
+                h(Icon,{name:'check',size:13}),pickerBusy==='save'?'保存并重启连接中…':'保存并生效'))):null)
+      :null;
+
     return h('div',{className:'yuyu-pane'},
       h(SubTabs,{
         ariaLabel:'会话与提醒子分区',
@@ -549,7 +703,17 @@
         ],
       }),
       sub==='chats'?h('div',null,
-        h(Card,{title:'全部聊天',icon:'sessions',right:h(Tag,{tone:registry?.enabled?'info':'idle'},registry?.enabled?'自动发现已开启':'白名单模式')},
+        h(Card,{title:'全部聊天',icon:'sessions',
+          right:h('div',{className:'yuyu-row',style:{gap:8}},
+            data?.hasWechatConfig
+              ?h('button',{type:'button',className:'yuyu-btn','data-size':'sm','data-primary':!pickerOpen,disabled:!!pickerBusy,
+                  onClick:()=>pickerOpen?setPickerOpen(false):void loadPickerChats()},
+                  h(Icon,{name:'sessions',size:13}),pickerBusy==='discover'?'读取中…':(pickerOpen?'收起添加面板':'+ 添加私聊 / 群聊'))
+              :(props.onOpenWechatWizard
+                ?h('button',{type:'button',className:'yuyu-btn','data-size':'sm','data-primary':true,onClick:()=>props.onOpenWechatWizard()},'去接入微信 →')
+                :null),
+            h(Tag,{tone:registry?.enabled?'info':'idle'},registry?.enabled?'自动发现已开启':'白名单模式'))},
+          pickerDrawer,
           toolbar,
           modelErr?h('div',{className:'yuyu-alert yuyu-banner',role:'alert',style:{margin:'0 0 8px'}},h(Icon,{name:'alert',size:15}),h('span',null,modelErr)):null,
           modelNotice?h('p',{className:'yuyu-muted',role:'status',style:{margin:'0 0 8px'}},modelNotice):null,
