@@ -570,3 +570,52 @@ test('零焦点回执同时保留原命令与观测正文',t=>{
  l.result({commandId:id,leaseId:claim.lease_id,status:'confirmed',evidence},23003);
  assert.deepEqual(JSON.parse(l.db.prepare('SELECT result FROM outbox WHERE command_id=?').get(id).result).evidence,evidence);
 });
+
+test('按会话草稿延后重排立刻释放全局锁且不影响其他会话与轨迹状态',t=>{
+ const l=fixture(t);
+ l.upsertChat('account-a','epoch-a',{chatType:'private',chatId:'chat-a',displayName:'好友A',replying:true});
+ l.upsertChat('account-a','epoch-a',{chatType:'private',chatId:'chat-b',displayName:'好友B',replying:true});
+ l.receive([
+   {...event('e-a'),chatType:'private',chatId:'chat-a',senderId:'chat-a'},
+   {...event('e-b'),chatType:'private',chatId:'chat-b',senderId:'chat-b'},
+ ]);
+ const [idA]=l.enqueue({...reply('e-a',['收到A']),sessionId:'s-a',turnId:'t-a'});
+ const [idB]=l.enqueue({...reply('e-b',['收到B']),sessionId:'s-b',turnId:'t-b'});
+ const claimA=l.claim('account-a',1000,30000);
+ assert.equal(claimA.command_id,idA);
+ const deferred=l.defer({commandId:idA,leaseId:claimA.lease_id,reason:'draft-busy',delayMs:5000},1200);
+ assert.deepEqual(deferred,{deferred:true,expired:false,notBefore:6200});
+ // 延后期间会话 A 轨迹展示为等待草稿清空，而非失败
+ const traces=l.recentTraces('account-a','epoch-a',[
+   {chatType:'private',chatId:'chat-a',displayName:'好友A',replying:true},
+ ]);
+ assert.equal(traces[0].category,'waiting');
+ assert.equal(traces[0].steps[3].code,'deferred:draft-busy');
+ // 全局单飞锁已释放，会话 B 可在 1300ms 立刻领出并执行
+ const claimB=l.claim('account-a',1300,30000);
+ assert.equal(claimB.command_id,idB);
+ l.executing(idB,claimB.lease_id,1400);
+ // 已进入 executing 的命令绝不允许 defer
+ assert.throws(()=>l.defer({commandId:idB,leaseId:claimB.lease_id,reason:'draft-busy',delayMs:5000},1500),/延后/);
+ l.result({commandId:idB,leaseId:claimB.lease_id,status:'confirmed',evidence:{
+   kind:'observed-self-message',messageId:'wx-b',accountId:'account-a',generation:'epoch-a',
+   chatType:'private',chatId:'chat-b',text:'收到B',observedAt:1500,
+ }},1500);
+ // 未到 6200ms 前不重复领会话 A
+ assert.equal(l.claim('account-a',6199,30000),null);
+ // 到达 6200ms 后会话 A 重新被领出并自动清空 defer_reason
+ const retryA=l.claim('account-a',6200,30000);
+ assert.equal(retryA.command_id,idA);
+ assert.notEqual(retryA.lease_id,claimA.lease_id);
+ assert.equal(retryA.defer_reason,null);
+ // 若 defer 时已到 expiresAt，则同事务标 expired 并取消同轮后续气泡
+ l.receive([{...event('e-exp'),chatType:'private',chatId:'chat-a',senderId:'chat-a'}]);
+ const [exp1,exp2]=l.enqueue({...reply('e-exp',['气泡1','气泡2']),sessionId:'s-a',turnId:'t-exp',expiresAt:7000});
+ l.result({commandId:idA,leaseId:retryA.lease_id,status:'failed'},6300);
+ const claimExp=l.claim('account-a',6900,30000);
+ assert.equal(claimExp.command_id,exp1);
+ const expRes=l.defer({commandId:exp1,leaseId:claimExp.lease_id,reason:'draft-busy',delayMs:5000},7000);
+ assert.deepEqual(expRes,{deferred:false,expired:true});
+ assert.equal(l.status(exp1).status,'expired');
+ assert.equal(l.status(exp2).status,'cancelled');
+});

@@ -1,8 +1,8 @@
   // ---------------------------------------------------------------- 文案与映射
-  const runtimeStates={ready:'运行中',starting:'正在启动','loading-ui':'正在准备微信',stopped:'已暂停',stopping:'正在停止','worker-stopped':'微信连接已停止','worker-start-failed':'微信连接启动失败','worker-start-timeout':'微信连接启动超时','dispatcher-error':'会话处理暂时中断','chat-unavailable':'部分会话暂不可用',disabled:'未配置私聊','source-unavailable':'消息读取暂不可用','queue-capacity':'入站队列已满','storage-capacity':'缓存空间已满'};
+  const runtimeStates={ready:'运行中',starting:'正在启动','loading-ui':'正在准备微信','deferred:draft-busy':'草稿避让等待中',stopped:'已暂停',stopping:'正在停止','worker-stopped':'微信连接已停止','worker-start-failed':'微信连接启动失败','worker-start-timeout':'微信连接启动超时','dispatcher-error':'会话处理暂时中断','chat-unavailable':'部分会话暂不可用',disabled:'未配置私聊','source-unavailable':'消息读取暂不可用','queue-capacity':'入站队列已满','storage-capacity':'缓存空间已满'};
   const outStatus={pending:'待发',leased:'正在核对目标',executing:'正在发送',confirmed:'已确认',unknown:'发送结果待核对',failed:'失败',expired:'已过期',cancelled:'已取消'};
   const inboundState={received:'已收到',processing:'正在生成',ignored:'已跳过',failed:'处理失败',expired:'入站已过期','outbox-created':'已生成回复'};
-  const problems={'blocked:uia-unavailable':'微信聊天界面不可用','blocked:profile-unavailable':'无法核对微信名片','blocked:dialog-open':'微信里有其他弹窗','blocked:account-mismatch':'微信登录账号不一致','blocked:target-mismatch':'当前聊天与授权目标不一致','blocked:foreground-unavailable':'微信暂时无法显示在前台','blocked:draft-busy':'输入框里已有草稿','blocked:fullscreen':'前台正在全屏，等待可发送时机','blocked:source-unavailable':'发送前核对消息库暂不可用','blocked:memory-source-invalid':'历史记忆来源校验未通过，已拦截发送（可尝试重置该会话）','blocked:ui-guard':'操作前核对未通过','blocked:group-anchor-unavailable':'群聊锚点消息已滚出视口','blocked:group-window-unverified':'群聊窗口核对未通过','blocked:group-chat-unavailable':'打不开目标群聊','blocked:popup-open':'微信里有弹窗需要先关掉','blocked:source-changed':'原消息已撤回或被改，已取消回复','blocked:ValueError:source-observation-identity-conflict':'消息观察记录冲突，已暂停推进','blocked:ValueError:':'内部数据校验异常','blocked:RuntimeError:':'桥接同步暂时受阻','source-unavailable':'消息读取暂不可用','chat-unavailable':'部分私聊或群聊同步暂不可用','queue-capacity':'入站队列已满','storage-warning':'本地传输缓存接近 256 MiB 上限，已触发预警','storage-capacity':'本地传输缓存已达上限','event-too-large':'存在单条超限事件被暂时隔离','worker-stopped':'微信连接已停止','worker-start-failed':'微信连接未能启动','worker-start-timeout':'微信连接启动超时','dispatcher-error':'会话处理暂时中断'};
+  const problems={'blocked:uia-unavailable':'微信聊天界面不可用','blocked:profile-unavailable':'无法核对微信名片','blocked:dialog-open':'微信里有其他弹窗','blocked:account-mismatch':'微信登录账号不一致','blocked:target-mismatch':'当前聊天与授权目标不一致','blocked:foreground-unavailable':'微信暂时无法显示在前台','blocked:draft-busy':'输入框里已有草稿','deferred:draft-busy':'输入框里有草稿，正等待清空或发出后自动补发','blocked:fullscreen':'前台正在全屏，等待可发送时机','blocked:source-unavailable':'发送前核对消息库暂不可用','blocked:memory-source-invalid':'历史记忆来源校验未通过，已拦截发送（可尝试重置该会话）','blocked:ui-guard':'操作前核对未通过','blocked:group-anchor-unavailable':'群聊锚点消息已滚出视口','blocked:group-window-unverified':'群聊窗口核对未通过','blocked:group-chat-unavailable':'打不开目标群聊','blocked:popup-open':'微信里有弹窗需要先关掉','blocked:source-changed':'原消息已撤回或被改，已取消回复','blocked:ValueError:source-observation-identity-conflict':'消息观察记录冲突，已暂停推进','blocked:ValueError:':'内部数据校验异常','blocked:RuntimeError:':'桥接同步暂时受阻','source-unavailable':'消息读取暂不可用','chat-unavailable':'部分私聊或群聊同步暂不可用','queue-capacity':'入站队列已满','storage-warning':'本地传输缓存接近 256 MiB 上限，已触发预警','storage-capacity':'本地传输缓存已达上限','event-too-large':'存在单条超限事件被暂时隔离','worker-stopped':'微信连接已停止','worker-start-failed':'微信连接未能启动','worker-start-timeout':'微信连接启动超时','dispatcher-error':'会话处理暂时中断'};
   const problemText=code=>{
     if(code==='blocked:memory-source-changed')return '历史来源已撤回或被改，已阻止本次发送';
     if(!code)return null;
@@ -33,6 +33,9 @@
     if(!problem)return false;
     if(problem.code==='source-unavailable'){
       return(data?.health?.consecutiveReadFailures??0)>0||(data?.state??'')==='source-unavailable';
+    }
+    if(problem.code==='deferred:draft-busy'){
+      return(data?.state??'')==='deferred:draft-busy'||(data?.health?.backlog?.outboundOpen??0)>0;
     }
     return true;
   };

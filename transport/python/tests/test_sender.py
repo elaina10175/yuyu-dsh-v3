@@ -711,3 +711,76 @@ class SenderTests(unittest.TestCase):
         self.assertEqual(zui.actions, 0)
         self.assertEqual(self.spool.db.execute("SELECT state FROM commands WHERE command_id='c2'").fetchone()[0], 'failed')
         self.assertEqual(host.receipts[-1]['code'], 'blocked:memory-source-invalid')
+
+    def test_draft_busy_defers_per_chat_and_falls_back_on_legacy_host(self):
+        class DraftBusyUI(UI):
+            def prepare(self, account_id, peer, focus_policy):
+                raise UIBlocked('draft is not known empty')
+
+        class DeferHost(BlockedHost):
+            def __init__(self):
+                super().__init__()
+                self.deferred = []
+            def request(self, route, **payload):
+                if route == 'defer':
+                    self.deferred.append(payload)
+                    return dict(deferred=True, expired=False, notBefore=7000)
+                return super().request(route, **payload)
+
+        # 1) 新宿主支持 /defer：按会话软挂起并清理 spool 中未执行的 received 行，不发 failed 回执
+        host = DeferHost()
+        sender = Sender(self.spool, host, DraftBusyUI(), self.evidence,
+                        [dict(chatId='chat-a', displayName='fixture', alias='fixture')], self.stop,
+                        clock=lambda: 2000, ack_seconds=0)
+        self.assertEqual(sender.process(command()), 'deferred:draft-busy')
+        self.assertEqual(len(host.deferred), 1)
+        self.assertEqual(host.deferred[0]['reason'], 'draft-busy')
+        self.assertEqual(host.receipts, [])
+        self.assertIsNone(self.spool.db.execute("SELECT state FROM commands WHERE command_id='c1'").fetchone())
+
+        # 2) 旧宿主不支持 /defer（抛 ValueError / 404）：自动降级 fail_permanent 避免卡死全局锁
+        class LegacyHost(BlockedHost):
+            def request(self, route, **payload):
+                if route == 'defer':
+                    raise ValueError('unsupported route')
+                return super().request(route, **payload)
+
+        legacy = LegacyHost()
+        legacy_sender = Sender(self.spool, legacy, DraftBusyUI(), self.evidence,
+                               [dict(chatId='chat-a', displayName='fixture', alias='fixture')], self.stop,
+                               clock=lambda: 2000, ack_seconds=0)
+        self.assertEqual(legacy_sender.process(command()), 'blocked:draft-busy')
+        self.assertEqual(legacy.receipts[-1]['status'], 'failed')
+        self.assertEqual(legacy.receipts[-1]['code'], 'blocked:draft-busy')
+        self.assertEqual(self.spool.db.execute("SELECT state FROM commands WHERE command_id='c1'").fetchone()[0], 'failed')
+
+        # 3) /defer 返回 HTTP 409 或网络超时：释放未执行的本地 received 幽灵行，不阻塞同会话下一条回复
+        from yuyu_transport.host_client import HostRejected
+        class ConflictHost(BlockedHost):
+            def __init__(self):
+                super().__init__()
+                self.mode = 'conflict'
+            def request(self, route, **payload):
+                if route == 'defer':
+                    if self.mode == 'conflict':
+                        raise HostRejected(409)
+                    raise TimeoutError('read timed out')
+                return super().request(route, **payload)
+
+        chost = ConflictHost()
+        csender = Sender(self.spool, chost, DraftBusyUI(), self.evidence,
+                         [dict(chatId='chat-a', displayName='fixture', alias='fixture')], self.stop,
+                         clock=lambda: 2000, ack_seconds=0)
+        self.assertEqual(csender.process(dict(command(), commandId='c409', leaseId='l409')), 'blocked:draft-busy')
+        self.assertIsNone(self.spool.db.execute("SELECT state FROM commands WHERE command_id='c409'").fetchone())
+        chost.mode = 'timeout'
+        self.assertEqual(csender.process(dict(command(), commandId='ctimeout', leaseId='ltimeout')), 'blocked:draft-busy')
+        self.assertIsNone(self.spool.db.execute("SELECT state FROM commands WHERE command_id='ctimeout'").fetchone())
+        # 同会话后续新命令可以正常执行并 confirmed，绝不报 blocked:begin-chat-busy
+        self.evidence.available = True
+        ok_ui = UI()
+        ok_sender = Sender(self.spool, chost, ok_ui, self.evidence,
+                           [dict(chatId='chat-a', displayName='fixture', alias='fixture')], self.stop,
+                           clock=lambda: 2000, ack_seconds=0)
+        self.assertEqual(ok_sender.process(dict(command(), commandId='cnext', leaseId='lnext')), 'confirmed')
+        self.assertEqual(ok_ui.actions, 1)

@@ -128,17 +128,17 @@ class ZeroFocusGroupPathTests(unittest.TestCase):
         """
         zero = _FakeZero()
         ui = self._ui(zero)
-        ui.prepared = (1234, 42, {'chatType': 'private', 'displayName': '示例好友'})
+        ui.prepared = (1234, 42, {'chatType': 'private', 'displayName': '灰的尖顶帽'})
         ui.write('在呢。')
         self.assertEqual(zero.calls, [])          # 不立刻打字
         self.assertEqual(ui.draft, '在呢。')
         ui.commit()
-        self.assertEqual(zero.calls, [('send', '在呢。', '示例好友', 1234)])
+        self.assertEqual(zero.calls, [('send', '在呢。', '灰的尖顶帽', 1234)])
         self.assertIsNone(ui.draft)
 
     def test_prepare_private_never_touches_foreground_or_account_profile(self):
         """`prepare()` 私聊分支不许调 account_profile / _activate / _click_at。"""
-        zero = _FakeZero(chat='示例好友')
+        zero = _FakeZero(chat='灰的尖顶帽')
         ui = self._ui(zero)
         ui.bind = lambda: type('Root', (), {'NativeWindowHandle': 1234, 'ProcessId': 42})()
         touched = []
@@ -153,7 +153,7 @@ class ZeroFocusGroupPathTests(unittest.TestCase):
         ui.engine._activate = forbidden('_activate')
         ui.engine._click_at = forbidden('_click_at')
         ui.prepared = None
-        ui.prepare('wxid_test', {'chatType': 'private', 'displayName': '示例好友'},
+        ui.prepare('wxid_test', {'chatType': 'private', 'displayName': '灰的尖顶帽'},
                    'foreground-allowed')
         self.assertEqual(touched, [])
         self.assertEqual(ui.prepared[0], 1234)
@@ -162,9 +162,9 @@ class ZeroFocusGroupPathTests(unittest.TestCase):
     def test_non_group_prepared_does_not_use_zero_focus(self):
         zero = _FakeZero()
         ui = self._ui(zero)
-        ui.prepared = (1234, 42, {'chatType': 'sticker', 'displayName': '示例好友'})
+        ui.prepared = (1234, 42, {'chatType': 'sticker', 'displayName': '灰的尖顶帽'})
         # 既不是私聊也不是群聊时仍走老路径，不误发。
-        self.assertNotIn(('send', '在呢。', '示例好友', 1234), zero.calls)
+        self.assertNotIn(('send', '在呢。', '灰的尖顶帽', 1234), zero.calls)
 
     def test_prepare_group_switches_chat_through_zero_focus_not_foreground(self):
         zero = _FakeZero(chat='别的群')
@@ -878,6 +878,314 @@ class CharModeProbeTests(unittest.TestCase):
         self._patch('user32', fake_user32)
         self.assertEqual(self.z.send('你好', chat='群B', hwnd=1234, allow_switch=True), (False, 'input_not_empty'))
         self.assertEqual(switched, [])
+
+    def test_send_survives_transient_edit_missing_compare_error_and_slow_draft_echo(self):
+        from contextlib import nullcontext
+        clicks = []
+        edit = object()
+        state = {'draft': ''}
+        # Sequence of _read_ui_live calls:
+        # 1) before typing (edit-missing once) -> retry succeeds
+        # 2) check_continue during typing (compare-error once) -> retry succeeds
+        # 3) post-typing draft check: partial prefix -> second read completes full text
+        # 4) before_click check -> full text
+        # 5) post-click verify -> blank, blank
+        read_seq = iter([
+            dict(nodes=[1] * 30, edit=None, chat='测试群', value=None, send_xy=(1, 2)),
+            dict(nodes=[1] * 30, edit=edit, chat='测试群', value='', send_xy=(1, 2)),
+            dict(nodes=[1] * 30, edit=edit, chat='测试群', value='你', send_xy=(1, 2), force_compare_error=True),
+            dict(nodes=[1] * 30, edit=edit, chat='测试群', value='你', send_xy=(1, 2)),
+            dict(nodes=[1] * 30, edit=edit, chat='测试群', value='你好世', send_xy=(1, 2)),
+            dict(nodes=[1] * 30, edit=edit, chat='测试群', value='你好世界', send_xy=(1, 2)),
+            dict(nodes=[1] * 30, edit=edit, chat='测试群', value='你好世界', send_xy=(1, 2)),
+            dict(nodes=[1] * 30, edit=edit, chat='测试群', value='', send_xy=(1, 2)),
+            dict(nodes=[1] * 30, edit=edit, chat='测试群', value='', send_xy=(1, 2)),
+        ])
+
+        orig_reason = self.z._same_input_reason
+        def patched_reason(hwnd, initial, current, *, clearing=False):
+            if current.get('force_compare_error'):
+                return 'compare-error'
+            return orig_reason(hwnd, initial, current, clearing=clearing)
+
+        class Sender:
+            focus_sent = True
+            posted_units = 4
+            def type_text(self, text, **kwargs):
+                chk = kwargs.get('check_continue')
+                if chk:
+                    self.abort = chk()
+                state['draft'] = text
+                return True, []
+            def click_screen(self, *xy):
+                clicks.append(xy)
+                state['draft'] = ''
+            def end_input(self):
+                pass
+
+        fake_user32 = Mock()
+        fake_user32.IsIconic.return_value = 0
+        fake_user32.IsWindow.return_value = 1
+        fake_user32.GetForegroundWindow.return_value = 9999
+        self._patch('user32', fake_user32)
+        self._patch('WeChatSender', lambda hwnd: Sender())
+        self._patch('_ensure_tree', lambda hwnd, **kwargs: dict(nodes=[1] * 30, edit=edit, chat='测试群', value='', send_xy=(1, 2)))
+        self._patch('_read_ui_live', lambda *args, **kwargs: next(read_seq))
+        self._patch('_same_input_reason', patched_reason)
+        self._patch('_WriteGuard', nullcontext)
+        self._patch('_window_pid', lambda *_: 42)
+        self._patch('_restore_foreground', lambda *a, **k: True)
+        self._patch('_sink_behind', lambda *a, **k: True)
+        self._patch('open_chat', lambda *a, **k: True)
+        self.z._MODE_CONFIRMED = ((1234, 42), 'utf16')
+        with patch.object(self.z.time, 'sleep', lambda *_: None):
+            self.assertEqual(self.z.send('你好世界', chat='测试群', hwnd=1234), (True, 'sent'))
+        self.assertEqual(clicks, [(1, 2)])
+
+    def test_open_chat_sinks_wechat_behind_restore_target_and_prepare_waits_for_draft_clear(self):
+        from yuyu_transport.windows_uia import ZeroFocusUI, UIBlocked
+        # 1) open_chat restores foreground AND sinks WeChat behind restore_to
+        sunk = []
+        restored = []
+        class Rect:
+            left, top, right, bottom = 10, 20, 200, 60
+        row_ctrl = SimpleNamespace(BoundingRectangle=Rect())
+        reads = iter([
+            dict(nodes=[1] * 30, edit=object(), chat='旧聊天', value='', rows=[('好友A', row_ctrl)]),
+            dict(nodes=[1] * 30, edit=object(), chat='好友A', value='', rows=[('好友A', row_ctrl)]),
+        ])
+        self._patch('read_ui', lambda hwnd: next(reads))
+        self._patch('_restore_foreground', lambda h, **kw: restored.append((h, kw.get('only_if_hwnd'))) or True)
+        self._patch('_sink_behind', lambda h, behind=0: sunk.append((h, behind)) or True)
+        self._patch('time', Mock(sleep=lambda *_: None, time=lambda: 100.0))
+        fake_sender = SimpleNamespace(hwnd=1234, click_screen=lambda x, y: None)
+        self.assertTrue(self.z.open_chat(fake_sender, ['好友A'], restore_to=9999, exact=True))
+        self.assertEqual(restored, [(9999, 1234)])
+        self.assertEqual(sunk, [(1234, 9999)])
+
+        # 2) ZeroFocusUI._wait_draft_clear passes if cleared within 3 checks, raises otherwise
+        ui = ZeroFocusUI()
+        ui.DRAFT_WAIT_INTERVAL = 0
+        peer = {'displayName': '好友A'}
+        seq = iter([
+            dict(chat='好友A', edit=object(), value='还在打字', rows=[('好友A', None)]),
+            dict(chat='好友A', edit=object(), value='\n', rows=[('好友A', None)]),
+        ])
+        fake_zero = {
+            'read_ui': lambda hwnd: next(seq),
+            '_chat_is_target': self.z._chat_is_target,
+            '_is_blank': self.z._is_blank,
+        }
+        cleared = ui._wait_draft_clear(fake_zero, 1234, peer, dict(chat='好友A', edit=object(), value='还在打字', rows=[('好友A', None)]))
+        self.assertEqual(cleared['value'], '\n')
+
+        always_busy = {
+            'read_ui': lambda hwnd: dict(chat='好友A', edit=object(), value='草稿还在', rows=[('好友A', None)]),
+            '_chat_is_target': self.z._chat_is_target,
+            '_is_blank': self.z._is_blank,
+        }
+        with self.assertRaises(UIBlocked) as caught:
+            ui._wait_draft_clear(always_busy, 1234, peer, dict(chat='好友A', edit=object(), value='草稿还在', rows=[('好友A', None)]))
+        self.assertEqual(str(caught.exception), 'draft is not known empty')
+
+    def test_sink_behind_skips_topmost_and_focus_guard_restores_or_yields(self):
+        # 1) _sink_behind 遇到 WS_EX_TOPMOST 置顶窗口必须回落到 HWND_BOTTOM，避免把微信顶到普通窗口最上层
+        calls = []
+        fake_user32 = SimpleNamespace(
+            IsWindow=lambda h: h in (1234, 8888, 9999),
+            GetWindowLongW=lambda h, idx: self.z.WS_EX_TOPMOST if h == 8888 else 0,
+            SetWindowPos=lambda h, after, x, y, cx, cy, flags: calls.append((h, after, flags)) or 1,
+        )
+        self._patch('user32', fake_user32)
+        self.assertTrue(self.z._sink_behind(1234, 8888))
+        self.assertEqual(calls[-1][1], self.z.HWND_BOTTOM)
+        self.assertTrue(self.z._sink_behind(1234, 9999))
+        self.assertEqual(calls[-1][1], 9999)
+
+        # 2) FocusGuard._check_once：微信无用户操作抢前台 -> 自动归还原前台并压底
+        restored = []
+        sunk = []
+        state = {'fg': 1234, 'input_age': 5000, 'cursor_root': (9999, 'Chrome_WidgetWin_1')}
+        fg_user32 = SimpleNamespace(
+            GetForegroundWindow=lambda: state['fg'],
+            IsWindow=lambda h: h in (1234, 9999),
+            GetWindowLongW=lambda h, idx: 0,
+            GetWindow=lambda h, cmd: 0,
+        )
+        self._patch('user32', fg_user32)
+        self._patch('_last_input_age_ms', lambda: state['input_age'])
+        self._patch('_cursor_root_window', lambda: state['cursor_root'])
+        self._patch('_restore_foreground', lambda h, **kw: restored.append((h, kw.get('only_if_hwnd'))) or True)
+        self._patch('_sink_behind', lambda h, behind=0: sunk.append((h, behind)) or True)
+        guard = self.z.FocusGuard(1234, user_fg=9999, z_anchor=9999)
+        self.assertTrue(guard._check_once())
+        self.assertEqual(restored, [(9999, 1234)])
+        self.assertEqual(sunk, [(1234, 9999)])
+
+        # 3) 用户近期真实键鼠点微信 -> 立刻让权，不再抢回
+        state['input_age'] = 80
+        state['cursor_root'] = (1234, 'mmui::MainWindow')
+        self.assertFalse(guard._check_once())
+        self.assertTrue(guard.yielded)
+
+    def test_zero_focus_ui_clears_own_residual_in_background_but_protects_user_draft(self):
+        from yuyu_transport.windows_uia import ZeroFocusUI, UIBlocked
+        ui = ZeroFocusUI()
+        ui.DRAFT_WAIT_INTERVAL = 0
+        peer = {'chatId': 'wx-a', 'displayName': '好友A'}
+        ui._remember_sent_text(peer, '刚才发了一半的消息')
+        cleared = []
+        edit = object()
+        fake_u32 = SimpleNamespace(GetForegroundWindow=lambda: 9999)
+        fake_zero = {
+            'user32': fake_u32,
+            'read_ui': lambda hwnd: dict(chat='好友A', edit=edit, value='', rows=[('好友A', None)]),
+            '_chat_is_target': self.z._chat_is_target,
+            '_is_blank': self.z._is_blank,
+            '_is_own_residual': self.z._is_own_residual,
+            '_clear_input': lambda hwnd, initial, expected, **kw: cleared.append(expected) or '',
+        }
+        info = ui._wait_draft_clear(fake_zero, 1234, peer, dict(chat='好友A', edit=edit, value='刚才发了一半', rows=[('好友A', None)]))
+        self.assertEqual(cleared, ['刚才发了一半'])
+        self.assertEqual(info['value'], '')
+
+        # 微信在前台时，即使是匹配自有文本也不自动清空
+        ui._remember_sent_text(peer, '刚才发了一半的消息')
+        fake_zero_fg = dict(
+            fake_zero,
+            user32=SimpleNamespace(GetForegroundWindow=lambda: 1234),
+            read_ui=lambda hwnd: dict(chat='好友A', edit=edit, value='刚才发了一半', rows=[('好友A', None)]),
+        )
+        with self.assertRaises(UIBlocked):
+            ui._wait_draft_clear(fake_zero_fg, 1234, peer, dict(chat='好友A', edit=edit, value='刚才发了一半', rows=[('好友A', None)]))
+
+        # 严苛判据：2字常见短前缀绝不误清用户草稿；高覆盖率（>=6字且>=75%）才允许自清
+        self.assertFalse(self.z._is_strict_own_residual('好的', '好的，我待会儿帮你看看'))
+        self.assertTrue(self.z._is_strict_own_residual('好的，我待会儿帮你', '好的，我待会儿帮你看看'))
+        self.assertTrue(self.z._is_strict_own_residual('收到啦', '收到啦'))
+
+    def test_p0_p1_p2_focus_guard_lifecycle_yield_and_foreground_other_chat_draft(self):
+        from yuyu_transport.windows_uia import ZeroFocusUI, UIBlocked
+        # 1) P0：已自然退出的 _tail_guard（is_running=False）绝不得把历史 Chrome 继承给正在前台看微信的用户
+        ui = ZeroFocusUI.__new__(ZeroFocusUI)
+        dead_tail = SimpleNamespace(is_running=False, active=True, yielded=False, user_fg=9999, z_anchor=9999, stop=Mock())
+        ui._tail_guard = dead_tail
+        fake_u32 = SimpleNamespace(GetForegroundWindow=lambda: 1234, IsWindow=lambda h: h in (1234, 9999))
+        started = []
+        class FakeGuard:
+            def __init__(self, hwnd, **kw):
+                self.hwnd = hwnd
+                self.kw = kw
+            def start(self):
+                started.append((self.hwnd, self.kw))
+                return self
+        fake_zero = {
+            'user32': fake_u32,
+            'capture_window_guard_state': lambda h: {'hwnd': h, 'user_fg': 0, 'z_anchor': 0},
+            'FocusGuard': FakeGuard,
+        }
+        state = ui._start_focus_guard(fake_zero, 1234)
+        self.assertEqual(state['user_fg'], 0)
+        self.assertEqual(started, [])
+        dead_tail.stop.assert_called_once_with(tail=0.0)
+
+        # 仍在尾随运行中（is_running=True）的 _tail_guard 才允许接力
+        live_tail = SimpleNamespace(is_running=True, active=True, yielded=False, user_fg=9999, z_anchor=8888, stop=Mock())
+        ui._tail_guard = live_tail
+        state2 = ui._start_focus_guard(fake_zero, 1234)
+        self.assertEqual(state2['user_fg'], 9999)
+        self.assertEqual(len(started), 1)
+
+        # 2) P1-3：前台微信正在给好友 B 打草稿时，prepare_private 准备切好友 A 必须立刻避让，绝不点 open_chat
+        switched = []
+        ui2 = ZeroFocusUI.__new__(ZeroFocusUI)
+        ui2._account_window = lambda: SimpleNamespace(NativeWindowHandle=1234, ProcessId=42)
+        ui2._zero = {
+            'user32': SimpleNamespace(GetForegroundWindow=lambda: 1234, IsWindow=lambda h: h == 1234),
+            'capture_window_guard_state': lambda h: {'hwnd': h, 'user_fg': 0, 'z_anchor': 0},
+            'MIN_NODES': 20,
+            '_ensure_tree': lambda h, **kw: dict(nodes=[1] * 30, edit=object(), chat='好友B', value='正在打字', rows=[('好友A', None), ('好友B', None)]),
+            'read_ui': lambda h: dict(nodes=[1] * 30, edit=object(), chat='好友B', value='正在打字', rows=[('好友A', None), ('好友B', None)]),
+            '_chat_is_target': self.z._chat_is_target,
+            '_is_blank': self.z._is_blank,
+            'WeChatSender': lambda h: SimpleNamespace(hwnd=h),
+            'open_chat': lambda *a, **kw: switched.append(a) or True,
+        }
+        with self.assertRaises(UIBlocked) as caught:
+            ui2.prepare_private('acc', {'chatType': 'private', 'displayName': '好友A'}, 'background-only')
+        self.assertEqual(str(caught.exception), 'draft is not known empty')
+        self.assertEqual(switched, [])
+
+        # 3) P1-5：未打字失败（如 no_send_button）绝不写 _last_sent_text；residue_left 才写
+        ui3 = ZeroFocusUI.__new__(ZeroFocusUI)
+        ui3.prepared = (1234, 42, {'chatId': 'wx-a', 'chatType': 'private', 'displayName': '好友A'})
+        ui3.draft = '好的，我待会儿帮你看看'
+        ui3._zero = {'send': lambda *a, **kw: (False, 'no_send_button'), 'FOCUS_GUARD_TAIL': 0.0}
+        with self.assertRaises(UIBlocked):
+            ui3.commit()
+        self.assertNotIn('wx-a', ui3._sent_cache())
+
+        ui3.draft = '好的，我待会儿帮你看看'
+        ui3._zero = {'send': lambda *a, **kw: (False, 'residue_left'), 'FOCUS_GUARD_TAIL': 0.0}
+        with self.assertRaises(UIBlocked):
+            ui3.commit()
+        self.assertIn('wx-a', ui3._sent_cache())
+
+        # 4) P2-1：Alt+Tab / 托盘溢出栏触发让权
+        fg_u32 = SimpleNamespace(
+            GetForegroundWindow=lambda: 1234,
+            IsWindow=lambda h: h in (1234, 9999),
+            GetWindowLongW=lambda h, idx: 0,
+            GetWindow=lambda h, cmd: 0,
+        )
+        self._patch('user32', fg_u32)
+        self._patch('_last_input_age_ms', lambda: 50)
+        self._patch('_cursor_root_window', lambda: (5555, 'TopLevelWindowForOverflowXamlIsland'))
+        self._patch('_user_switch_hotkey_active', lambda: False)
+        g_overflow = self.z.FocusGuard(1234, user_fg=9999, z_anchor=9999)
+        self.assertFalse(g_overflow._check_once())
+        self.assertTrue(g_overflow.yielded)
+
+        self._patch('_cursor_root_window', lambda: (9999, 'Chrome_WidgetWin_1'))
+        self._patch('_user_switch_hotkey_active', lambda: True)
+        g_hotkey = self.z.FocusGuard(1234, user_fg=9999, z_anchor=9999)
+        self.assertFalse(g_hotkey._check_once())
+        self.assertTrue(g_hotkey.yielded)
+
+        # 5) P1-1：send() 尊重外部 focus_guard 的 yielded=True，点击后不再切回旧前台
+        from contextlib import nullcontext
+        restored = []
+        sunk = []
+        edit = object()
+        seq = iter([
+            dict(nodes=[1] * 30, edit=edit, chat='测试群', value='', send_xy=(1, 2)),
+            dict(nodes=[1] * 30, edit=edit, chat='测试群', value='你好', send_xy=(1, 2)),
+            dict(nodes=[1] * 30, edit=edit, chat='测试群', value='你好', send_xy=(1, 2)),
+            dict(nodes=[1] * 30, edit=edit, chat='测试群', value='', send_xy=(1, 2)),
+            dict(nodes=[1] * 30, edit=edit, chat='测试群', value='', send_xy=(1, 2)),
+        ])
+        class FakeSender:
+            focus_sent = True
+            posted_units = 2
+            def type_text(self, *a, **kw):
+                return True, []
+            def click_screen(self, *xy):
+                pass
+            def end_input(self):
+                self.focus_sent = False
+        self._patch('WeChatSender', lambda h: FakeSender())
+        self._patch('_ensure_tree', lambda h, **kw: dict(nodes=[1] * 30, edit=edit, chat='测试群', value='', send_xy=(1, 2)))
+        self._patch('_read_ui_live', lambda *a, **kw: next(seq))
+        self._patch('_WriteGuard', nullcontext)
+        self._patch('_window_pid', lambda *_: 42)
+        self._patch('_restore_foreground', lambda *a, **kw: restored.append(a) or True)
+        self._patch('_sink_behind', lambda *a, **kw: sunk.append(a) or True)
+        self.z._MODE_CONFIRMED = ((1234, 42), 'utf16')
+        yielded_guard = SimpleNamespace(yielded=True, user_fg=9999, z_anchor=9999)
+        with patch.object(self.z.time, 'sleep', lambda *_: None):
+            self.assertEqual(self.z.send('你好', chat='测试群', hwnd=1234, allow_switch=False, focus_guard=yielded_guard), (True, 'sent'))
+        self.assertEqual(restored, [])
+        self.assertEqual(sunk, [])
 
 
 if __name__ == '__main__':

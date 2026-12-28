@@ -925,7 +925,22 @@ export async function apply(ctx,config={}) {
             loaded:bridge.build.loaded?.version??null,
             disk:bridge.build.disk?.version??null,
             python:bridge.build.worker?.python??null,
+            driverVersion:bridge.build.worker?.driverVersion??null,
+            media:bridge.build.media??null,
             transportMatches:bridge.build.transportMatches,
+          }:null,
+          vision:bridge.vision?{
+            enabled:bridge.vision.enabled===true,
+            authMode:bridge.vision.authMode??null,
+            provider:bridge.vision.provider||null,
+            model:bridge.vision.model||null,
+            stats:bridge.vision.stats?{
+              calls:bridge.vision.stats.calls??0,
+              ok:bridge.vision.stats.ok??0,
+              failed:bridge.vision.stats.failed??0,
+              cached:bridge.vision.stats.cached??0,
+              lastError:bridge.vision.stats.lastError??null,
+            }:null,
           }:null,
         };
         const text=diagLog.exportText({meta,traces:bridge.deliveryTraces??[],limit,level,module:moduleFilter});

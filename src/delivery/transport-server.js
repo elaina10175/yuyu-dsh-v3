@@ -72,7 +72,7 @@ export async function createTransportServer({ledger,accountId,generation,token,a
     if(authorization.length!==secret.length||!timingSafeEqual(authorization,secret)||req.headers.origin!==undefined||!/^127\.0\.0\.1:\d+$/.test(req.headers.host??'')){
       reply(401,{error:'unauthorized'});req.resume();return;
     }
-    if(req.method!=='POST'||!['/yuyu/v1/revocations','/yuyu/v1/events','/yuyu/v1/claim','/yuyu/v1/executing','/yuyu/v1/receipts','/yuyu/v1/discover','/yuyu/v1/group-admit'].includes(req.url)){
+    if(req.method!=='POST'||!['/yuyu/v1/revocations','/yuyu/v1/events','/yuyu/v1/claim','/yuyu/v1/defer','/yuyu/v1/executing','/yuyu/v1/receipts','/yuyu/v1/discover','/yuyu/v1/group-admit'].includes(req.url)){
       reply(404,{error:'not-found'});req.resume();return;
     }
     if(req.headers['content-type']?.split(';')[0]!=='application/json'){reply(415,{error:'json-required'});req.resume();return;}
@@ -178,6 +178,14 @@ export async function createTransportServer({ledger,accountId,generation,token,a
             focusPolicy:row.focus_policy,expiresAt:row.expires_at,leaseId:row.lease_id,leaseUntil:row.lease_until,
             ...(proactive?{proactiveOrigin:true,senderId:accountId,anchorText:'',memorySources:sources??[]}
               :{sourceCursor:origin.sourceCursor,senderId:origin.senderId,anchorText:origin.text,...(sources?.length?{memorySources:sources}:{})})}};break;
+        }
+        case '/yuyu/v1/defer':{
+          const origin=own(body.commandId);
+          result=ledger.defer({commandId:body.commandId,leaseId:body.leaseId,reason:body.reason,delayMs:body.delayMs},now(),sourceRevoked);
+          if(result.deferred){
+            onDeliveryEvent?.({stage:'defer',outcome:'deferred',chatType:origin.chatType,code:body.reason??'draft-busy'});
+          }
+          break;
         }
         case '/yuyu/v1/executing':{
           if(body.recheck===true){

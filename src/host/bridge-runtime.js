@@ -482,11 +482,12 @@ async function startWechat(ctx,workspace,config,{dataDir,ownerDir,spawnWorker,co
   const sanitizeHello=item=>{
     const raw=item.build&&typeof item.build==='object'?item.build:item;
     const python=typeof raw.python==='string'?raw.python.slice(0,40):null;
+    const driverVersion=typeof raw.driverVersion==='string'&&/^[0-9a-zA-Z._-]{1,32}$/.test(raw.driverVersion)?raw.driverVersion:null;
     const transportHash=typeof raw.transportHash==='string'&&/^[a-f0-9]{64}$/.test(raw.transportHash)?raw.transportHash:null;
     return{
       owner:item.owner&&typeof item.owner==='object'?{held:item.owner.held===true,acquiredAt:numberOrNull(item.owner.acquiredAt)}:null,
       media:item.media&&typeof item.media==='object'?{enabled:item.media.enabled===true,keyReady:item.media.keyReady===true}:null,
-      build:python||transportHash?{python,transportHash,startedAt:numberOrNull(raw.startedAt)}:null
+      build:python||transportHash?{python,driverVersion,transportHash,startedAt:numberOrNull(raw.startedAt)}:null
     };
   };
   // 只读数据库派生积压；库已关闭时返回 null，不抛给面板。
@@ -530,7 +531,7 @@ async function startWechat(ctx,workspace,config,{dataDir,ownerDir,spawnWorker,co
   const record=value=>{
     const changed=value!==state;
     if(changed){state=value;stateSince=Date.now();}
-    if(value.startsWith('blocked')||['source-unavailable','chat-unavailable','storage-capacity','worker-stopped','dispatcher-error','worker-start-failed','worker-start-timeout'].includes(value))lastProblem={code:value,at:new Date().toISOString()};
+    if(value.startsWith('blocked')||['deferred:draft-busy','source-unavailable','chat-unavailable','storage-capacity','worker-stopped','dispatcher-error','worker-start-failed','worker-start-timeout'].includes(value))lastProblem={code:value,at:new Date().toISOString()};
     if(value==='confirmed')lastProblem=null;
     if(changed&&diagLog){
       const level=(value.startsWith('blocked')||['source-unavailable','chat-unavailable','storage-capacity','worker-stopped','dispatcher-error','worker-start-failed','worker-start-timeout'].includes(value))?'warn':'info';

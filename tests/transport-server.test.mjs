@@ -385,3 +385,31 @@ test('复核来源耗时跨过到期毫秒时不下发，旧库含内部标记�
   assert.equal((await post('claim')).body.command,null);
   assert.equal(ledger.status(old).status,'cancelled');
 });
+
+test('/defer 路由按会话延后重排草稿冲突命令并拒绝已执行命令退单',async t=>{
+  const {ledger,post,clock}=await fixture(t,{allowedChats:[{chatType:'group',chatId:'chat-a'},{chatType:'group',chatId:'chat-b'}]});
+  ledger.receive([event('e1','chat-a'),event('e2','chat-b')]);
+  const [id1]=enqueue(ledger,'e1','t1');
+  const [id2]=enqueue(ledger,'e2','t2');
+  clock.value=1000;
+  const c1=(await post('claim')).body.command;
+  assert.equal(c1.commandId,id1);
+  const d1=await post('defer',{commandId:id1,leaseId:c1.leaseId,reason:'draft-busy',delayMs:5000});
+  assert.equal(d1.status,200);
+  assert.equal(d1.body.deferred,true);
+  assert.equal(d1.body.notBefore,6000);
+  // 全局锁释放，chat-b 立即领到
+  const c2=(await post('claim')).body.command;
+  assert.equal(c2.commandId,id2);
+  await post('executing',{commandId:id2,leaseId:c2.leaseId});
+  const bad=await post('defer',{commandId:id2,leaseId:c2.leaseId,reason:'draft-busy',delayMs:5000});
+  assert.equal(bad.status,409);
+  // 确认 c2 后，到 6000ms 时重新领出 c1
+  await post('receipts',{receipt:{commandId:id2,leaseId:c2.leaseId,status:'confirmed',evidence:proof(ledger,c2)}});
+  clock.value=5999;
+  assert.equal((await post('claim')).body.command,null);
+  clock.value=6000;
+  const retry=(await post('claim')).body.command;
+  assert.equal(retry.commandId,id1);
+  assert.notEqual(retry.leaseId,c1.leaseId);
+});

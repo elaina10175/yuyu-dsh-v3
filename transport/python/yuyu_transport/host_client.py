@@ -28,7 +28,7 @@ class HostClient:
         self.binding = dict(version=1, accountId=account_id, generation=generation)
 
     def request(self, route, **payload):
-        if route not in ("events", "revocations", "claim", "executing", "receipts", "discover", "group-admit"):
+        if route not in ("events", "revocations", "claim", "defer", "executing", "receipts", "discover", "group-admit"):
             raise ValueError("unsupported route")
         if set(payload) & set(self.binding):
             raise ValueError("cannot override host binding")

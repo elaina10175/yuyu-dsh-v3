@@ -424,9 +424,111 @@ class ZeroFocusUI(WindowsUI):
     再加上 `account_profile()` 全程抢焦点。私聊是最高频路径，不能留这条老路。
     """
 
+    _active_guard = None
+    _tail_guard = None
+    _guard_state = None
+    _last_sent_text = None
+
     def __init__(self, verify_account_pid=None):
         super().__init__()
         self.verify_account_pid = verify_account_pid
+        self._active_guard = None
+        self._tail_guard = None
+        self._guard_state = None
+        self._last_sent_text = {}
+
+    DRAFT_WAIT_CHECKS = 2
+    DRAFT_WAIT_INTERVAL = 0.5
+    OWN_RESIDUAL_TTL = 180.0
+    RESIDUAL_PRONE_REASONS = ('residue_left', 'input_dirty', 'draft_mismatch', 'chat_mismatch', 'pre_click_error')
+
+    @staticmethod
+    def _chat_key(peer):
+        return peer.get('chatId') or norm_chat_name(peer.get('displayName'))
+
+    def _sent_cache(self):
+        cache = self.__dict__.get('_last_sent_text')
+        if cache is None:
+            cache = {}
+            self._last_sent_text = cache
+        return cache
+
+    def _remember_sent_text(self, peer, text):
+        key = self._chat_key(peer)
+        if not key or not text:
+            return
+        now = time.monotonic()
+        cache = self._sent_cache()
+        cache[key] = (text, now)
+        if len(cache) > 64:
+            cutoff = now - self.OWN_RESIDUAL_TTL
+            self._last_sent_text = {k: v for k, v in cache.items() if v[1] >= cutoff}
+
+    def _forget_sent_text(self, peer):
+        key = self._chat_key(peer)
+        if key:
+            self._sent_cache().pop(key, None)
+
+    def _start_focus_guard(self, zero, hwnd):
+        prev_guard = self._active_guard or self._tail_guard
+        carry_fg = 0
+        carry_anchor = 0
+        if prev_guard is not None:
+            try:
+                # 仅当上一轮尾随守卫线程确实仍在运行且未让权时才允许接力继承，
+                # 避免几分钟后尾随线程早已退出却仍继承陈旧窗口，把正在看微信的用户踢回旧窗口。
+                if (getattr(prev_guard, 'is_running', False)
+                        and getattr(prev_guard, 'active', False)
+                        and not getattr(prev_guard, 'yielded', False)):
+                    carry_fg = int(getattr(prev_guard, 'user_fg', 0) or 0)
+                    carry_anchor = int(getattr(prev_guard, 'z_anchor', 0) or 0)
+            except Exception:
+                pass
+            try:
+                prev_guard.stop(tail=0.0)
+            except Exception:
+                pass
+        self._active_guard = None
+        self._tail_guard = None
+        capture = zero.get('capture_window_guard_state')
+        if callable(capture):
+            state = dict(capture(hwnd))
+        else:
+            fg = self._foreground_hwnd(zero, exclude=hwnd)
+            state = {'hwnd': hwnd, 'user_fg': fg, 'z_anchor': 0}
+        if not state.get('user_fg') and carry_fg and carry_fg != hwnd:
+            u32 = zero.get('user32')
+            try:
+                if u32 is not None and u32.IsWindow(carry_fg):
+                    state['user_fg'] = carry_fg
+                    state['z_anchor'] = carry_anchor
+            except Exception:
+                pass
+        self._guard_state = state
+        guard_cls = zero.get('FocusGuard')
+        if guard_cls is not None and state.get('user_fg'):
+            try:
+                self._active_guard = guard_cls(
+                    hwnd,
+                    user_fg=state['user_fg'],
+                    z_anchor=state.get('z_anchor', 0),
+                ).start()
+            except Exception:
+                self._active_guard = None
+        return state
+
+    def finish_attempt(self, *, tail=0.0):
+        guard, self._active_guard = self._active_guard, None
+        if guard is not None:
+            try:
+                guard.stop(tail=tail)
+            except Exception:
+                pass
+            if tail and tail > 0:
+                self._tail_guard = guard
+        elif not tail and self._tail_guard is not None:
+            # 显式 0ms 清理时不误杀已进入尾随的守卫；仅处理尚未移交的 active_guard。
+            pass
 
     def _account_window(self):
         root = self.bind()
@@ -444,29 +546,108 @@ class ZeroFocusUI(WindowsUI):
     def prepare_private(self, account_id, peer, focus_policy):
         root = self._account_window()
         zero = self._zero_module()
-        info = zero['_ensure_tree'](root.NativeWindowHandle, expected_pid=root.ProcessId)
-        if len(info['nodes']) < zero['MIN_NODES']:
-            raise UIBlocked('WeChat UIA tree unavailable')
-        self._reject_duplicates(info, peer)
-        info = zero['read_ui'](root.NativeWindowHandle)
-        self._reject_duplicates(info, peer)
-        same, _ = zero['_chat_is_target'](info.get('chat'), [peer['displayName']], exact=True)
-        if not same or peer.get('proactiveOrigin') is True:
-            if not zero['open_chat'](zero['WeChatSender'](root.NativeWindowHandle),
-                                     [peer['displayName']], exact=True, expected_pid=root.ProcessId):
-                raise UIBlocked('private chat could not be opened')
-            time.sleep(0.4)
+        guard_state = self._start_focus_guard(zero, root.NativeWindowHandle)
+        try:
+            ensure_kwargs = dict(expected_pid=root.ProcessId)
+            if guard_state.get('user_fg'):
+                ensure_kwargs.update(user_fg=guard_state['user_fg'], z_anchor=guard_state.get('z_anchor', 0))
+            info = zero['_ensure_tree'](root.NativeWindowHandle, **ensure_kwargs)
+            if len(info['nodes']) < zero['MIN_NODES']:
+                raise UIBlocked('WeChat UIA tree unavailable')
+            self._reject_duplicates(info, peer)
             info = zero['read_ui'](root.NativeWindowHandle)
             self._reject_duplicates(info, peer)
             same, _ = zero['_chat_is_target'](info.get('chat'), [peer['displayName']], exact=True)
-        if not same:
-            raise UIBlocked('private chat window could not be verified')
-        if info.get('edit') is None:
-            raise UIBlocked('WeChat UIA tree unavailable')
-        if info.get('value') is not None and not zero['_is_blank'](info['value']):
-            raise UIBlocked('draft is not known empty')
-        self.prepared = (root.NativeWindowHandle, root.ProcessId, peer.copy())
-        return True
+            if not same or peer.get('proactiveOrigin') is True:
+                # 用户正在前台微信的其他聊天里输入草稿时，绝不从用户手底下切走会话。
+                if not same and self._is_wechat_foreground(zero, root.NativeWindowHandle) and info.get('edit') is not None and not zero['_is_blank'](info.get('value')):
+                    raise UIBlocked('draft is not known empty')
+                prev_fg = guard_state.get('user_fg') or self._foreground_hwnd(zero, exclude=root.NativeWindowHandle)
+                open_kwargs = dict(exact=True, expected_pid=root.ProcessId)
+                if prev_fg:
+                    open_kwargs['restore_to'] = prev_fg
+                    if guard_state.get('z_anchor'):
+                        open_kwargs['z_anchor'] = guard_state['z_anchor']
+                if not zero['open_chat'](zero['WeChatSender'](root.NativeWindowHandle),
+                                         [peer['displayName']], **open_kwargs):
+                    raise UIBlocked('private chat could not be opened')
+                time.sleep(0.4)
+                info = zero['read_ui'](root.NativeWindowHandle)
+                self._reject_duplicates(info, peer)
+                same, _ = zero['_chat_is_target'](info.get('chat'), [peer['displayName']], exact=True)
+            if not same:
+                raise UIBlocked('private chat window could not be verified')
+            if info.get('edit') is None:
+                raise UIBlocked('WeChat UIA tree unavailable')
+            info = self._wait_draft_clear(zero, root.NativeWindowHandle, peer, info, expected_pid=root.ProcessId)
+            self.prepared = (root.NativeWindowHandle, root.ProcessId, peer.copy())
+            return True
+        except Exception:
+            self.finish_attempt(tail=0.0)
+            raise
+
+    @staticmethod
+    def _foreground_hwnd(zero, *, exclude=0):
+        try:
+            u32 = zero.get('user32')
+            fg = int(u32.GetForegroundWindow() or 0) if u32 is not None else 0
+            return fg if fg and fg != exclude else 0
+        except Exception:
+            return 0
+
+    @staticmethod
+    def _is_wechat_foreground(zero, hwnd):
+        try:
+            u32 = zero.get('user32')
+            return bool(u32 is not None and int(u32.GetForegroundWindow() or 0) == int(hwnd))
+        except Exception:
+            return False
+
+    def _try_clear_own_residual(self, zero, hwnd, peer, info, *, expected_pid=None):
+        """若输入框残留高置信度匹配本进程近期失败残留的正文且微信不在前台，则安全自清。"""
+        value = info.get('value')
+        if value is None or zero['_is_blank'](value):
+            return info
+        key = self._chat_key(peer)
+        cache = self._sent_cache()
+        entry = cache.get(key) if key else None
+        if not entry:
+            return info
+        last_text, ts = entry
+        if time.monotonic() - ts > self.OWN_RESIDUAL_TTL:
+            cache.pop(key, None)
+            return info
+        # 微信在前台时绝不自动清，避免误清用户正在编辑的内容。
+        if self._is_wechat_foreground(zero, hwnd):
+            return info
+        is_residual = zero.get('_is_strict_own_residual') or zero.get('_is_own_residual')
+        clear_input = zero.get('_clear_input')
+        if not callable(is_residual) or not callable(clear_input):
+            return info
+        if not is_residual(value, last_text):
+            return info
+        after = clear_input(hwnd, info, value, expected_pid=expected_pid)
+        if after is not None and zero['_is_blank'](after):
+            cache.pop(key, None)
+            return zero['read_ui'](hwnd)
+        return info
+
+    def _wait_draft_clear(self, zero, hwnd, peer, info, *, expected_pid=None):
+        if info.get('value') is None or zero['_is_blank'](info['value']):
+            return info
+        info = self._try_clear_own_residual(zero, hwnd, peer, info, expected_pid=expected_pid)
+        if info.get('value') is None or zero['_is_blank'](info['value']):
+            return info
+        for _ in range(self.DRAFT_WAIT_CHECKS):
+            time.sleep(self.DRAFT_WAIT_INTERVAL)
+            info = zero['read_ui'](hwnd)
+            self._reject_duplicates(info, peer)
+            same, _ = zero['_chat_is_target'](info.get('chat'), [peer['displayName']], exact=True)
+            if not same or info.get('edit') is None:
+                raise UIBlocked('draft is not known empty')
+            if info.get('value') is None or zero['_is_blank'](info['value']):
+                return info
+        raise UIBlocked('draft is not known empty')
 
     @staticmethod
     def _reject_duplicates(info, peer):
@@ -485,34 +666,50 @@ class ZeroFocusUI(WindowsUI):
     def prepare_group(self, account_id, peer, focus_policy):
         root = self._account_window()
         zero = self._zero_module()
-        info = zero['_ensure_tree'](root.NativeWindowHandle, expected_pid=root.ProcessId)
-        if len(info['nodes']) < zero['MIN_NODES']:
-            raise UIBlocked('WeChat UIA tree unavailable')
-        # 用 read_ui 校验当前是否已在目标群；不在就点会话列表行切过去（不碰搜索框、
-        # 不抢前台）。找不到就明确失败，让命令留在队列里重试。
-        self._reject_duplicates(info, peer)
-        info = zero['read_ui'](root.NativeWindowHandle)
-        self._reject_duplicates(info, peer)
-        same, _ = zero['_chat_is_target'](info.get('chat'), [peer['displayName']], exact=True)
-        if not same or peer.get('proactiveOrigin') is True:
-            if not zero['open_chat'](zero['WeChatSender'](root.NativeWindowHandle),
-                                     [peer['displayName']], exact=True, expected_pid=root.ProcessId):
-                raise UIBlocked('test group chat could not be opened')
-            time.sleep(0.4)
+        guard_state = self._start_focus_guard(zero, root.NativeWindowHandle)
+        try:
+            ensure_kwargs = dict(expected_pid=root.ProcessId)
+            if guard_state.get('user_fg'):
+                ensure_kwargs.update(user_fg=guard_state['user_fg'], z_anchor=guard_state.get('z_anchor', 0))
+            info = zero['_ensure_tree'](root.NativeWindowHandle, **ensure_kwargs)
+            if len(info['nodes']) < zero['MIN_NODES']:
+                raise UIBlocked('WeChat UIA tree unavailable')
+            # 用 read_ui 校验当前是否已在目标群；不在就点会话列表行切过去（不碰搜索框、
+            # 不抢前台）。找不到就明确失败，让命令留在队列里重试。
+            self._reject_duplicates(info, peer)
             info = zero['read_ui'](root.NativeWindowHandle)
             self._reject_duplicates(info, peer)
             same, _ = zero['_chat_is_target'](info.get('chat'), [peer['displayName']], exact=True)
-        if not same:
-            raise UIBlocked('test group window could not be verified')
-        if info.get('edit') is None:
-            raise UIBlocked('WeChat UIA tree unavailable')
-        # 锚点核对沿用原口径：常规群允许 anchor 已滚出视口（hits==0 放行），
-        # 但 hits>1 说明刷屏歧义，拒发。
-        self.verify_group_window(root, peer, current_chat=info.get('chat'))
-        if info.get('value') is not None and not zero['_is_blank'](info['value']):
-            raise UIBlocked('draft is not known empty')
-        self.prepared = (root.NativeWindowHandle, root.ProcessId, peer.copy())
-        return True
+            if not same or peer.get('proactiveOrigin') is True:
+                # 用户正在前台微信的其他聊天里输入草稿时，绝不从用户手底下切走会话。
+                if not same and self._is_wechat_foreground(zero, root.NativeWindowHandle) and info.get('edit') is not None and not zero['_is_blank'](info.get('value')):
+                    raise UIBlocked('draft is not known empty')
+                prev_fg = guard_state.get('user_fg') or self._foreground_hwnd(zero, exclude=root.NativeWindowHandle)
+                open_kwargs = dict(exact=True, expected_pid=root.ProcessId)
+                if prev_fg:
+                    open_kwargs['restore_to'] = prev_fg
+                    if guard_state.get('z_anchor'):
+                        open_kwargs['z_anchor'] = guard_state['z_anchor']
+                if not zero['open_chat'](zero['WeChatSender'](root.NativeWindowHandle),
+                                         [peer['displayName']], **open_kwargs):
+                    raise UIBlocked('test group chat could not be opened')
+                time.sleep(0.4)
+                info = zero['read_ui'](root.NativeWindowHandle)
+                self._reject_duplicates(info, peer)
+                same, _ = zero['_chat_is_target'](info.get('chat'), [peer['displayName']], exact=True)
+            if not same:
+                raise UIBlocked('test group window could not be verified')
+            if info.get('edit') is None:
+                raise UIBlocked('WeChat UIA tree unavailable')
+            # 锚点核对沿用原口径：常规群允许 anchor 已滚出视口（hits==0 放行），
+            # 但 hits>1 说明刷屏歧义，拒发。
+            self.verify_group_window(root, peer, current_chat=info.get('chat'))
+            info = self._wait_draft_clear(zero, root.NativeWindowHandle, peer, info, expected_pid=root.ProcessId)
+            self.prepared = (root.NativeWindowHandle, root.ProcessId, peer.copy())
+            return True
+        except Exception:
+            self.finish_attempt(tail=0.0)
+            raise
 
     def _load_zero_focus(self):
         from . import zero_focus
@@ -522,22 +719,50 @@ class ZeroFocusUI(WindowsUI):
         # 私聊与群聊都走零焦点：只把正文记下来，真正投递在 commit 里一次完成
         # （zero_focus.send() 内部是「物化→切会话→打字→点发送→回读」一整段）。
         prepared = getattr(self, 'prepared', None)
-        if prepared and prepared[2].get('chatType') in ('group', 'private'):
-            self.draft = text
-            return
-        return super().write(text)
+        if not prepared or prepared[2].get('chatType') not in ('group', 'private'):
+            raise UIBlocked('zero focus channel not prepared')
+        self.draft = text
 
     def commit(self, *, mark=None, before_click=None, authorization_error=None, max_typing_seconds=None):
         prepared = getattr(self, 'prepared', None)
         if not prepared or prepared[2].get('chatType') not in ('group', 'private'):
-            return super().commit()
+            self.finish_attempt(tail=0.0)
+            raise UIBlocked('zero focus channel not prepared')
         _handle, _pid, peer = prepared
+        zero = self._zero_module()
+        active_guard = self._active_guard
+        guard_state = self._guard_state or {}
         options = dict(exact_chat=True, allow_switch=False, strip_unencodable=False,
                        before_click=before_click, authorization_error=authorization_error,
                        max_typing_seconds=max_typing_seconds, expected_pid=_pid)
-        ok, reason = self._zero_module()['send'](self.draft, chat=peer['displayName'],
-                                                 hwnd=_handle, verify=True, mark=mark, **options)
-        self.draft = None
-        if not ok:
-            raise UIBlocked('zero focus send failed: ' + str(reason))
+        if active_guard is not None:
+            options['focus_guard'] = active_guard
+            if getattr(active_guard, 'yielded', False):
+                options['prev_fg'] = 0
+                options['z_anchor'] = 0
+            else:
+                options['prev_fg'] = int(getattr(active_guard, 'user_fg', 0) or 0)
+                options['z_anchor'] = int(getattr(active_guard, 'z_anchor', 0) or 0)
+        elif guard_state.get('user_fg') is not None:
+            options['prev_fg'] = guard_state.get('user_fg', 0)
+            options['z_anchor'] = guard_state.get('z_anchor', 0)
+        text = self.draft
+        tail = zero.get('FOCUS_GUARD_TAIL', 0.8)
+        ok = False
+        reason = None
+        try:
+            ok, reason = zero['send'](text, chat=peer['displayName'],
+                                      hwnd=_handle, verify=True, mark=mark, **options)
+        except Exception:
+            self._remember_sent_text(peer, text)
+            raise
+        finally:
+            self.draft = None
+            self.finish_attempt(tail=tail)
+        if ok:
+            self._forget_sent_text(peer)
+            return
+        if str(reason) in self.RESIDUAL_PRONE_REASONS:
+            self._remember_sent_text(peer, text)
+        raise UIBlocked('zero focus send failed: ' + str(reason))
 

@@ -213,6 +213,8 @@ function traceFor(row,chat,bubbles,{runtimeState,ownerConflict,workerHealth}) {
   }else if(paused||partial){
     category=paused?'paused':'partial-unavailable';
     send=step('send','warn',category,paused?'队列暂停，等待恢复':'部分会话停收，本条发送是否受影响未知');
+  }else if(waiting&&waiting.deferReason==='draft-busy'){
+    send=step('send','waiting','deferred:draft-busy','输入框有草稿，正等待清空后自动补发');
   }else if(waiting){
     send=step('send','waiting',waiting.status,{pending:'气泡排队中',leased:'正在核对发送目标',executing:'正在执行发送'}[waiting.status]);
   }else if(!bubbles.length){
@@ -227,7 +229,7 @@ function traceFor(row,chat,bubbles,{runtimeState,ownerConflict,workerHealth}) {
     return finish(category,receipt.summary+'，其余'+send.summary);
   }
   if(bubbles.length||sendBlock)receipt=category==='unknown'?step('receipt','unknown','unknown','回执未知'):
-    waiting&&!['failed','revoked','blocked-duplicate'].includes(category)?step('receipt','waiting','waiting','等待发送回执'):step('receipt','err','failed','发送失败或被拦截，未确认送达');
+    waiting&&!['failed','revoked','blocked-duplicate'].includes(category)?step('receipt','waiting','waiting',waiting.deferReason==='draft-busy'?'草稿清空或发出后将自动补发':'等待发送回执'):step('receipt','err','failed','发送失败或被拦截，未确认送达');
   return finish(category,send.summary);
 }
 
@@ -349,6 +351,8 @@ export class Ledger {
       ['event_work','injected_trait_ids','TEXT'],
       ['event_work','wake_reason','TEXT'],
       ['outbox','confirmed_at','INTEGER'],
+      ['outbox','not_before','INTEGER'],
+      ['outbox','defer_reason','TEXT'],
       ['chats','default_model','TEXT'],
     ]){
       if(!this.db.prepare(`PRAGMA table_info(${table})`).all().some(column=>column.name===name)){
@@ -822,6 +826,7 @@ export class Ledger {
       // 一个微信账号的窗口动作只能串行。unknown 只阻塞它自己的会话。
       if(this.db.prepare("SELECT 1 FROM outbox WHERE account_id=? AND status IN ('leased','executing')").get(accountId))return null;
       const row=this.db.prepare(`SELECT c.* FROM outbox c JOIN inbox i ON i.event_id=c.event_id WHERE c.account_id=? AND c.status='pending'
+        AND (c.not_before IS NULL OR c.not_before<=?)
         AND c.session_id NOT IN (SELECT value FROM json_each(?))
         AND (? IS NULL OR json_extract(i.payload,'$.generation')=?)
         AND (? IS NULL OR json_extract(i.payload,'$.chatType')||':'||c.chat_id IN(SELECT value FROM json_each(?)))
@@ -829,7 +834,7 @@ export class Ledger {
           WHERE p.session_id=c.session_id AND p.turn_id=c.turn_id AND p.bubble=c.bubble-1
             AND p.status='confirmed' AND COALESCE(p.confirmed_at,json_extract(p.result,'$.evidence.observedAt'))+?<=?))
         AND NOT EXISTS(SELECT 1 FROM outbox p WHERE p.account_id=c.account_id AND p.chat_id=c.chat_id AND p.seq<c.seq
-          AND p.status IN ('pending','leased','executing','unknown')) ORDER BY c.seq LIMIT 1`).get(accountId,JSON.stringify(awaitingRepair),generation??null,generation??null,allowedChats?JSON.stringify(allowedChats):null,allowedChats?JSON.stringify(allowedChats):null,bubbleGapMs,now);
+          AND p.status IN ('pending','leased','executing','unknown')) ORDER BY c.seq LIMIT 1`).get(accountId,now,JSON.stringify(awaitingRepair),generation??null,generation??null,allowedChats?JSON.stringify(allowedChats):null,allowedChats?JSON.stringify(allowedChats):null,bubbleGapMs,now);
       if(!row)return null;
       // A pre-upgrade draft may have bypassed the current enqueue guards.
       if(isMixedReasoningReply(row.text)||hasSilenceMarker(row.text)){
@@ -837,8 +842,29 @@ export class Ledger {
         return null;
       }
       const leaseId=randomUUID();
-      this.db.prepare("UPDATE outbox SET status='leased',lease_id=?,lease_until=? WHERE command_id=?").run(leaseId,now+leaseMs,row.command_id);
-      return {...row,status:'leased',lease_id:leaseId,lease_until:now+leaseMs};
+      this.db.prepare("UPDATE outbox SET status='leased',lease_id=?,lease_until=?,not_before=NULL,defer_reason=NULL WHERE command_id=?").run(leaseId,now+leaseMs,row.command_id);
+      return {...row,status:'leased',lease_id:leaseId,lease_until:now+leaseMs,not_before:null,defer_reason:null};
+    });
+  }
+  defer({commandId,leaseId,reason='draft-busy',delayMs=5000},now=Date.now(),sourceRevoked=null) {
+    required(commandId,'commandId');
+    required(leaseId,'leaseId');
+    if(!['draft-busy'].includes(reason))throw new TypeError('不支持的延迟原因');
+    const delay=Math.max(1000,Math.min(60000,Math.trunc(Number(delayMs)||5000)));
+    return this.tx(()=>{
+      const row=this.db.prepare('SELECT * FROM outbox WHERE command_id=?').get(commandId);
+      if(!row||row.lease_id!==leaseId||row.status!=='leased'||row.executed_at!==null)throw new Error('仅未执行的当前租约允许延后重排');
+      if(row.expires_at<=now){
+        this.db.prepare("UPDATE outbox SET status='expired',lease_id=NULL,lease_until=NULL,not_before=NULL,defer_reason=NULL WHERE command_id=?").run(commandId);
+        this.db.prepare("UPDATE outbox SET status='cancelled' WHERE session_id=? AND turn_id=? AND bubble>? AND status='pending'")
+          .run(row.session_id,row.turn_id,row.bubble);
+        if(sourceRevoked)this.restoreAbsorbed(row.event_id,sourceRevoked);
+        return {deferred:false,expired:true};
+      }
+      const notBefore=Math.min(now+delay,row.expires_at);
+      this.db.prepare("UPDATE outbox SET status='pending',lease_id=NULL,lease_until=NULL,not_before=?,defer_reason=? WHERE command_id=? AND lease_id=? AND status='leased' AND executed_at IS NULL")
+        .run(notBefore,reason,commandId,leaseId);
+      return {deferred:true,expired:false,notBefore};
     });
   }
   executing(commandId,leaseId,now,{allowCancelled=false}={}) {
@@ -970,10 +996,11 @@ export class Ledger {
         EXISTS(SELECT 1 FROM chats m WHERE m.account_id=$account AND m.generation=$generation AND m.chat_type='private'
           AND m.is_master=1 AND m.chat_id=json_extract(payload,'$.senderId')) AS byOwner,
         (SELECT json_group_array(json_object('status',status,'executed_at',executed_at,
+          'deferReason',defer_reason,
           'kind',json_extract(proof,'$.evidence.kind'),'code',json_extract(proof,'$.evidence.code'),
           'reason',json_extract(proof,'$.reason'),'error',json_extract(proof,'$.code'),
           'detail',json_extract(proof,'$.evidence.reason'),'signal',signal) ORDER BY bubble)
-          FROM (SELECT status,executed_at,bubble,CASE WHEN json_valid(result) THEN result END proof,
+          FROM (SELECT status,executed_at,defer_reason,bubble,CASE WHEN json_valid(result) THEN result END proof,
             CASE WHEN result LIKE 'blocked:%' THEN result END signal FROM outbox WHERE event_id=i.event_id)) bubbles
       FROM recent JOIN inbox i ON i.rowid=recent.rid LEFT JOIN event_work w ON w.event_id=i.event_id
       LEFT JOIN chats c ON c.account_id=$account AND c.generation=$generation

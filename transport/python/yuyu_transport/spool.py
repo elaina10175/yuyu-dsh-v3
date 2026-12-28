@@ -416,6 +416,19 @@ class Spool:
                                 (command_id,))
         return expired
 
+    def release_deferred(self, command_id, lease_id):
+        """释放一条从未执行、且已交还宿主延后重排（defer）的 received 命令。
+
+        只允许在 state='received' 且 lease_id 精确匹配时删除；一旦进入 executing/unknown
+        或终态绝不触碰，确保零重复发送与不留幽灵阻塞行。
+        """
+        with self.transaction():
+            cur = self.db.execute(
+                "DELETE FROM commands WHERE command_id=? AND lease_id=? AND state='received'",
+                (command_id, lease_id),
+            )
+            return cur.rowcount == 1
+
     def abort(self, command_id, state='failed', evidence=None, code=None):
         """结束一条还没进入 UI、但 host 已经标记 executing 的命令。
 

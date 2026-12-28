@@ -90,6 +90,39 @@ class Sender:
         # 核对不出证据、又早已过期的 unknown，必须放行，否则它会把整个会话永久挡住。
         self.spool.expire_stale_unknown(self.clock())
 
+    def defer_before_action(self, command, reason='draft-busy', delay_ms=5000):
+        """在未执行动作前把命令交还宿主按会话延后重排，立刻释放全局单飞锁且不作废回复。"""
+        try:
+            res = self.host.request(
+                'defer',
+                commandId=command['commandId'],
+                leaseId=command['leaseId'],
+                reason=reason,
+                delayMs=delay_ms,
+            )
+        except Exception as exc:
+            # 兼容旧宿主或未实现 /defer 路由的最小测试桩：退回永久失败以防锁死全局队列 30s。
+            status = getattr(exc, 'status', None)
+            if status in (404, 400) or isinstance(exc, (ValueError, KeyError, TypeError)):
+                self.fail_permanent(command, 'blocked:' + reason)
+                return 'blocked:' + reason
+            # 409（草稿等待期间原消息已被撤回/取消/换租约）或 503/超时：
+            # 此时从未调用 /executing 或 spool.begin()，释放本地未执行的 received 行，
+            # 避免残留幽灵行在后续以 blocked:begin-chat-busy 连杀同会话新回复。
+            try:
+                self.spool.release_deferred(command['commandId'], command['leaseId'])
+            except Exception:
+                pass
+            return 'blocked:' + reason
+        if isinstance(res, dict) and res.get('deferred') is True:
+            self.spool.release_deferred(command['commandId'], command['leaseId'])
+            return 'deferred:' + reason
+        if isinstance(res, dict) and res.get('expired') is True:
+            self.spool.abort(command['commandId'], state='expired')
+            return 'blocked:expired'
+        self.fail_permanent(command, 'blocked:' + reason)
+        return 'blocked:' + reason
+
     def fail_permanent(self, command, code, evidence=None):
         """把永久性阻塞收尾成 failed，避免 received 命令堵住同会话后续消息。"""
         self.spool.abort(command['commandId'], evidence=evidence, code=code)
@@ -149,6 +182,12 @@ class Sender:
             outcome = self._process(command, mark)
             return outcome
         finally:
+            finish = getattr(self.ui, 'finish_attempt', None)
+            if callable(finish):
+                try:
+                    finish(tail=0.0)
+                except Exception:
+                    pass
             if marks:
                 try:
                     self.spool.record_delivery_timing(command, outcome, marks, self.clock())
@@ -256,8 +295,11 @@ class Sender:
                 outcome=code,
                 reason=str(exc),
             )
-            # 源消息已撤回/改动、目标成员已变化：重试不会变好，反而会让这条 received
-            # 命令永久占住同会话，后面的消息全部发不出去。直接失败收尾，让 host 解锁。
+            # 输入框有用户草稿：按会话软挂起（退回宿主延后重排并释放全局单飞锁），
+            # 其他聊天立即可发，本会话等用户清空/发出草稿后自动补发；不直接作废回复。
+            if code == 'blocked:draft-busy':
+                return self.defer_before_action(command, 'draft-busy', delay_ms=5000)
+            # 源消息已撤回/改动或目标成员已变化：直接失败收尾释放租约，避免锁死出站队列。
             if code in ('blocked:group-source-changed', 'blocked:source-changed', 'blocked:target-mismatch'):
                 proof = (dict(kind='changed-memory-source', sourceEventId=command['sourceEventId'])
                          if code != 'blocked:target-mismatch' and command.get('sourceEventId') else None)

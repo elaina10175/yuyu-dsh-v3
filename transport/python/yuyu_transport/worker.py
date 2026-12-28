@@ -162,10 +162,16 @@ def main():
             loop.initialize()
             # 启动握手：证明宿主连到的是哪一份 transport 代码，以及 owner 何时到手。
             media = {'enabled': fetcher is not None, 'keyReady': bool(fetcher and fetcher.image_key())}
+            info = build_info(Path(__file__).resolve().parent.parent)
+            try:
+                import importlib.metadata as _im
+                info['driverVersion'] = _im.version('wechatauto-replica')
+            except Exception:
+                pass
             hello = {'type': 'hello', 'pid': os.getpid(), 'startedAt': int(time.time() * 1000),
                      'owner': {'held': True, 'acquiredAt': owner.acquired_at},
                      'media': media,
-                     'build': build_info(Path(__file__).resolve().parent.parent)}
+                     'build': info}
             print(json.dumps(hello, ensure_ascii=False), flush=True)
             emit('ready')
             previous, state = None, 'ready'

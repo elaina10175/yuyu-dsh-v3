@@ -46,6 +46,8 @@ __all__ = [
     "norm_chat_name",
     "name_score",
     "WeChatSender",
+    "FocusGuard",
+    "capture_window_guard_state",
 ]
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -86,6 +88,24 @@ MIN_ROW_W = 60
 #: 微信缩到托盘时主窗 visible=False，控件树直接是 1 个节点）。
 #: SW_SHOWNOACTIVATE 只显示、不抢前台，实测前后前台窗口号不变。
 SW_SHOWNOACTIVATE = 4
+HWND_BOTTOM = 1
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOACTIVATE = 0x0010
+SWP_SHOWWINDOW = 0x0040
+SWP_NOOWNERZORDER = 0x0200
+GW_HWNDPREV = 3
+GWL_EXSTYLE = -20
+WS_EX_TOPMOST = 0x00000008
+GA_ROOT = 2
+FOCUS_GUARD_POLL = 0.025
+FOCUS_GUARD_TAIL = 0.8
+FOCUS_GUARD_MAX_DURATION = 45.0
+FOCUS_GUARD_USER_INPUT_GRACE_MS = 350
+
+
+class _LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
 
 
 def _dpi_awareness():
@@ -150,6 +170,38 @@ user32.IsWindow.argtypes = [wintypes.HWND]
 user32.IsWindow.restype = wintypes.BOOL
 user32.IsIconic.argtypes = [wintypes.HWND]
 user32.IsIconic.restype = wintypes.BOOL
+user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                ctypes.c_int, ctypes.c_int, wintypes.UINT]
+user32.SetWindowPos.restype = wintypes.BOOL
+user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+user32.GetWindow.restype = wintypes.HWND
+user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.GetWindowLongW.restype = ctypes.c_long
+user32.GetLastInputInfo.argtypes = [ctypes.POINTER(_LASTINPUTINFO)]
+user32.GetLastInputInfo.restype = wintypes.BOOL
+user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+user32.GetCursorPos.restype = wintypes.BOOL
+user32.WindowFromPoint.argtypes = [wintypes.POINT]
+user32.WindowFromPoint.restype = wintypes.HWND
+user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+user32.GetAncestor.restype = wintypes.HWND
+user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetClassNameW.restype = ctypes.c_int
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.IsWindowVisible.restype = wintypes.BOOL
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.ShowWindow.restype = wintypes.BOOL
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+user32.AttachThreadInput.restype = wintypes.BOOL
+user32.BringWindowToTop.argtypes = [wintypes.HWND]
+user32.BringWindowToTop.restype = wintypes.BOOL
+user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+user32.SetForegroundWindow.restype = wintypes.BOOL
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.GetAsyncKeyState.restype = ctypes.c_short
+kernel32.GetTickCount.restype = wintypes.DWORD
 
 
 class UipiDenied(RuntimeError):
@@ -340,11 +392,12 @@ def _tree_ok(info, want_edit=False):
     return True
 
 
-def _ensure_tree(hwnd, log=None, unhide=True, want_edit=False, *, expected_pid=None):
+def _ensure_tree(hwnd, log=None, unhide=True, want_edit=False, *, expected_pid=None, z_anchor=0, user_fg=0):
     """保证控件树是物化的，返回一次 `read_ui()` 结果。
 
     顺序（每一步都不碰前台）：
-      1. 窗口被隐藏（缩在托盘）→ `SW_SHOWNOACTIVATE` 显示出来；
+      1. 窗口被隐藏（缩在托盘）→ 优先用原子 `SetWindowPos(..., SWP_SHOWWINDOW | SWP_NOACTIVATE)`
+         直接显示在原 Z 序或底层；最小化时才退回 `SW_SHOWNOACTIVATE` 并立刻压回后台；
       2. 开 `SPI_SETSCREENREADER`（Qt 靠它决定要不要暴露控件树）；
       3. 还不行就写 wechatauto 的 accessibility gate 字节（0→1 重新触发）。
 
@@ -355,13 +408,29 @@ def _ensure_tree(hwnd, log=None, unhide=True, want_edit=False, *, expected_pid=N
 
     if unhide:
         try:
-            if (not user32.IsWindowVisible(hwnd)) or user32.IsIconic(hwnd):
-                fg0 = user32.GetForegroundWindow()
-                user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+            visible = bool(user32.IsWindowVisible(hwnd))
+            iconic = bool(user32.IsIconic(hwnd))
+            if (not visible) or iconic:
+                fg0 = user_fg or _safe_hwnd(user32.GetForegroundWindow())
+                anchor = _pick_sink_anchor(hwnd, z_anchor, fg0)
+                if not visible and not iconic:
+                    # 仅隐藏（缩在托盘）时直接用原子 SWP_SHOWWINDOW 在后台底层显示，不闪到 Z 序顶部。
+                    insert_after = anchor if anchor else HWND_BOTTOM
+                    flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER
+                    if not user32.SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, flags):
+                        user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+                else:
+                    user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+                if fg0 and fg0 != hwnd:
+                    _sink_behind(hwnd, anchor)
                 time.sleep(0.4)
-                fg1 = user32.GetForegroundWindow()
-                log("后台通道：窗口原来隐藏/最小化，已用「显示但不激活」拉出来（前台 %s → %s%s）"
-                    % (fg0, fg1, "，没抢" if fg0 == fg1 else "，**被抢了**"))
+                fg1 = _safe_hwnd(user32.GetForegroundWindow())
+                if fg0 and fg0 != hwnd:
+                    if fg1 == hwnd:
+                        _restore_foreground(fg0, only_if_hwnd=hwnd)
+                    _sink_behind(hwnd, _pick_sink_anchor(hwnd, z_anchor, fg0))
+                log("后台通道：窗口原来隐藏/最小化，已用「显示但不激活」拉出来并压回后台（前台 %s → %s%s）"
+                    % (fg0, fg1, "，没抢" if fg0 == fg1 else "，已还回"))
         except Exception as e:
             log("后台通道：显示窗口失败 %r" % (e,))
 
@@ -502,6 +571,7 @@ class WeChatSender:
 
     def end_input(self):
         """收尾：清掉伪造的焦点状态，避免影响后续界面判断。（文档 §4.10）"""
+        self.focus_sent = False
         try:
             self._post(WM_KILLFOCUS, 0, 0)
         except Exception:
@@ -741,6 +811,24 @@ def _is_own_residual(draft, expected):
     remaining = iter(expected_c)
     return expected_c.startswith(draft_c) or (len(draft_c) >= max(2, int(len(expected_c) * 0.6))
                                               and all(ch in remaining for ch in draft_c))
+
+
+def _is_strict_own_residual(draft, expected):
+    """跨轮次自清专用严苛判据：要求完整匹配（≥2字）或高覆盖率前缀/子序列（≥6字且≥75%），避免误删用户短草稿。"""
+    if draft is None or _is_blank(draft) or not expected:
+        return False
+    draft_c, expected_c = "".join(draft.split()), "".join(expected.split())
+    if len(draft_c) < 2:
+        return False
+    if _draft_matches(draft, expected):
+        return True
+    min_len = max(6, int(len(expected_c) * 0.75))
+    if len(draft_c) < min_len:
+        return False
+    if expected_c.startswith(draft_c):
+        return True
+    remaining = iter(expected_c)
+    return all(ch in remaining for ch in draft_c)
 
 
 def detect_char_mode(hwnd=0):
@@ -1024,6 +1112,315 @@ def _chat_is_target(current, aliases, *, exact=False):
     return (best is not None and best <= 1), cur
 
 
+def _safe_hwnd(value):
+    try:
+        if isinstance(value, bool):
+            return 0
+        iv = int(value or 0)
+        return iv if iv > 0 else 0
+    except Exception:
+        return 0
+
+
+def _is_topmost(hwnd):
+    """窗口是否带有 WS_EX_TOPMOST（任务栏/画中画/悬浮录屏栏等）。
+
+    对置顶窗口做 SetWindowPos(wechat, topmost, ...) 会让微信贴到所有普通窗口最上面，
+    所以必须显式识别并跳过。
+    """
+    h = _safe_hwnd(hwnd)
+    if not h:
+        return False
+    try:
+        ex = user32.GetWindowLongW(h, GWL_EXSTYLE)
+        if not isinstance(ex, int):
+            return False
+        return bool(ex & WS_EX_TOPMOST)
+    except Exception:
+        return False
+
+
+def _hwnd_pid(hwnd):
+    h = _safe_hwnd(hwnd)
+    if not h:
+        return 0
+    try:
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(wintypes.HWND(h), ctypes.byref(pid))
+        return int(pid.value)
+    except Exception:
+        return 0
+
+
+def _find_z_anchor(hwnd, user_fg=0):
+    """采集微信在事务开始时正上方的非置顶参考窗口（above0），用于无闪下沉。"""
+    h = _safe_hwnd(hwnd)
+    if not h:
+        return 0
+    own_pid = _hwnd_pid(h)
+    try:
+        cur = _safe_hwnd(user32.GetWindow(h, GW_HWNDPREV))
+        seen = {h}
+        steps = 0
+        while cur and cur not in seen and steps < 64:
+            seen.add(cur)
+            steps += 1
+            if (user32.IsWindow(cur) and user32.IsWindowVisible(cur)
+                    and not _is_topmost(cur)
+                    and (not own_pid or _hwnd_pid(cur) != own_pid)):
+                return cur
+            cur = _safe_hwnd(user32.GetWindow(cur, GW_HWNDPREV))
+    except Exception:
+        pass
+    fg = _safe_hwnd(user_fg)
+    if fg and fg != h:
+        try:
+            if user32.IsWindow(fg) and not _is_topmost(fg):
+                return fg
+        except Exception:
+            pass
+    return 0
+
+
+def _is_above(hwnd, target_hwnd):
+    """判断 hwnd 在 Z 序上是否浮到了 target_hwnd 上方（即使焦点没丢，视觉上也会盖住最大化窗口）。"""
+    h = _safe_hwnd(hwnd)
+    t = _safe_hwnd(target_hwnd)
+    if not h or not t or h == t:
+        return False
+    try:
+        cur = _safe_hwnd(user32.GetWindow(t, GW_HWNDPREV))
+        seen = {t}
+        steps = 0
+        while cur and cur not in seen and steps < 64:
+            if cur == h:
+                return True
+            seen.add(cur)
+            steps += 1
+            cur = _safe_hwnd(user32.GetWindow(cur, GW_HWNDPREV))
+    except Exception:
+        pass
+    return False
+
+
+def _pick_sink_anchor(hwnd, z_anchor=0, user_fg=0):
+    """挑一个非置顶、有效的下沉锚点；没有则返回 0（落到 HWND_BOTTOM）。"""
+    h = _safe_hwnd(hwnd)
+    for cand in (_safe_hwnd(z_anchor), _safe_hwnd(user_fg)):
+        if not cand or cand == h:
+            continue
+        try:
+            if user32.IsWindow(cand) and not _is_topmost(cand):
+                return cand
+        except Exception:
+            continue
+    return 0
+
+
+def capture_window_guard_state(hwnd):
+    """在事务最开始（_ensure_tree / open_chat 之前）一次性拍下前台与 Z 序快照。"""
+    h = _safe_hwnd(hwnd)
+    fg = 0
+    try:
+        fg = _safe_hwnd(user32.GetForegroundWindow())
+    except Exception:
+        fg = 0
+    user_fg = fg if fg and fg != h else 0
+    z_anchor = _find_z_anchor(h, user_fg=user_fg) if user_fg else 0
+    return {"hwnd": h, "user_fg": user_fg, "z_anchor": z_anchor}
+
+
+def _last_input_age_ms():
+    """距离用户最近一次真实键鼠输入的毫秒数；不可用时返回大值。"""
+    try:
+        info = _LASTINPUTINFO()
+        info.cbSize = ctypes.sizeof(_LASTINPUTINFO)
+        if not user32.GetLastInputInfo(ctypes.byref(info)):
+            return 1_000_000
+        now_tick = kernel32.GetTickCount()
+        if not isinstance(now_tick, int):
+            return 1_000_000
+        return (now_tick - int(info.dwTime)) & 0xFFFFFFFF
+    except Exception:
+        return 1_000_000
+
+
+def _cursor_root_window():
+    """当前真实鼠标所在位置的顶层窗口 HWND 及类名。"""
+    try:
+        pt = wintypes.POINT()
+        if not user32.GetCursorPos(ctypes.byref(pt)):
+            return 0, ""
+        hit = _safe_hwnd(user32.WindowFromPoint(pt))
+        if not hit:
+            return 0, ""
+        root = _safe_hwnd(user32.GetAncestor(hit, GA_ROOT)) or hit
+        buf = ctypes.create_unicode_buffer(128)
+        n = user32.GetClassNameW(root, buf, 128)
+        cls = buf.value if isinstance(n, int) and n > 0 else ""
+        return root, cls
+    except Exception:
+        return 0, ""
+
+
+_YIELD_SHELL_CLASSES = (
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "NotifyIconOverflowWindow",
+    "TopLevelWindowForOverflowXamlIsland",
+    "MultitaskingViewFrame",
+    "XamlExplorerHostIslandWindow",
+)
+
+
+def _user_switch_hotkey_active():
+    """检测用户是否正按住 Alt / Win / Tab 等切窗快捷键（如 Alt+Tab、Ctrl+Alt+W）。"""
+    try:
+        for vk in (0x12, 0x5B, 0x5C, 0x09):  # VK_MENU, VK_LWIN, VK_RWIN, VK_TAB
+            state = user32.GetAsyncKeyState(vk)
+            if isinstance(state, int) and (state & 0x8000):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _sink_behind(hwnd, behind_hwnd=0):
+    """把微信静默压到参考窗口下方或 Z 序底层（不激活、不改大小位置），跳过置顶窗口防顶出。"""
+    h = _safe_hwnd(hwnd)
+    if not h:
+        return False
+    flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER
+    try:
+        b = _safe_hwnd(behind_hwnd)
+        if b and b != h and user32.IsWindow(b) and not _is_topmost(b):
+            if user32.SetWindowPos(h, b, 0, 0, 0, 0, flags):
+                return True
+        return bool(user32.SetWindowPos(h, HWND_BOTTOM, 0, 0, 0, 0, flags))
+    except Exception:
+        return False
+
+
+class FocusGuard:
+    """跨 prepare → open_chat → send + 尾随窗口期的连续防弹前台守卫。
+
+    Qt 收到异步 PostMessage(WM_LBUTTONDOWN/UP) 后会在 30–150ms 甚至更晚触发 raise()/activateWindow()，
+    单次 0ms 下沉挡不住。本守卫以 25ms 周期巡检，只要微信在未受用户主动操作时抢前台或浮到
+    用户窗口上方，立刻还回前台并按非置顶锚点压回底层；若检测到用户真实键鼠主动切微信，立即让权。
+    """
+
+    def __init__(self, hwnd, *, user_fg=None, z_anchor=None, poll_interval=FOCUS_GUARD_POLL,
+                 max_duration=FOCUS_GUARD_MAX_DURATION, log=None):
+        self.hwnd = _safe_hwnd(hwnd)
+        self.log = log or _noop
+        self.poll_interval = max(0.005, float(poll_interval))
+        self.max_duration = max(1.0, float(max_duration))
+        if user_fg is None:
+            state = capture_window_guard_state(self.hwnd)
+            self.user_fg = state["user_fg"]
+            self.z_anchor = state["z_anchor"] if z_anchor is None else _safe_hwnd(z_anchor)
+        else:
+            self.user_fg = _safe_hwnd(user_fg)
+            if self.user_fg == self.hwnd:
+                self.user_fg = 0
+            self.z_anchor = _find_z_anchor(self.hwnd, user_fg=self.user_fg) if (z_anchor is None and self.user_fg) else _safe_hwnd(z_anchor)
+        self._stop = threading.Event()
+        self._tail_until = None
+        self._lock = threading.Lock()
+        self._thread = None
+        self.yielded = False
+        self.restores = 0
+        self.sinks = 0
+
+    @property
+    def active(self):
+        return bool(self.hwnd and self.user_fg and self.user_fg != self.hwnd)
+
+    @property
+    def is_running(self):
+        with self._lock:
+            t = self._thread
+        return bool(t is not None and t.is_alive())
+
+    def start(self):
+        if not self.active:
+            return self
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return self
+            self._stop.clear()
+            self._tail_until = None
+            t = threading.Thread(target=self._run, daemon=True, name="yuyu-focus-guard")
+            self._thread = t
+            t.start()
+        return self
+
+    def stop(self, tail=0.0):
+        """tail > 0 时异步尾随守卫一段（不阻塞主发送线程）；tail <= 0 时立刻停止。"""
+        with self._lock:
+            t = self._thread
+            if t is None or not t.is_alive():
+                self._stop.set()
+                return
+            if tail and tail > 0:
+                self._tail_until = time.monotonic() + float(tail)
+                return
+            self._stop.set()
+        try:
+            t.join(timeout=0.15)
+        except Exception:
+            pass
+
+    def _check_once(self):
+        if not self.active or self.yielded:
+            return False
+        fg = _safe_hwnd(user32.GetForegroundWindow())
+        if fg and fg != self.hwnd and fg != self.user_fg:
+            # 用户主动切到了另一个非微信窗口：更新保护目标为新窗口，绝不把用户拽回旧窗口。
+            try:
+                if user32.IsWindow(fg):
+                    self.user_fg = fg
+                    if not _is_topmost(fg):
+                        self.z_anchor = fg
+            except Exception:
+                pass
+        if fg == self.hwnd:
+            # 区分「用户自己主动点微信/切窗」与「PostMessage 导致 Qt 偷抢前台」。
+            if _last_input_age_ms() <= FOCUS_GUARD_USER_INPUT_GRACE_MS:
+                root, cls = _cursor_root_window()
+                if root == self.hwnd or cls in _YIELD_SHELL_CLASSES or _user_switch_hotkey_active():
+                    self.yielded = True
+                    return False
+            if self.user_fg and user32.IsWindow(self.user_fg):
+                if _restore_foreground(self.user_fg, only_if_hwnd=self.hwnd):
+                    self.restores += 1
+            anchor = _pick_sink_anchor(self.hwnd, self.z_anchor, self.user_fg)
+            if _sink_behind(self.hwnd, anchor):
+                self.sinks += 1
+        elif self.user_fg and _is_above(self.hwnd, self.user_fg):
+            anchor = _pick_sink_anchor(self.hwnd, self.z_anchor, self.user_fg)
+            if _sink_behind(self.hwnd, anchor):
+                self.sinks += 1
+        return True
+
+    def _run(self):
+        hard_deadline = time.monotonic() + self.max_duration
+        while not self._stop.is_set():
+            now = time.monotonic()
+            if now >= hard_deadline:
+                break
+            with self._lock:
+                tail_until = self._tail_until
+            if tail_until is not None and now >= tail_until:
+                break
+            try:
+                if not self._check_once():
+                    break
+            except Exception:
+                pass
+            self._stop.wait(self.poll_interval)
+
+
 def _restore_foreground(hwnd, *, only_if_hwnd=0):
     """把前台还给指定窗口；切会话点击会让 Qt 主动激活微信，点完立刻还。"""
     if not hwnd:
@@ -1049,7 +1446,7 @@ def _restore_foreground(hwnd, *, only_if_hwnd=0):
         return False
 
 
-def open_chat(sender, aliases, timeout=6.0, log=None, restore_to=0, *, exact=False, expected_pid=None):
+def open_chat(sender, aliases, timeout=6.0, log=None, restore_to=0, *, exact=False, expected_pid=None, z_anchor=0):
     """在会话列表里点开目标会话。返回是否已切过去。
 
     只点列表行、不碰搜索框：4.1.15+ 搜索入口是收起的，展开要额外点一次；
@@ -1095,8 +1492,9 @@ def open_chat(sender, aliases, timeout=6.0, log=None, restore_to=0, *, exact=Fal
         if (r.right - r.left) < MIN_ROW_W:
             return False
         sender.click_screen((r.left + r.right) // 2, (r.top + r.bottom) // 2)
-        if restore_to:
+        if restore_to and restore_to != sender.hwnd:
             _restore_foreground(restore_to, only_if_hwnd=sender.hwnd)
+            _sink_behind(sender.hwnd, _pick_sink_anchor(sender.hwnd, z_anchor, restore_to))
     except Exception as e:
         log("后台通道：点会话行失败 %r" % (e,))
         return False
@@ -1116,7 +1514,8 @@ def open_chat(sender, aliases, timeout=6.0, log=None, restore_to=0, *, exact=Fal
         # 这时再补一次物化，别急着判失败。
         if not rematerialized and len(info["nodes"]) < MIN_NODES:
             rematerialized = True
-            _ensure_tree(sender.hwnd, log=log, expected_pid=expected_pid)
+            _ensure_tree(sender.hwnd, log=log, expected_pid=expected_pid,
+                         z_anchor=z_anchor, user_fg=restore_to if restore_to != sender.hwnd else 0)
     log("后台通道：切会话超时（目标 %r，当前 %r）" % (nm, cur))
     return False
 
@@ -1189,7 +1588,8 @@ _MODE_LOGGED = set()
 def send(text, chat=None, hwnd=0, log=None, char_gap=0.025,
          strip_unencodable=False, verify=True, unhide=True, char_mode="auto",
          allow_switch=True, mark=None, exact_chat=False, before_click=None,
-         authorization_error=None, expected_pid=None, max_typing_seconds=None):
+         authorization_error=None, expected_pid=None, max_typing_seconds=None,
+         prev_fg=None, z_anchor=None, focus_guard=None):
     """一步发完：物化 → 切会话 → 伪焦点打字 → 点发送 → 回读确认。
 
     返回 `(ok, reason)`。`reason` 是稳定枚举：
@@ -1233,21 +1633,53 @@ def send(text, chat=None, hwnd=0, log=None, char_gap=0.025,
     sender = WeChatSender(hwnd)
     sender.focus_sent = False
     sender.posted_units = 0
-    prev_fg = 0
-    try:
-        prev_fg = int(user32.GetForegroundWindow() or 0)
-    except Exception:
-        prev_fg = 0
+    # 优先使用调用方在 prepare() 开始前拍下的 user_fg / z_anchor 或实时 FocusGuard，
+    # 避免 open_chat() 异步拉起微信后此处重读 GetForegroundWindow() 误把微信当成 prev_fg，
+    # 同时尊重运行期 FocusGuard 的用户主动让权（yielded）与切窗更新。
+    if focus_guard is not None:
+        own_guard = None
+        if getattr(focus_guard, "yielded", False):
+            prev_fg = 0
+            z_anchor = 0
+        else:
+            prev_fg = _safe_hwnd(getattr(focus_guard, "user_fg", prev_fg))
+            z_anchor = _safe_hwnd(getattr(focus_guard, "z_anchor", z_anchor))
+    elif prev_fg is None:
+        try:
+            prev_fg = _safe_hwnd(user32.GetForegroundWindow())
+        except Exception:
+            prev_fg = 0
+        own_guard = FocusGuard(hwnd, user_fg=prev_fg if prev_fg != hwnd else 0,
+                               z_anchor=z_anchor, log=log) if (prev_fg and prev_fg != hwnd) else None
+    else:
+        prev_fg = _safe_hwnd(prev_fg)
+        own_guard = None
+    if z_anchor is None:
+        z_anchor = own_guard.z_anchor if own_guard is not None else (_find_z_anchor(hwnd, user_fg=prev_fg) if (prev_fg and prev_fg != hwnd) else 0)
+    else:
+        z_anchor = _safe_hwnd(z_anchor)
+
+    def _live_guard_target():
+        g = focus_guard if focus_guard is not None else own_guard
+        if g is not None:
+            if getattr(g, "yielded", False):
+                return 0, 0
+            return _safe_hwnd(getattr(g, "user_fg", 0)), _safe_hwnd(getattr(g, "z_anchor", 0))
+        return prev_fg, z_anchor
     deadline_typing = time.monotonic() + max_typing_seconds if max_typing_seconds is not None else None
     click_started = False
     residue_left = False
+    ended_input = False
     typing = False
     abort_reason = None
     # M3：整段写序列（物化 → open_chat → WM_CHAR → 点发送）进互斥：
     # 同进程模块锁防并发 worker，跨进程命名互斥防 --bg-send CLI 与常驻桥接交错。
     with _WriteGuard():
+        if own_guard is not None:
+            own_guard.start()
         try:
-            info = _ensure_tree(hwnd, log=log, unhide=unhide, want_edit=bool(chat), expected_pid=expected_pid)
+            info = _ensure_tree(hwnd, log=log, unhide=unhide, want_edit=bool(chat), expected_pid=expected_pid,
+                                z_anchor=z_anchor, user_fg=prev_fg if prev_fg != hwnd else 0)
             if len(info["nodes"]) < MIN_NODES:
                 return False, "tree_not_ready"
 
@@ -1266,13 +1698,15 @@ def send(text, chat=None, hwnd=0, log=None, char_gap=0.025,
                         # 用户正在前台微信的其他聊天框里打字：先避让，绝不把会话从用户手底下切走。
                         return False, "input_not_empty"
             if chat and allow_switch and not open_chat(sender, chat, log=log,
-                                      restore_to=prev_fg if prev_fg != hwnd else 0, exact=exact_chat, expected_pid=expected_pid):
+                                      restore_to=prev_fg if prev_fg != hwnd else 0, exact=exact_chat, expected_pid=expected_pid,
+                                      z_anchor=z_anchor):
                 return False, "chat_not_found"
 
             info = read_ui(hwnd)                   # 切过会话要重读（按钮位置会变）
             if info["edit"] is None:
                 # 点完会话后微信会重建一次控件树（实测 150 → 81 再回来），补一次物化
-                info = _ensure_tree(hwnd, log=log, unhide=False, expected_pid=expected_pid)
+                info = _ensure_tree(hwnd, log=log, unhide=False, expected_pid=expected_pid,
+                                    z_anchor=z_anchor, user_fg=prev_fg if prev_fg != hwnd else 0)
             if info["edit"] is None:
                 return False, "no_input_field"
             if info["send_xy"] is None:
@@ -1290,11 +1724,13 @@ def send(text, chat=None, hwnd=0, log=None, char_gap=0.025,
                 return False, "input_not_empty"
 
             initial = info
+            last_input_diff = None
 
             def read_typing_ui():
                 return _read_ui_live(hwnd, log=log, expected_pid=expected_pid, deadline=deadline_typing)
 
             def checked_input(current, *, clearing=False, retry=False):
+                nonlocal last_input_diff
                 diff = _same_input_reason(hwnd, initial, current, clearing=clearing)
                 if retry and (diff in ("edit-missing", "value-unreadable", "compare-error")
                               or (diff == "chat-name-changed" and not current.get("chat"))):
@@ -1302,9 +1738,11 @@ def send(text, chat=None, hwnd=0, log=None, char_gap=0.025,
                     current = read_typing_ui()
                     diff = _same_input_reason(hwnd, initial, current, clearing=clearing)
                 if diff:
+                    last_input_diff = diff
                     log("后台通道：会话核对未通过（%s）" % diff)
                     mark("sameInputFail:" + diff)
                     return None
+                last_input_diff = None
                 return current
 
             if checked_input(info) is None:
@@ -1331,8 +1769,8 @@ def send(text, chat=None, hwnd=0, log=None, char_gap=0.025,
                         return False, "gbk_unsupported"
                 except UnicodeError:
                     return False, "gbk_unsupported"
-            info = read_ui(hwnd)
-            if checked_input(info) is None:
+            info = checked_input(read_typing_ui(), retry=True)
+            if info is None:
                 return False, "chat_mismatch"
             if not _is_blank(info["value"]):
                 return False, "input_not_empty"
@@ -1367,7 +1805,7 @@ def send(text, chat=None, hwnd=0, log=None, char_gap=0.025,
                     else:
                         current = read_typing_ui()
                         abort_reason = typing_error()
-                        if not abort_reason and checked_input(current, clearing=True) is None:
+                        if not abort_reason and checked_input(current, clearing=True, retry=True) is None:
                             abort_reason = "chat_mismatch"
                 return abort_reason
 
@@ -1395,6 +1833,23 @@ def send(text, chat=None, hwnd=0, log=None, char_gap=0.025,
                 abort_reason = "chat_mismatch"
                 return False, abort_reason
             draft = info["value"]
+            # 微信 4.2.2 收到异步 WM_CHAR 队列后，最后几个字偶尔晚于 0.35s 才反映到 UIA ValuePattern；
+            # 若回读仍是本次输入的自有未完整前缀，短等最多 2 次（共 +0.5s）等队列消化完再校验。
+            expected_compact = "".join(expected.split())
+            for _ in range(2):
+                if _draft_matches(draft, expected):
+                    break
+                draft_compact = "".join((draft or "").split())
+                if not (_is_own_residual(draft, expected) and len(draft_compact) < len(expected_compact)):
+                    break
+                if deadline_typing is not None and time.monotonic() + 0.25 >= deadline_typing:
+                    break
+                time.sleep(0.25)
+                info = checked_input(read_typing_ui(), retry=True)
+                if info is None:
+                    abort_reason = "chat_mismatch"
+                    return False, abort_reason
+                draft = info["value"]
             if not _draft_matches(draft, expected):
                 _MODE_CONFIRMED = None
                 if (mode == "gbk" and draft.replace("\r\n", "\n").rstrip("\r\n")
@@ -1427,8 +1882,10 @@ def send(text, chat=None, hwnd=0, log=None, char_gap=0.025,
             sender.click_screen(*xy)
             mark('clickPosted')
             time.sleep(0.10)
-            if prev_fg and prev_fg != hwnd:
-                _restore_foreground(prev_fg, only_if_hwnd=hwnd)
+            live_fg, live_anchor = _live_guard_target()
+            if live_fg and live_fg != hwnd:
+                _restore_foreground(live_fg, only_if_hwnd=hwnd)
+                _sink_behind(hwnd, _pick_sink_anchor(hwnd, live_anchor, live_fg))
             time.sleep(0.30)
             partial = "sent_partial" if skipped else "sent"
             if not verify:
@@ -1450,6 +1907,7 @@ def send(text, chat=None, hwnd=0, log=None, char_gap=0.025,
                         return True, "sent_unverified"
                     if _same_input(hwnd, initial, again, clearing=True):
                         sender.end_input()
+                        ended_input = True
                     return True, partial
                 if current["value"] != draft:
                     return True, "sent_unverified"
@@ -1462,8 +1920,10 @@ def send(text, chat=None, hwnd=0, log=None, char_gap=0.025,
             log("后台通道异常：%s" % type(e).__name__)
             return False, "input_dirty" if click_started else "pre_click_error"
         finally:
+            transient_uia_abort = (abort_reason == "chat_mismatch"
+                                   and last_input_diff in ("edit-missing", "value-unreadable", "compare-error"))
             if (sender.focus_sent and (not click_started or residue_left)
-                    and abort_reason not in ("chat_mismatch", "window_changed")):
+                    and (abort_reason not in ("chat_mismatch", "window_changed") or transient_uia_abort)):
                 try:
                     current = _read_ui_live(hwnd, log=log, expected_pid=expected_pid)
                     if _same_input(hwnd, initial, current, clearing=True):
@@ -1474,8 +1934,20 @@ def send(text, chat=None, hwnd=0, log=None, char_gap=0.025,
                             if typed_text and _is_own_residual(current["value"], typed_text):
                                 _clear_input(hwnd, initial, current["value"], log=log, expected_pid=expected_pid)
                         sender.end_input()
+                        ended_input = True
                 except Exception:
                     pass
+            # 已点击发送但走了 sent_unverified 等早退分支，且当前前台不是微信时，补发 WM_KILLFOCUS 清除伪焦点；
+            # 若未点击前因用户切换会话/窗口中止（chat_mismatch / window_changed），绝不发 WM_KILLFOCUS。
+            if sender.focus_sent and not ended_input and click_started:
+                try:
+                    if _safe_hwnd(user32.GetForegroundWindow()) != hwnd:
+                        sender.end_input()
+                        ended_input = True
+                except Exception:
+                    pass
+            if own_guard is not None:
+                own_guard.stop(tail=FOCUS_GUARD_TAIL if click_started else 0.0)
 
 
 # ---------------------------------------------------------------- 自检（文档 §11）

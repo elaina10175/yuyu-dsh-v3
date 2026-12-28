@@ -4,13 +4,16 @@
     const [traceIdxRaw,setTraceIdx]=React.useState(0);
     const state=data?.state??'';
     const isBlocked=typeof state==='string'&&state.startsWith('blocked');
-    const running=['ready','starting','loading-ui','chat-unavailable','source-unavailable','queue-capacity','storage-capacity'].includes(state)||isBlocked;
+    const isDeferred=typeof state==='string'&&state.startsWith('deferred:');
+    const running=['ready','starting','loading-ui','chat-unavailable','source-unavailable','queue-capacity','storage-capacity'].includes(state)||isBlocked||isDeferred;
     const paused=['stopped','worker-stopped'].includes(state);
     const failedStart=['worker-start-failed','worker-start-timeout','dispatcher-error'].includes(state);
     const unconfigured=state==='disabled'&&!(data?.peers?.length>0);
     const health=data?.health,build=data?.build,backlog=health?.backlog;
     const ownerConflict=data?.ownerConflict===true||data?.proactive?.ownerConflict===true;
-    const tone=state==='ready'&&!ownerConflict?'ok':(failedStart||ownerConflict||isBlocked||data?.lastProblem?'err':(['chat-unavailable','source-unavailable','queue-capacity','storage-capacity'].includes(state)?'warn':(paused||state==='disabled'?'idle':'warn')));
+    const liveProblem=problemLive(data);
+    const liveHardProblem=liveProblem&&data?.lastProblem?.code!=='deferred:draft-busy';
+    const tone=state==='ready'&&!ownerConflict&&!liveProblem?'ok':(failedStart||ownerConflict||isBlocked||liveHardProblem?'err':(isDeferred||liveProblem||['chat-unavailable','source-unavailable','queue-capacity','storage-capacity'].includes(state)?'warn':(paused||state==='disabled'?'idle':'warn')));
     const actionKind=running?'pause':(paused||failedStart||(state==='disabled'&&!unconfigured)?'resume':null);
 
     const peers=data?.peers??[];
@@ -35,6 +38,7 @@
     const readinessAnswer=(()=>{
       if(ownerConflict)return{label:'主人身份冲突，已锁定高权限回复',tone:'err',detail:'检测到多个主人标记或身份冲突，主动触达与高权限记忆读写已降级保护，请前往会话与对齐设置核对。'};
       if(isBlocked)return{label:'运行受阻（部分发送已拦截）',tone:'err',detail:problemText(state)||'微信界面或发送前提未通过安全核对，可点击暂停或查看需要处理提示。'};
+      if(isDeferred)return{label:'运行中 · 等待输入框草稿清空',tone:'warn',detail:'检测到有会话输入框存在草稿，其他聊天正常收发，草稿清空或发出后将自动补发。'};
       if(failedStart)return{label:`暂不能回（${runtimeStates[state]??'启动或派发异常'}）`,tone:'err',detail:problemText(state)||'微信连接或会话派发异常中断，可点击右侧重试恢复。'};
       if(unconfigured)return{label:'DSH 聊天可用 · 微信未接入（可选）',tone:'ok',detail:'当前可在 DSH 中直接选择「日常聊天」对话并使用原生记忆；尚未完成私聊配置，如需微信自动回复可点击右侧完成 3 步向导。'};
       if(paused||state==='disabled')return{label:'暂不能回（当前已暂停）',tone:'idle',detail:'微信连接处于暂停状态，恢复后会继续接收消息并按会话规则回复。'};
@@ -88,7 +92,7 @@
       ?null
       :h('div',{className:'yuyu-warn yuyu-banner',role:'status'},
           h(Icon,{name:'alert',size:16}),
-          h('span',null,'需要处理：',problemText(data.lastProblem.code),'（',fmtTime(data.lastProblem.at),'）'));
+          h('span',null,data.lastProblem.code==='deferred:draft-busy'?'等待补发：':'需要处理：',problemText(data.lastProblem.code),'（',fmtTime(data.lastProblem.at),'）'));
 
     const recoveredLine=(data?.lastProblem&&!problemLive(data))
       ?h('p',{className:'yuyu-muted',role:'status',style:{margin:'8px 0 0'}},
