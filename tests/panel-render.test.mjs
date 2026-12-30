@@ -3758,8 +3758,8 @@ test('Phase 3：关闭 B 站扩展自动隐藏顶栏「B 站」并回退扩展�
     nativeBili: {
       ok: true, native: true,
       accounts: {
-        yuyu: { configured: true, mid: '3546795374283235', name: '羽羽不爱营业', savedAt: '2026-12-25T10:00:00Z' },
-        owner: { configured: false, mid: '', name: '', configMid: '1850342402', configName: '示例好友' },
+        yuyu: { configured: true, mid: '10000001', name: '羽羽测试号', savedAt: '2026-12-25T10:00:00Z' },
+        owner: { configured: false, mid: '', name: '', configMid: '20000002', configName: '示例好友' },
       },
       actions: {
         counts: { confirmed: 3, unknown: 1, failed: 0 },
@@ -3767,7 +3767,7 @@ test('Phase 3：关闭 B 站扩展自动隐藏顶栏「B 站」并回退扩展�
       },
     },
   }, 'bili', { subTab: 'overview' });
-  for (const label of ['双身份扫码登录与站内动作账本', '羽羽公开号（发言/互动专用）', '羽羽不爱营业', '扫码登录羽羽号', '扫码登录主人号',
+  for (const label of ['双身份扫码登录与站内动作账本', '羽羽公开号（发言/互动专用）', '羽羽测试号', '扫码登录羽羽号', '扫码登录主人号',
     'actions.sqlite', '向平台核查', '确认已发', '取消动作', 'B 站账号远控（原生扩展）', '原生扩展已连接']) {
     assert.ok(activeHtml.includes(label), 'B 站原生页缺少文案：' + label);
   }

@@ -280,13 +280,21 @@ export async function apply(ctx,config={}) {
     }
     return{ok:true,available:true,items};
   };
-  const extensionLlmRunner=ctx?.get?.('llm')?(async req=>{
+  const extensionLlmRunner=async req=>{
+    if(!ctx?.get?.('llm')){
+      return {ok:false,skipped:true,reason:'llm-unavailable',error:'DSH 模型服务暂未就绪'};
+    }
     try{
       const result=await streamDshText(ctx,{
-        provider:req?.provider,model:req?.model,
+        provider:req?.provider,
+        model:req?.model,
+        reasoningEffort:req?.reasoningEffort,
         system:req?.system??'',
         userText:req?.userText??req?.prompt??'',
-        maxTokens:req?.maxTokens??320,
+        maxTokens:req?.maxTokens??1024,
+        temperature:req?.temperature??0.7,
+        timeoutMs:req?.timeoutMs??60_000,
+        disableReasoning:req?.disableReasoning??false,
         recordUsage:false,
         signal:req?.signal,
       });
@@ -301,7 +309,7 @@ export async function apply(ctx,config={}) {
     }catch(error){
       return {ok:false,error:redactDiagnostic(error?.message??error)};
     }
-  }):null;
+  };
   const getPublicPersona=()=>{
     try{
       if(core.blocked)return '';

@@ -5,18 +5,58 @@
 // 3. 注册 /api/yuyu/ext/bilibili/* 局部回环管理接口（扫码登录、核验、巡航控制、actions.sqlite 核销与配置）；
 // 4. 注册动态工具 bili_control（锁死 owner-private，仅主人私聊真实用户回合可用）；
 // 5. 注册内部 builtin 服务 bilibili.runtime 供宿主微信联动桥按需接入（扩展关闭时自动注销，核心零报错）。
+import { openSync, readSync, fstatSync, closeSync, existsSync } from 'node:fs';
 import { createBiliStorage } from './storage.js';
 import { createBiliAuth } from './auth.js';
 import { createBiliPublicBoundary } from './public-boundary.js';
 import { createBiliTools } from './tools.js';
 import { createBiliScheduler } from './scheduler.js';
+import { readAccountState } from './dynamic-state.js';
+import { dayKey, publicRecord, timeMs, videoRecords } from './records.js';
 
 import { createBiliControl } from '../../src/bili/bili-control.js';
+import { biliFetch } from '../../src/bili/bili-http.js';
 
 const ALLOWED_CONFIG_KEYS = new Set([
   'persona', 'night', 'preferences', 'quota', 'limits', 'dynamics',
-  'interact', 'listen', 'share', 'fishGuard', 'peakOffload',
+  'interact', 'listen', 'share', 'fishGuard', 'peakOffload', 'draftModel',
 ]);
+const DYNAMIC_KINDS_META = [
+  { kind: 'best', label: '今日高分视频', defaultSlot: 8 },
+  { kind: 'game', label: '游戏 AI 二创', defaultSlot: 12 },
+  { kind: 'anime', label: '动漫杂谈/新番', defaultSlot: 16 },
+  { kind: 'gaming', label: '单机/游戏区', defaultSlot: 20 },
+];
+
+function readTailJsonl(file, maxLines = 10, maxBytes = 65_536) {
+  if (!file || !existsSync(file)) return [];
+  let fd;
+  try {
+    fd = openSync(file, 'r');
+    const size = fstatSync(fd).size;
+    if (size <= 0) return [];
+    const start = Math.max(0, size - maxBytes);
+    const buf = Buffer.alloc(size - start);
+    readSync(fd, buf, 0, buf.length, start);
+    const text = buf.toString('utf8');
+    const lines = text.split(/\r?\n/u);
+    if (start > 0) lines.shift();
+    const out = [];
+    for (let i = lines.length - 1; i >= 0 && out.length < maxLines; i--) {
+      const line = lines[i].trim();
+      if (!line) continue;
+      try {
+        const parsed = JSON.parse(line);
+        if (parsed && typeof parsed === 'object') out.push(parsed);
+      } catch {}
+    }
+    return out;
+  } catch {
+    return [];
+  } finally {
+    if (fd !== undefined) { try { closeSync(fd); } catch {} }
+  }
+}
 
 async function readJsonBody(req, maxBytes = 32_768) {
   let size = 0;
@@ -52,7 +92,7 @@ function validateConfigPatch(body) {
 }
 
 export async function activate(api) {
-  const fetchImpl = api.builtin?.fetch ?? globalThis.fetch;
+  const fetchImpl = api.builtin?.customFetch ?? biliFetch;
   const storage = createBiliStorage({ dataDir: api.dataDir });
   const auth = createBiliAuth({ storage, fetchImpl });
   const boundary = createBiliPublicBoundary({
@@ -76,6 +116,7 @@ export async function activate(api) {
     tools,
     boundary,
     getExtConfig: () => api.config.get(),
+    getStoredExtConfig: () => api.config.getStored?.() ?? {},
     saveExtConfig: patch => api.config.set(patch),
     emitSignal: sig => api.proactive.emitSignal(sig),
     logger: msg => api.log(msg),
@@ -96,6 +137,103 @@ export async function activate(api) {
     isEnabled: () => api.builtin?.isOwnerControlAllowed?.() ?? true,
   });
 
+  const readActivitySummary = () => {
+    const nowMs = Date.now();
+    const today = dayKey(nowMs);
+    const cfg = storage.readSettings();
+    const selfMid = tools.getSelfMid?.() || auth.status().yuyu.mid || auth.status().yuyu.configMid || '';
+    const dailyState = readAccountState(storage, 'daily-dynamic.json', selfMid);
+    const attemptsFile = storage.readState('dynamic-attempts.json', {}) ?? {};
+    const attemptsToday = attemptsFile.date === today ? attemptsFile : {};
+    const dynCfg = cfg.dynamics ?? {};
+    const kindsCfg = dynCfg.kinds && typeof dynCfg.kinds === 'object' ? dynCfg.kinds : {};
+    const bjHour = new Date(nowMs + 8 * 3600_000).getUTCHours();
+
+    const dynamics = DYNAMIC_KINDS_META.map(({ kind, label, defaultSlot }) => {
+      const kCfg = kindsCfg[kind] ?? {};
+      const slotVal = kCfg.slot === '' || kCfg.slot === null || kCfg.slot === undefined ? defaultSlot : Number(kCfg.slot);
+      const slot = Number.isFinite(slotVal) ? slotVal : defaultSlot;
+      const enabled = dynCfg.enabled !== false && kCfg.enabled !== false;
+      const row = dailyState[kind];
+      const postedToday = row?.date === today;
+      const att = selfMid ? attemptsToday[`${selfMid}/${kind}`] : null;
+      const retryAt = att && Number(att.retryAt) > nowMs ? Number(att.retryAt) : 0;
+      const status = !enabled ? 'disabled'
+        : postedToday ? 'posted'
+          : retryAt ? 'cooldown'
+            : bjHour >= slot ? 'due' : 'pending';
+      return {
+        kind,
+        label,
+        slot,
+        enabled,
+        status,
+        posted: postedToday ? {
+          atText: String(row.atText || ''),
+          bvid: String(row.bvid || row.bv || ''),
+          dynId: String(row.dynId || ''),
+          card: row.card === true,
+          game: row.game ?? null,
+          score: row.score ?? null,
+          chars: Number(row.chars ?? 0) || 0,
+        } : null,
+        retryAt: retryAt || null,
+        attempts: Number(att?.count ?? 0) || 0,
+      };
+    });
+
+    const nightState = storage.readState('whale-night.json', {}) ?? {};
+    const listenState = storage.readState('whale-listen.json', {}) ?? {};
+    const rawScores = storage.readState('scores.json', {}) ?? {};
+    const recentScores = videoRecords(rawScores)
+      .filter(publicRecord)
+      .sort((a, b) => (timeMs(b.at) || Date.parse(b.date || 0) || 0) - (timeMs(a.at) || Date.parse(a.date || 0) || 0))
+      .slice(0, 6)
+      .map(r => ({
+        bvid: String(r.bvid || ''),
+        title: String(r.title || '').slice(0, 80),
+        score: Number.isFinite(Number(r.score)) ? Number(r.score) : null,
+        reason: String(r.reason || '').slice(0, 120),
+        date: String(r.date || ''),
+        at: r.at ?? null,
+      }));
+    const recentLogs = readTailJsonl(storage.stateFile('whale-log.jsonl'), 10).map(row => ({
+      at: row.at ?? null,
+      kind: String(row.kind ?? 'event'),
+      target: row.target ? String(row.target) : '',
+      note: row.note ? String(row.note).slice(0, 140) : '',
+    }));
+
+    const dm = cfg.draftModel && typeof cfg.draftModel === 'object' ? cfg.draftModel : null;
+    const draftModel = dm?.provider && dm?.model
+      ? {
+          provider: String(dm.provider).trim(),
+          model: String(dm.model).trim(),
+          ...(dm.reasoningEffort ? { reasoningEffort: String(dm.reasoningEffort).trim() } : {}),
+        }
+      : null;
+
+    return {
+      today,
+      draftModel,
+      night: {
+        date: String(nightState.date || ''),
+        wakes: nightState.date === today ? Number(nightState.wakes ?? 0) : 0,
+        lastWakeAt: nightState.lastWakeAt ?? null,
+        pickedCount: Number(nightState.pickedCount ?? 0) || 0,
+        scoredCount: Number(nightState.scoredCount ?? 0) || 0,
+        commentedCount: Number(nightState.commentedCount ?? 0) || 0,
+        favoritedCount: Number(nightState.favoritedCount ?? 0) || 0,
+      },
+      listen: {
+        lastListenAt: listenState.lastListenAt ?? null,
+      },
+      dynamics,
+      recentScores,
+      recentLogs,
+    };
+  };
+
   // 1. 注册主导航标签页（启用扩展显示「B 站」，关闭自动隐藏并切回扩展中心）
   const fullStatus = () => ({
     ok: true,
@@ -106,11 +244,34 @@ export async function activate(api) {
     actions: {
       counts: storage.actions.counts(),
       unknown: storage.actions.list({ status: 'unknown', limit: 20 }),
-      recent: storage.actions.list({ limit: 20 }),
+      recent: storage.actions.list({ limit: 8 }),
     },
+    activity: readActivitySummary(),
     settings: storage.readSettings(),
     config: api.config.get(),
   });
+
+  const resolveActionPayload = body => {
+    const id = String(body?.id ?? '').trim();
+    if (!id) throw Object.assign(new Error('缺少动作 id'), { status: 400 });
+    const action = storage.actions.get(id);
+    if (action?.actionType === 'dynamic' && body.status === 'confirmed') {
+      if (typeof body.receiptId !== 'string' || !/^[1-9]\d*$/u.test(body.receiptId)) {
+        throw Object.assign(new Error('请提供已确认的动态 ID'), { status: 400 });
+      }
+      if (!action.payload?.selfMid && (typeof body.selfMid !== 'string' || !/^[1-9]\d*$/u.test(body.selfMid))) {
+        throw Object.assign(new Error('旧账本缺少账号归属，请核对动态作者 UID'), { status: 400 });
+      }
+    }
+    const resolved = storage.actions.resolveUnknown(id, {
+      status: String(body?.status ?? 'cancelled'),
+      legacySelfMid: typeof body.selfMid === 'string' ? body.selfMid : '',
+      receiptId: body.status === 'confirmed' && typeof body.receiptId === 'string' ? body.receiptId : '',
+      note: typeof body?.note === 'string' ? body.note : '',
+    });
+    if (resolved.status === 'confirmed') tools.syncConfirmedDynamicState(resolved);
+    return { ok: true, action: resolved };
+  };
 
   api.registerPanel({
     id: 'bilibili-main-tab',
@@ -120,7 +281,67 @@ export async function activate(api) {
     icon: 'bili',
     title: 'B 站自主生态',
     description: '羽羽 B 站双身份扫码登录、自主巡航、见闻分享、跨平台对齐与站内防重发账本。',
+    actionTimeoutMs: 70000,
     getData: () => fullStatus(),
+    async onAction(actionId, payload = {}, { signal } = {}) {
+      const target = payload?.target === 'owner' ? 'owner' : 'yuyu';
+      switch (actionId) {
+        case 'qr:start':
+          return auth.startQrLogin({
+            target,
+            expectedMid: typeof payload?.expectedMid === 'string' ? payload.expectedMid : '',
+            expectedName: typeof payload?.expectedName === 'string' ? payload.expectedName : '',
+            allowSameAsOwner: payload?.allowSameAsOwner === true,
+            signal,
+          });
+        case 'qr:poll': {
+          const id = String(payload?.id ?? '').trim();
+          if (!id) throw Object.assign(new Error('缺少扫码会话 id'), { status: 400 });
+          return auth.pollQrLogin(id, signal);
+        }
+        case 'qr:cancel':
+          return auth.cancelQrLogin(String(payload?.id ?? ''));
+        case 'auth:verify':
+          return auth.verifyCredentials(target, signal);
+        case 'auth:clear':
+          return auth.clearCredentials(target);
+        case 'actions:verify': {
+          const id = String(payload?.id ?? '').trim();
+          if (!id) throw Object.assign(new Error('缺少动作 id'), { status: 400 });
+          return tools.verifyUnknownAction(id, signal);
+        }
+        case 'actions:resolve':
+          return resolveActionPayload(payload);
+        case 'config:setDraftModel': {
+          if (payload?.clear === true || payload?.mode === 'auto' || !payload?.model || payload?.model === 'auto') {
+            storage.saveSettings({ draftModel: null });
+            return { ok: true, draftModel: null };
+          }
+          const provider = String(payload?.provider ?? '').trim();
+          const model = String(payload?.model ?? '').trim();
+          const reasoningEffort = String(payload?.reasoningEffort ?? '').trim();
+          if (!provider || provider.length > 128 || !model || model.length > 256) {
+            throw Object.assign(new Error('请选择有效的模型供应商与模型名称'), { status: 400 });
+          }
+          if (reasoningEffort && (reasoningEffort.length > 40 || !/^[a-zA-Z0-9._-]+$/u.test(reasoningEffort))) {
+            throw Object.assign(new Error('思考档位参数无效'), { status: 400 });
+          }
+          const next = { provider, model, reasoningEffort };
+          storage.saveSettings({ draftModel: next });
+          return { ok: true, draftModel: next };
+        }
+        case 'dynamic:preview': {
+          const kind = ['best', 'game', 'anime', 'gaming'].includes(payload?.kind) ? payload.kind : null;
+          return scheduler.dynamicNow({ force: true, kind, dry: true });
+        }
+        case 'dynamic:run': {
+          const kind = ['best', 'game', 'anime', 'gaming'].includes(payload?.kind) ? payload.kind : null;
+          return scheduler.dynamicNow({ force: true, kind, dry: false });
+        }
+        default:
+          throw Object.assign(new Error(`不支持的 B 站面板动作：${actionId}`), { status: 400 });
+      }
+    },
   });
 
   // 2. 注册 B 站平台身份适配器
@@ -175,7 +396,7 @@ export async function activate(api) {
         return { ok: false, ...(res?.blocked ? { blocked: true } : {}), error: res?.error || 'B 站操作暂未完成' };
       }
       if (action === 'status') {
-        const state = res.loggedIn === false ? '未登录' : res.scheduler?.running ? '运行中' : '已暂停';
+        const state = res.scheduler?.lastError?.includes('重新扫码') ? '登录态已过期，请重新扫码' : res.loggedIn === false ? '未登录' : res.scheduler?.running ? '运行中' : '已暂停';
         return {
           ok: true,
           status: res,
@@ -262,14 +483,7 @@ export async function activate(api) {
 
   api.registerRoute('POST', '/actions/resolve', async (req, _res, { json }) => {
     const body = await readJsonBody(req);
-    const id = String(body?.id ?? '').trim();
-    if (!id) { json(400, { ok: false, error: '缺少动作 id' }); return; }
-    const resolved = storage.actions.resolveUnknown(id, {
-      status: String(body?.status ?? 'cancelled'),
-      receiptId: typeof body?.receiptId === 'string' ? body.receiptId : '',
-      note: typeof body?.note === 'string' ? body.note : '',
-    });
-    json(200, { ok: true, action: resolved });
+    json(200, resolveActionPayload(body));
   });
 
   api.registerRoute('POST', '/config', async (req, _res, { json }) => {
@@ -304,6 +518,10 @@ export async function activate(api) {
       feedCachePath: storage.feedCachePath,
       actionsDbFile: storage.actionsDbFile,
     }),
+    formConfig() {
+      const { fileCfg, nightWindows, limits, ...settings } = scheduler.effectiveConfig();
+      return { ...settings, dailyCommentLimit: limits.daily, dailyReplyLimit: limits.replyDaily, dailyTaLimit: limits.taDaily };
+    },
     fullStatus,
   });
   api.builtin?.registerService('bilibili.runtime', runtimeService);

@@ -71,6 +71,20 @@ function applyConfigDefaults(schema = [], stored = {}) {
   return merged;
 }
 
+function explicitlyStoredConfig(manifest, entry) {
+  const config = entry?.config ?? {};
+  if (Array.isArray(entry?.storedKeys)) {
+    return Object.fromEntries(entry.storedKeys.filter(k => Object.hasOwn(config, k)).map(k => [k, config[k]]));
+  }
+  // 旧宿主保存任一字段时会把整份 schema 默认值一并落盘，完整旧快照缺乏逐键来源。
+  const schema = manifest.configSchema ?? [];
+  if (schema.length && schema.every(field => Object.hasOwn(config, field.key))) {
+    const defaults = applyConfigDefaults(schema, {});
+    return Object.fromEntries(Object.entries(config).filter(([k, v]) => !Object.is(v, defaults[k])));
+  }
+  return config;
+}
+
 function sanitizeConfigForDisplay(schema = [], config = {}) {
   const secretKeys = new Set(schema.filter(f => f.secret === true).map(f => f.key));
   const out = {};
@@ -155,7 +169,7 @@ export class ExtensionHost {
     controlBili = null,
     startDesktop, stopDesktop, getDesktopStatus, controlDesktop,
     isOwnerControlAllowed = null,
-    fetchImpl = globalThis.fetch,
+    fetchImpl = null,
     isBackupInProgress = () => false,
     now = Date.now,
   } = {}) {
@@ -173,7 +187,8 @@ export class ExtensionHost {
     this.controlBiliFn = controlBili;
     this.desktop = { startDesktop, stopDesktop, getDesktopStatus, controlDesktop };
     this.isOwnerControlAllowedFn = isOwnerControlAllowed;
-    this.fetchImpl = fetchImpl;
+    this.hasCustomFetch = typeof fetchImpl === 'function';
+    this.fetchImpl = typeof fetchImpl === 'function' ? fetchImpl : globalThis.fetch;
     this.isBackupInProgress = isBackupInProgress;
     this.now = now;
 
@@ -358,6 +373,7 @@ export class ExtensionHost {
       error: (...args) => this.#pushLog(id, 'error', args),
 
       config: Object.freeze({
+        getStored: () => structuredClone(explicitlyStoredConfig(manifest, this.state.extensions[id])),
         get: () => applyConfigDefaults(manifest.configSchema, this.state.extensions[id]?.config ?? {}),
         set: async patch => {
           ensureLive();
@@ -456,6 +472,7 @@ export class ExtensionHost {
           description: String(spec.description ?? manifest.description).slice(0, 240),
           cards: Array.isArray(spec.cards) ? spec.cards.slice(0, 12) : [],
           actions: Array.isArray(spec.actions) ? spec.actions.slice(0, 10) : [],
+          actionTimeoutMs: Math.max(1000, Math.min(90000, Math.trunc(Number(spec.actionTimeoutMs) || 5000))),
           getData: typeof spec.getData === 'function' ? spec.getData : null,
           onAction: typeof spec.onAction === 'function' ? spec.onAction : null,
         };
@@ -708,6 +725,7 @@ export class ExtensionHost {
             ? () => Boolean(this.isOwnerControlAllowedFn())
             : null,
           fetch: (...args) => this.fetchImpl(...args),
+          customFetch: this.hasCustomFetch ? (...args) => this.fetchImpl(...args) : null,
         }),
       } : {}),
     };
@@ -844,6 +862,7 @@ export class ExtensionHost {
         if (this.disposed || this.suspended || this.isBackupInProgress()) throw new Error('正在备份或宿主暂停，请稍后重试');
         const entry = this.#entryState(manifest.id);
         entry.config = applyConfigDefaults(manifest.configSchema, {});
+        entry.storedKeys = [];
         await this.#persistState();
         this.emitEvent('extension.config.updated', { id: manifest.id, reset: true }, 'host');
         this.#notifyStateChanged();
@@ -980,6 +999,12 @@ export class ExtensionHost {
     return { ok: true };
   }
 
+  #formConfig(manifest, current) {
+    const defaults = applyConfigDefaults(manifest.configSchema, current);
+    const runtime = manifest.kind === 'builtin' ? this.getService(manifest.id + '.runtime') : null;
+    return { ...defaults, ...runtime?.formConfig?.() };
+  }
+
   async #setConfigUnlocked(id, patch) {
     if (this.disposed) throw new Error('扩展宿主已关闭');
     if (this.suspended || this.isBackupInProgress()) throw new Error('正在备份羽羽数据，请稍后重试');
@@ -987,8 +1012,24 @@ export class ExtensionHost {
     const manifest = this.discovered.get(id);
     if (!manifest) throw new Error(`扩展不存在：${id}`);
     const entry = this.#entryState(id);
-    const current = applyConfigDefaults(manifest.configSchema, entry.config ?? {});
+    const current = entry.config ?? {};
     const next = validateAndCoerceConfig(manifest.configSchema, patch, current);
+    const displayed = this.#formConfig(manifest, current);
+    const previousForm = applyConfigDefaults(manifest.configSchema, current);
+    const fullForm = manifest.configSchema?.length && manifest.configSchema.every(field => Object.hasOwn(patch, field.key));
+    const stored = new Set(Object.keys(explicitlyStoredConfig(manifest, entry)));
+    for (const key of Object.keys(patch)) {
+      if (!Object.hasOwn(next, key) || stored.has(key)) continue;
+      // 兼容旧面板的整表默认值，也保留新面板显式改回默认值的能力。
+      if (!Object.is(next[key], displayed[key]) && !(fullForm && Object.is(next[key], previousForm[key]))) {
+        stored.add(key);
+      } else if (Object.hasOwn(current, key)) {
+        next[key] = current[key];
+      } else {
+        delete next[key];
+      }
+    }
+    entry.storedKeys = [...stored];
     entry.config = next;
     await this.#persistState();
     this.emitEvent('extension.config.updated', { id, keys: Object.keys(patch ?? {}) }, 'host');
@@ -996,7 +1037,7 @@ export class ExtensionHost {
     return {
       ok: true,
       id,
-      config: sanitizeConfigForDisplay(manifest.configSchema, next),
+      config: sanitizeConfigForDisplay(manifest.configSchema, this.#formConfig(manifest, next)),
       extension: this.detail(id),
     };
   }
@@ -1217,7 +1258,7 @@ export class ExtensionHost {
     }
     const result = await this.#track(withTimeout(
       panel.onAction(actionId, payload, { signal: rec.controller.signal }),
-      5000,
+      panel.actionTimeoutMs ?? 5000,
       `扩展动作 ${id}/${actionId}`,
     ));
     return { ok: true, id, actionId, result: result ?? { ok: true }, panel: await this.getPanelData(id) };
@@ -1260,7 +1301,7 @@ export class ExtensionHost {
         : lastError && wanted
           ? 'error'
           : 'disabled';
-    const config = sanitizeConfigForDisplay(manifest.configSchema, applyConfigDefaults(manifest.configSchema, saved.config ?? {}));
+    const config = sanitizeConfigForDisplay(manifest.configSchema, this.#formConfig(manifest, saved.config ?? {}));
     return {
       id: manifest.id,
       name: manifest.name,

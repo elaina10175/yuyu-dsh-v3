@@ -128,17 +128,17 @@ class ZeroFocusGroupPathTests(unittest.TestCase):
         """
         zero = _FakeZero()
         ui = self._ui(zero)
-        ui.prepared = (1234, 42, {'chatType': 'private', 'displayName': '灰的尖顶帽'})
+        ui.prepared = (1234, 42, {'chatType': 'private', 'displayName': '示例好友'})
         ui.write('在呢。')
         self.assertEqual(zero.calls, [])          # 不立刻打字
         self.assertEqual(ui.draft, '在呢。')
         ui.commit()
-        self.assertEqual(zero.calls, [('send', '在呢。', '灰的尖顶帽', 1234)])
+        self.assertEqual(zero.calls, [('send', '在呢。', '示例好友', 1234)])
         self.assertIsNone(ui.draft)
 
     def test_prepare_private_never_touches_foreground_or_account_profile(self):
         """`prepare()` 私聊分支不许调 account_profile / _activate / _click_at。"""
-        zero = _FakeZero(chat='灰的尖顶帽')
+        zero = _FakeZero(chat='示例好友')
         ui = self._ui(zero)
         ui.bind = lambda: type('Root', (), {'NativeWindowHandle': 1234, 'ProcessId': 42})()
         touched = []
@@ -153,7 +153,7 @@ class ZeroFocusGroupPathTests(unittest.TestCase):
         ui.engine._activate = forbidden('_activate')
         ui.engine._click_at = forbidden('_click_at')
         ui.prepared = None
-        ui.prepare('wxid_test', {'chatType': 'private', 'displayName': '灰的尖顶帽'},
+        ui.prepare('wxid_test', {'chatType': 'private', 'displayName': '示例好友'},
                    'foreground-allowed')
         self.assertEqual(touched, [])
         self.assertEqual(ui.prepared[0], 1234)
@@ -162,9 +162,9 @@ class ZeroFocusGroupPathTests(unittest.TestCase):
     def test_non_group_prepared_does_not_use_zero_focus(self):
         zero = _FakeZero()
         ui = self._ui(zero)
-        ui.prepared = (1234, 42, {'chatType': 'sticker', 'displayName': '灰的尖顶帽'})
+        ui.prepared = (1234, 42, {'chatType': 'sticker', 'displayName': '示例好友'})
         # 既不是私聊也不是群聊时仍走老路径，不误发。
-        self.assertNotIn(('send', '在呢。', '灰的尖顶帽', 1234), zero.calls)
+        self.assertNotIn(('send', '在呢。', '示例好友', 1234), zero.calls)
 
     def test_prepare_group_switches_chat_through_zero_focus_not_foreground(self):
         zero = _FakeZero(chat='别的群')

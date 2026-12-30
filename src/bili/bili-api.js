@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { lstat, readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { biliFetch } from './bili-http.js';
 
 const API = 'https://api.bilibili.com';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -65,7 +66,7 @@ export function dynamicNote(item) {
   };
 }
 
-export function createBiliApi({ home, configPath, credentialsPath, fetchImpl = globalThis.fetch, timeoutMs = 5000, signal } = {}) {
+export function createBiliApi({ home, configPath, credentialsPath, fetchImpl = biliFetch, timeoutMs = 5000, signal } = {}) {
   const surfcore = home && path.join(home, 'surfcore');
   configPath ??= surfcore && path.join(surfcore, 'bili.config.json');
   credentialsPath ??= surfcore && path.join(surfcore, 'bili', 'credentials.json');
@@ -87,6 +88,7 @@ export function createBiliApi({ home, configPath, credentialsPath, fetchImpl = g
   }
 
   function safeYuyuCredentials(credentials, { mid, ownerMid }) {
+    if (credentials?.quarantined) return null;
     if (typeof credentials?.sessdata !== 'string' || !credentials.sessdata) return null;
     const credMid = String(credentials?.mid ?? '').trim();
     if (ownerMid && (!mid || ownerMid !== mid) && credMid && credMid === ownerMid) return null;

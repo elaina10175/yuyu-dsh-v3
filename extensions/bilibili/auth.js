@@ -5,6 +5,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { writeFileDurableAtomicSync } from '../../src/host/atomic-file.js';
+import { biliFetch } from '../../src/bili/bili-http.js';
 import { generateQrSvgDataUri } from './qr-svg.js';
 
 const PASSPORT_GENERATE = 'https://passport.bilibili.com/x/passport-login/web/qrcode/generate';
@@ -102,9 +103,34 @@ export function validateQrAccount({
   return { ok: true };
 }
 
-export function createBiliAuth({ storage, fetchImpl = globalThis.fetch, now = Date.now } = {}) {
+export function createBiliAuth({ storage, fetchImpl = biliFetch, now = Date.now } = {}) {
   const sessions = new Map();
   const credGeneration = { owner: 0, yuyu: 0 };
+  const authState = {
+    owner: { expired: false, error: '', checkedAt: 0 },
+    yuyu: { expired: false, error: '', checkedAt: 0 },
+  };
+
+  function getCredentialGeneration(target = 'yuyu') {
+    return credGeneration[target === 'owner' ? 'owner' : 'yuyu'];
+  }
+
+  function markAuthExpired(target = 'yuyu', error = '', gen = getCredentialGeneration(target)) {
+    const who = target === 'owner' ? 'owner' : 'yuyu';
+    if (gen !== credGeneration[who]) return;
+    const label = who === 'owner' ? '主人' : '羽羽';
+    authState[who] = {
+      expired: true,
+      error: String(error || `${label}账号登录态已过期，请重新扫码`).slice(0, 200),
+      checkedAt: now(),
+    };
+  }
+
+  function markAuthValid(target = 'yuyu', gen = getCredentialGeneration(target)) {
+    const who = target === 'owner' ? 'owner' : 'yuyu';
+    if (gen !== credGeneration[who]) return;
+    authState[who] = { expired: false, error: '', checkedAt: now() };
+  }
 
   function credFileOf(target) {
     return target === 'owner' ? storage.ownerCredFile : storage.yuyuCredFile;
@@ -121,6 +147,7 @@ export function createBiliAuth({ storage, fetchImpl = globalThis.fetch, now = Da
         bili_jct: typeof data.bili_jct === 'string' ? data.bili_jct : '',
         buvid3: typeof data.buvid3 === 'string' ? data.buvid3 : '',
         mid: String(data.mid ?? ''),
+        ...(data.quarantined ? { quarantined: true } : {}),
         name: String(data.name ?? ''),
         savedAt: String(data.savedAt ?? ''),
       };
@@ -135,7 +162,7 @@ export function createBiliAuth({ storage, fetchImpl = globalThis.fetch, now = Da
    */
   function getYuyuCredentials() {
     const cred = readRawCredentials('yuyu');
-    if (!cred) return null;
+    if (!cred || cred.quarantined || authState.yuyu.expired) return null;
     const cfg = storage.readSettings();
     const ownerMid = String(cfg?.owner?.mid ?? '').trim();
     const selfMid = String(cfg?.self?.mid ?? '').trim();
@@ -143,23 +170,28 @@ export function createBiliAuth({ storage, fetchImpl = globalThis.fetch, now = Da
     if (ownerMid && !sameAccountExplicit) {
       if (!cred.mid || cred.mid === ownerMid) return null;
     }
+    Object.defineProperty(cred, 'generation', { value: credGeneration.yuyu });
     return cred;
   }
 
   /** 只读获取主人凭据（仅供偏好/观看历史只读抓取，禁止写操作使用）。 */
   function getOwnerCredentials() {
-    return readRawCredentials('owner');
+    const cred = readRawCredentials('owner');
+    return cred?.quarantined || authState.owner.expired ? null : cred;
   }
 
   function readAccountSummary(target) {
     const who = target === 'owner' ? 'owner' : 'yuyu';
     const cred = readRawCredentials(who);
-    if (!cred || !cred.sessdata) return { configured: false, mid: '', name: '', savedAt: '' };
-    if (who === 'yuyu') {
-      const usable = Boolean(getYuyuCredentials());
+    const live = cred?.quarantined ? { expired: true, error: '账号身份核验不符，请清除凭据后重新扫码' } : authState[who];
+    if (!cred || !cred.sessdata) return { configured: false, expired: false, authError: '', mid: '', name: '', savedAt: '' };
+    if (who === 'yuyu' || cred.quarantined) {
+      const usable = !cred.quarantined && Boolean(getYuyuCredentials());
       if (!usable) {
         return {
           configured: false,
+          expired: live.expired,
+          authError: live.error,
           hasCookie: true,
           needsVerify: !cred.mid,
           mid: cred.mid,
@@ -168,16 +200,23 @@ export function createBiliAuth({ storage, fetchImpl = globalThis.fetch, now = Da
         };
       }
     }
-    return { configured: true, mid: cred.mid, name: cred.name, savedAt: cred.savedAt };
+    return {
+      configured: true,
+      expired: live.expired === true,
+      authError: live.expired ? live.error : '',
+      mid: cred.mid,
+      name: cred.name,
+      savedAt: cred.savedAt,
+    };
   }
 
-  async function fetchNav(cookies, signal) {
+  async function fetchNavDetailed(cookies, signal) {
     const cookie = cookieHeaderOf({
       sessdata: cookies.SESSDATA ?? cookies.sessdata,
       bili_jct: cookies.bili_jct,
       buvid3: cookies.buvid3,
     });
-    if (!cookie) return null;
+    if (!cookie) return { ok: false, notLoggedIn: true, error: '缺少登录 Cookie' };
     const deadline = AbortSignal.timeout(10_000);
     const merged = signal ? AbortSignal.any([signal, deadline]) : deadline;
     try {
@@ -186,13 +225,26 @@ export function createBiliAuth({ storage, fetchImpl = globalThis.fetch, now = Da
         redirect: 'error',
         signal: merged,
       });
-      if (!res.ok) return null;
+      if (!res.ok) return { ok: false, notLoggedIn: false, error: `B 站 HTTP ${res.status}` };
       const body = await res.json();
-      if (!body?.data?.isLogin || !body.data.mid) return null;
-      return { mid: String(body.data.mid), name: String(body.data.uname ?? '') };
-    } catch {
-      return null;
+      if (body?.data?.isLogin && body.data.mid) {
+        return { ok: true, mid: String(body.data.mid), name: String(body.data.uname ?? '') };
+      }
+      const notLoggedIn = body?.code === -101 || body?.data?.isLogin === false;
+      return {
+        ok: false,
+        notLoggedIn,
+        code: body?.code,
+        error: notLoggedIn ? '账号登录态已过期（code=-101）' : String(body?.message || '登录态核验未通过'),
+      };
+    } catch (error) {
+      return { ok: false, notLoggedIn: false, error: String(error?.message ?? '网络请求失败') };
     }
+  }
+
+  async function fetchNav(cookies, signal) {
+    const res = await fetchNavDetailed(cookies, signal);
+    return res.ok ? { mid: res.mid, name: res.name } : null;
   }
 
   function writeCredentials(target, cookies, account) {
@@ -209,6 +261,7 @@ export function createBiliAuth({ storage, fetchImpl = globalThis.fetch, now = Da
     const file = credFileOf(target);
     writeFileDurableAtomicSync(file, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600, ownerOnly: true });
     credGeneration[payload.target]++;
+    markAuthValid(payload.target);
     try {
       if (target === 'owner') {
         storage.saveSettings({ owner: { mid: payload.mid, name: payload.name } });
@@ -227,11 +280,28 @@ export function createBiliAuth({ storage, fetchImpl = globalThis.fetch, now = Da
       return { ok: false, code: 'bili.no-credentials', error: `${label}账号尚未扫码登录` };
     }
     const generation = credGeneration[who];
-    const nav = await fetchNav(cred, signal);
-    if (!nav) {
-      return { ok: false, code: 'bili.cookie-expired', error: `${label}账号登录态已过期或网络不可达，请重新扫码` };
+    const navRes = await fetchNavDetailed(cred, signal);
+    if (generation !== credGeneration[who]) return { ok: false, code: 'bili.credentials-changed', error: '凭据已变更，请重新核验' };
+    if (!navRes.ok) {
+      if (navRes.notLoggedIn && generation === credGeneration[who]) {
+        markAuthExpired(who, `${label}账号登录态已过期，请重新扫码`);
+      }
+      return {
+        ok: false,
+        code: navRes.notLoggedIn ? 'bili.cookie-expired' : 'bili.network-error',
+        error: navRes.notLoggedIn
+          ? `${label}账号登录态已过期，请重新扫码`
+          : `${label}账号登录态核验失败（${navRes.error || '网络不可达'}），请稍后重试或重新扫码`,
+      };
+    }
+    const nav = { mid: navRes.mid, name: navRes.name };
+    function quarantine(error) {
+      writeFileDurableAtomicSync(credFileOf(who), JSON.stringify({ ...cred, quarantined: true }), { mode: 0o600, ownerOnly: true });
+      credGeneration[who]++;
+      markAuthExpired(who, error);
     }
     if (cred.mid && String(cred.mid) !== String(nav.mid)) {
+      quarantine('账号身份核验不符，请清除凭据后重新扫码');
       return {
         ok: false,
         code: 'bili.mid-mismatch',
@@ -247,10 +317,14 @@ export function createBiliAuth({ storage, fetchImpl = globalThis.fetch, now = Da
       allowSameAsOwner: false,
     });
     if (!verdict.ok) {
+      quarantine(verdict.error);
       return { ok: false, code: 'bili.wrong-account', error: verdict.error };
     }
+    if (generation === credGeneration[who]) {
+      markAuthValid(who);
+    }
     // 兼容旧 SurfCore 迁入的缺 mid 凭据：核验通过后自动原子回填 mid 与用户名
-    if (generation === credGeneration[who] && (!cred.mid || (!cred.name && nav.name))) {
+    if (generation === credGeneration[who] && (cred.quarantined || !cred.mid || (!cred.name && nav.name))) {
       writeCredentials(who, cred, nav);
     }
     return { ok: true, target: who, account: { mid: nav.mid, name: nav.name }, savedAt: cred.savedAt };
@@ -260,8 +334,17 @@ export function createBiliAuth({ storage, fetchImpl = globalThis.fetch, now = Da
     const who = target === 'owner' ? 'owner' : 'yuyu';
     credGeneration[who]++;
     invalidateLogins(who);
+    markAuthValid(who);
     const file = credFileOf(who);
     if (existsSync(file)) rmSync(file, { force: true });
+    // 同步清空该槽位在 bili.config.json 的旧 mid 绑定，避免用户清除凭据后换号扫码仍被 expectedMid 死循环拦截
+    try {
+      if (who === 'owner') {
+        storage.saveSettings({ owner: { mid: '', name: '' } });
+      } else {
+        storage.saveSettings({ self: { mid: '', name: '' } });
+      }
+    } catch {}
     return { ok: true, target: who, cleared: true };
   }
 
@@ -432,10 +515,13 @@ export function createBiliAuth({ storage, fetchImpl = globalThis.fetch, now = Da
   }
 
   return {
+    getCredentialGeneration,
     getYuyuCredentials,
     getOwnerCredentials,
     fetchNav,
     readAccountSummary,
+    markAuthExpired,
+    markAuthValid,
     verifyCredentials,
     clearCredentials,
     startQrLogin,

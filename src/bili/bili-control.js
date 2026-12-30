@@ -2,7 +2,7 @@ import { serialQueue } from './sync-files.js';
 
 const actions = { status: [], pause: [], resume: [], wakeNow: ['force'], listenNow: ['force'], setPeakOffload: ['enabled'] };
 const reasons = new Set(['peak', 'peak-hours', 'peak-window', 'peak-offload', 'budget', 'daily-budget', 'budget-unavailable', 'quota', 'busy',
-  'disabled', 'not-logged-in', 'logged-out', 'paused', 'already-running', 'already-paused', 'stopped', 'night-window', 'cooldown']);
+  'disabled', 'not-logged-in', 'logged-out', 'cookie-expired', 'paused', 'already-running', 'already-paused', 'stopped', 'night-window', 'cooldown']);
 const unavailable = { ok: false, unavailable: true, error: 'SurfCore B 站控制服务未就绪' };
 const nativeUnavailable = { ok: false, unavailable: true, error: 'B 站扩展控制服务未就绪' };
 const failed = 'SurfCore B 站操作暂未完成';
@@ -26,9 +26,13 @@ function parseClockBoundary(value, { allow24 = false } = {}) {
 
 function safeScheduler(scheduler, errText = failed) {
   if (!scheduler) return null;
+  const reason = reasons.has(scheduler.reason) ? scheduler.reason : null;
+  const lastError = scheduler.expired === true || reason === 'cookie-expired'
+    ? 'B 站账号登录态已过期，请重新扫码登录'
+    : (scheduler.lastError ? errText : null);
   return { ...fields(scheduler, ['running', 'disabled'], boolean),
-    reason: reasons.has(scheduler.reason) ? scheduler.reason : null,
-    lastError: scheduler.lastError ? errText : null };
+    reason,
+    lastError };
 }
 
 function safeNightWindows(windows) {
@@ -107,7 +111,7 @@ export function createBiliControl({ getService, isEnabled = () => true, cooldown
         if (trigger && result.skipped !== true && actionConfirmed) lastTrigger.set(action, now());
         return { ok: true,
           ...fields(result, ['paused', 'resumed', 'skipped', 'peakOffload', 'running', 'triggered', 'listened'], boolean),
-          ...fields(result, ['checked', 'count', 'pushed', 'replies', 'mentions'], numeric),
+          ...fields(result, ['checked', 'count', 'scored', 'favorited', 'commented', 'pushed', 'replies', 'mentions'], numeric),
           ...(reasons.has(result.reason) ? { reason: result.reason } : {}),
           ...(result.scheduler ? { scheduler: safeScheduler(result.scheduler, failedMessage) } : {}) };
       });

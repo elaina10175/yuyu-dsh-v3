@@ -48,7 +48,7 @@
 
     React.useEffect(()=>{
       if(selected){
-        setConfigDraft(selected.config?{...selected.config}:{});
+        setConfigDraft({});
       }else{
         setConfigDraft(null);
       }
@@ -157,9 +157,9 @@
       event?.preventDefault?.();
       const targetId=ext.id;
       const schema=Array.isArray(ext.configSchema)?ext.configSchema:[];
-      const payload={...(configDraft??{})};
+      const payload=Object.fromEntries(Object.entries(configDraft??{}).filter(([key,value])=>!Object.is(value,ext.config?.[key])));
       for(const field of schema){
-        if(field.type==='number'&&(payload[field.key]===''||payload[field.key]==null||!Number.isFinite(Number(payload[field.key])))){
+        if(Object.hasOwn(payload,field.key)&&field.type==='number'&&(payload[field.key]===''||payload[field.key]==null||!Number.isFinite(Number(payload[field.key])))){
           setError(`配置项「${field.label}」不能为空，请填写有效数字`);
           return;
         }
@@ -167,7 +167,7 @@
       setBusy('config:'+targetId);setError('');setNotice('');
       try{
         const res=await call('extensions',{values:{op:'saveConfig',id:targetId,config:payload}});
-        if(res?.config&&selectedIdRef.current===targetId)setConfigDraft({...res.config});
+        if(res?.config&&selectedIdRef.current===targetId)setConfigDraft({});
         setNotice(`已保存「${ext.name}」配置`);
         const next=await call('extensions',{values:{op:'list'}});
         markLocalSnapshot(next);
@@ -224,8 +224,8 @@
     const renderConfigForm=ext=>{
       const schema=Array.isArray(ext.configSchema)?ext.configSchema:[];
       if(!schema.length)return null;
-      const draft=configDraft??ext.config??{};
-      const setField=(key,val)=>setConfigDraft(cur=>({...(cur??ext.config??{}),[key]:val}));
+      const draft={...ext.config,...configDraft};
+      const setField=(key,val)=>setConfigDraft(cur=>({...cur,[key]:val}));
       return h(Card,{title:'扩展配置',icon:'settings'},
         h('form',{onSubmit:e=>void doSaveConfig(e,ext),style:{display:'flex',flexDirection:'column',gap:10}},
           ...schema.map(field=>{

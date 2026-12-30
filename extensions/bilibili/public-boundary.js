@@ -60,6 +60,7 @@ export function sanitizePublicPersona(rawPersona, { ownerName = '' } = {}) {
  */
 export function validatePublicDraft(text, { ownerName = '' } = {}) {
   const cleaned = sanitizeReplyText(String(text ?? '')).trim();
+  if (/\[SKIP/iu.test(cleaned)) return { ok: false, reason: 'model-skip', text: '' };
   if (!cleaned) return { ok: false, reason: 'empty-draft', text: '' };
   if (isSecretText(cleaned) || !isSafeBiliContent(cleaned)) return { ok: false, reason: 'secret-detected', text: '' };
   for (const pattern of FORBIDDEN_PUBLIC_PATTERNS) {
@@ -107,30 +108,33 @@ export function createBiliPublicBoundary({ storage, getPublicPersona = null, dra
     return sections.join('\n\n');
   }
 
-  async function draftPublicReply({ kind = 'comment', untrustedMaterial = '', instruction = '', maxChars = 160, signal } = {}) {
+  async function draftPublicReply({ kind = 'comment', untrustedMaterial = '', instruction = '', maxChars = 160, maxMaterialChars = 800, signal } = {}) {
     if (typeof draftText !== 'function') {
       return { ok: false, skipped: true, reason: 'llm-unavailable' };
     }
     const system = buildSystemPrompt();
     const userPrompt = [
-      wrapUntrustedBiliData(kind, untrustedMaterial, 800),
+      wrapUntrustedBiliData(kind, untrustedMaterial, maxMaterialChars),
       instruction || '请用自然、简洁的公开口吻写一句回复（不超过 120 字）。不适合回复时只输出 [SKIP]。',
     ].join('\n\n');
 
     const cfg = storage.readSettings();
-    const { provider, model } = cfg?.draftModel ?? {};
+    const { provider, model, reasoningEffort } = cfg?.draftModel ?? {};
     const res = await draftText({
       ...(provider && model ? { provider, model } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
       system,
       userText: userPrompt,
-      maxTokens: 320,
+      maxTokens: 1024,
+      timeoutMs: 60_000,
+      disableReasoning: false,
       purpose: `bili-public:${kind}`,
       signal,
     });
     if (!res?.ok) return { ok: false, skipped: Boolean(res?.skipped), reason: res?.reason || 'draft-failed', error: res?.error };
-    const raw = String(res.text ?? '').trim();
-    if (!raw || /^\[SKIP\]$/iu.test(raw)) {
-      return { ok: true, skipped: true, reason: 'model-skip', text: '' };
+    const raw = sanitizeReplyText(res.text).trim();
+    if (!raw || /\[SKIP\b/iu.test(raw)) {
+      return { ok: true, skipped: true, reason: 'model-skip', text: '', provider: res.provider || provider || '', model: res.model || model || '' };
     }
     const verdict = validatePublicDraft(raw, { ownerName: cfg?.owner?.name ?? '' });
     if (!verdict.ok) {
@@ -140,14 +144,121 @@ export function createBiliPublicBoundary({ storage, getPublicPersona = null, dra
       ok: true,
       skipped: false,
       text: verdict.text.slice(0, maxChars),
+      provider: res.provider || provider || '',
+      model: res.model || model || '',
       usage: res.usage ?? null,
     };
+  }
+
+  async function draftPatrolReview({ videos = [], preferences = {}, interactEnabled = true, signal } = {}) {
+    if (typeof draftText !== 'function') {
+      return { ok: false, skipped: true, reason: 'llm-unavailable' };
+    }
+    if (!Array.isArray(videos) || !videos.length) {
+      return { ok: true, skipped: true, reason: 'no-videos', reviews: [], comment: null };
+    }
+    const cfg = storage.readSettings();
+    const ownerName = String(cfg?.owner?.name ?? '').trim();
+    const system = [
+      buildSystemPrompt(),
+      '【本轮任务：巡航看片打分与可选评论】',
+      '请只输出一个合法 JSON 对象，不要输出 Markdown 代码块或任何解释性文字。',
+      '字段格式：{"reviews":[{"bvid":"BV...","score":14,"reason":"15-60字具体评分理由","diary":"25-80字公开随记","favorite":false,"favoriteReason":""}],"comment":{"bvid":"BV...","message":"自然简短评论（不适合或无话可说填 [SKIP]）"}}',
+      '打分标准：0-20 分（13分以上表示真的觉得不错、值得以后分享给朋友；16分以上是难得佳作）；只在你真心想以后再看或学习时才把 favorite 设为 true 并写≥6字具体 favoriteReason。',
+      interactEnabled
+        ? '可从本轮看过的视频里挑 1 条最想聊的写一句自然评论（20-70字，像普通观众，不要复读标题、不要模板化夸奖、不要 @ 任何人）；都不适合评论就把 comment 设为 null。'
+        : '当前是沉默逛模式，comment 必须设为 null，favorite 必须设为 false。',
+    ].join('\n\n');
+
+    const prefLikes = Array.isArray(preferences?.like) ? preferences.like.slice(0, 12).join('、') : '';
+    const prefDislikes = Array.isArray(preferences?.dislike) ? preferences.dislike.slice(0, 8).join('、') : '';
+    const blocks = videos.map((v, idx) => {
+      const stat = v.stat ?? {};
+      const lines = [
+        `[${idx + 1}] BV=${v.bvid} 标题=${v.title} UP=${v.upName || '?'} 分区=${v.tname || '?'}`,
+        `数据：播放 ${stat.view ?? v.play ?? 0} / 赞 ${stat.like ?? 0} / 币 ${stat.coin ?? 0} / 藏 ${stat.favorite ?? 0}`,
+        v.desc ? `简介：${v.desc.slice(0, 220)}` : '',
+        v.subtitleExcerpt ? `字幕摘录：${v.subtitleExcerpt.slice(0, 500)}` : '',
+        Array.isArray(v.topComments) && v.topComments.length
+          ? `热评：${v.topComments.slice(0, 4).map(c => `${c.uname}：${c.message}`).join(' | ')}`
+          : '',
+      ].filter(Boolean).join('\n');
+      return wrapUntrustedBiliData(`视频${idx + 1}`, lines, 1000);
+    });
+
+    const userPrompt = [
+      prefLikes ? `你的公开喜好方向：${prefLikes}` : '',
+      prefDislikes ? `你不喜欢的类型：${prefDislikes}` : '',
+      ...blocks,
+      '请按要求的 JSON 格式给出每条视频的评分、理由、公开随记，以及最多 1 条想发的评论。',
+    ].filter(Boolean).join('\n\n');
+
+    const { provider, model, reasoningEffort } = cfg?.draftModel ?? {};
+    const res = await draftText({
+      ...(provider && model ? { provider, model } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      system,
+      userText: userPrompt,
+      maxTokens: 2048,
+      timeoutMs: 60_000,
+      disableReasoning: false,
+      purpose: 'bili-public:patrol',
+      signal,
+    });
+    if (!res?.ok) return { ok: false, skipped: Boolean(res?.skipped), reason: res?.reason || 'draft-failed', error: res?.error };
+    const raw = sanitizeReplyText(res.text).trim();
+    if (!raw || /^\[SKIP(?:\]|\b|$)/iu.test(raw)) return { ok: true, skipped: true, reason: 'model-skip', reviews: [], comment: null };
+    const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/iu)?.[1] ?? raw;
+    const start = fenced.indexOf('{');
+    const end = fenced.lastIndexOf('}');
+    if (start < 0 || end <= start) return { ok: false, reason: 'invalid-json' };
+    let parsed;
+    try { parsed = JSON.parse(fenced.slice(start, end + 1)); }
+    catch { return { ok: false, reason: 'invalid-json' }; }
+
+    const allowedBvids = new Set(videos.map(v => v.bvid));
+    const reviews = [];
+    for (const row of Array.isArray(parsed?.reviews) ? parsed.reviews : []) {
+      const bvid = String(row?.bvid ?? '').trim();
+      if (!allowedBvids.has(bvid)) continue;
+      const num = Number(row?.score);
+      if (!Number.isFinite(num)) continue;
+      const score = Math.max(0, Math.min(20, Math.round(num)));
+      const reasonCheck = validatePublicDraft(String(row?.reason ?? ''), { ownerName });
+      const diaryCheck = validatePublicDraft(String(row?.diary ?? ''), { ownerName });
+      const favReasonCheck = row?.favorite === true && interactEnabled
+        ? validatePublicDraft(String(row?.favoriteReason ?? ''), { ownerName })
+        : { ok: false, text: '' };
+      reviews.push({
+        bvid,
+        score,
+        reason: reasonCheck.ok ? reasonCheck.text.slice(0, 160) : '',
+        diary: diaryCheck.ok ? diaryCheck.text.slice(0, 200) : '',
+        favorite: Boolean(interactEnabled && row?.favorite === true && favReasonCheck.ok && Array.from(favReasonCheck.text).length >= 6),
+        favoriteReason: favReasonCheck.ok ? favReasonCheck.text.slice(0, 160) : '',
+      });
+    }
+
+    let comment = null;
+    if (interactEnabled && parsed?.comment && typeof parsed.comment === 'object') {
+      const cBvid = String(parsed.comment.bvid ?? '').trim();
+      const cRaw = sanitizeReplyText(parsed.comment.message).trim();
+      if (allowedBvids.has(cBvid) && cRaw && !/\[SKIP\b/iu.test(cRaw)) {
+        const cCheck = validatePublicDraft(cRaw, { ownerName });
+        if (cCheck.ok && !cCheck.text.includes('@')) {
+          comment = { bvid: cBvid, message: cCheck.text.slice(0, 140) };
+        }
+      }
+    }
+
+    return { ok: true, reviews, comment, provider: res.provider || provider || '', model: res.model || model || '', usage: res.usage ?? null };
   }
 
   return {
     destination: 'bili-public',
     buildSystemPrompt,
     draftPublicReply,
+    draftPatrolReview,
     validatePublicDraft,
     wrapUntrustedBiliData,
   };

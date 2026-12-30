@@ -170,6 +170,7 @@ export async function resolveDshRoute(ctx, { provider = '', model = '', timeoutM
 export async function streamDshText(ctx, {
   provider = '',
   model = '',
+  reasoningEffort: requestedEffort = '',
   system = '',
   userText = '',
   image = null,
@@ -194,16 +195,21 @@ export async function streamDshText(ctx, {
   const timeoutSignal = AbortSignal.timeout(Math.max(1000, Number(timeoutMs) || 10_000));
   const reqSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 
-  let reasoningEffort;
-  if ((disableReasoning || image) && typeof llm.resolveModelInfo === 'function') {
+  const cleanRequestedEffort = typeof requestedEffort === 'string' ? requestedEffort.trim() : '';
+  let reasoningEffort = cleanRequestedEffort || undefined;
+  if ((disableReasoning || image || cleanRequestedEffort) && typeof llm.resolveModelInfo === 'function') {
     try {
       const info = await llm.resolveModelInfo(route.provider, route.model, reqSignal);
       if (image && Array.isArray(info?.inputModalities) && !info.inputModalities.includes('image')) {
         return { ok: false, error: 'image-unsupported', route, text: '' };
       }
       const efforts = info?.reasoning?.efforts;
-      if (disableReasoning && Array.isArray(efforts) && efforts.some(item => item?.id === 'off')) {
-        reasoningEffort = 'off';
+      if (Array.isArray(efforts) && efforts.length) {
+        if (cleanRequestedEffort) {
+          reasoningEffort = efforts.some(item => item?.id === cleanRequestedEffort) ? cleanRequestedEffort : undefined;
+        } else if (disableReasoning && efforts.some(item => item?.id === 'off')) {
+          reasoningEffort = 'off';
+        }
       }
     } catch {}
   }

@@ -172,7 +172,9 @@ function buildTemplate(version) {
   const centers = VERSION_L[version][6];
   for (const r of centers) {
     for (const c of centers) {
-      if (func[r][c]) continue;
+      // 仅跳过与三个定位图形重叠的角点；Version 7+ 落在第 6 行/列计时线上的对齐图形不可跳过
+      const inFinder = (r <= 8 && c <= 8) || (r <= 8 && c >= size - 9) || (r >= size - 9 && c <= 8);
+      if (inFinder) continue;
       for (let dr = -2; dr <= 2; dr++) {
         for (let dc = -2; dc <= 2; dc++) {
           const on = Math.max(Math.abs(dr), Math.abs(dc)) !== 1;
@@ -296,7 +298,22 @@ function penaltyScore(size, mods) {
       if (v === mods[r][c + 1] && v === mods[r + 1][c] && v === mods[r + 1][c + 1]) score += 3;
     }
   }
-  return score;
+  let dark = 0;
+  for (let i = 0; i < size; i++) {
+    let row = 0;
+    let column = 0;
+    for (let j = 0; j < size; j++) {
+      dark += Number(mods[i][j]);
+      row = ((row << 1) | Number(mods[i][j])) & 0x7ff;
+      column = ((column << 1) | Number(mods[j][i])) & 0x7ff;
+      if (j < 10) continue;
+      for (const bits of [row, column]) {
+        if (bits === 0b00001011101 || bits === 0b10111010000) score += 40;
+      }
+    }
+  }
+  const area = size * size;
+  return score + 10 * Math.floor(Math.abs(20 * dark - 10 * area) / area);
 }
 
 export function generateQrMatrix(text) {

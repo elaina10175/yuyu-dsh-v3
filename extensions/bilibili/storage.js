@@ -108,6 +108,14 @@ function deepMerge(base, patch) {
   return out;
 }
 
+// 未分区的旧行只有作者未知或与请求账号相同时才参与去重。
+const accountScope = `(account = ? OR (account = 'yuyu' AND ? LIKE 'yuyu:%'
+  AND COALESCE(NULLIF(CAST(json_extract(payload_json, '$.selfMid') AS TEXT), ''), ?) = ?))`;
+function accountParams(account) {
+  const mid = account.slice('yuyu:'.length);
+  return [account, account, mid, mid];
+}
+
 export class BiliActionLedger {
   constructor(dbFile, { now = Date.now } = {}) {
     this.file = dbFile;
@@ -158,7 +166,7 @@ export class BiliActionLedger {
    * - 仅在首次创建或上次明确为 pre-flight failed 时才允许新建/续用。
    */
   beginAction({ account = 'yuyu', actionType, targetId, intentId, payload = null }) {
-    const cleanAccount = account === 'owner' ? 'owner' : 'yuyu';
+    const cleanAccount = /^yuyu:\d+$/u.test(account) || account === 'owner' ? account : 'yuyu';
     if (!VALID_ACTION_TYPES.has(actionType)) throw new Error(`不支持的 B 站动作类型：${actionType}`);
     const cleanTarget = String(targetId ?? '').trim();
     const cleanIntent = String(intentId ?? '').trim();
@@ -169,8 +177,9 @@ export class BiliActionLedger {
     try {
       // 按 (account, action_type, intent_id) 查重，即使鱼群聚拢切换了楼层 target_id 也不会绕过幂等保护
       const existing = this.db.prepare(
-        'SELECT * FROM bili_actions WHERE account=? AND action_type=? AND intent_id=?',
-      ).get(cleanAccount, actionType, cleanIntent);
+        `SELECT * FROM bili_actions WHERE ${accountScope} AND action_type=? AND intent_id=?
+         ORDER BY status IN ('confirmed','executing','pending','unknown') DESC, account DESC LIMIT 1`,
+      ).get(...accountParams(cleanAccount), actionType, cleanIntent);
       if (existing) {
         if (['confirmed', 'executing', 'pending', 'unknown'].includes(existing.status)) {
           this.db.exec('COMMIT');
@@ -182,8 +191,8 @@ export class BiliActionLedger {
         }
         // failed / cancelled 允许显式重试并更新为 executing
         this.db.prepare(
-          'UPDATE bili_actions SET status=?, target_id=?, payload_json=?, error=NULL, updated_at=?, resolved_at=NULL WHERE id=?',
-        ).run('executing', cleanTarget, payload ? JSON.stringify(payload) : existing.payload_json, at, existing.id);
+          'UPDATE bili_actions SET status=?, account=?, created_at=?, target_id=?, payload_json=?, error=NULL, updated_at=?, resolved_at=NULL WHERE id=?',
+        ).run('executing', cleanAccount, at, cleanTarget, payload ? JSON.stringify(payload) : existing.payload_json, at, existing.id);
         const updated = this.db.prepare('SELECT * FROM bili_actions WHERE id=?').get(existing.id);
         this.db.exec('COMMIT');
         return { allowed: true, action: this.#rowToObj(updated) };
@@ -191,8 +200,8 @@ export class BiliActionLedger {
 
       // 同时检查是否存在同目标的未决 unknown 动作（防止换 intentId 盲目重发同一评论/动态）
       const pendingSameTarget = this.db.prepare(
-        "SELECT * FROM bili_actions WHERE account=? AND action_type=? AND target_id=? AND status IN ('executing','unknown') ORDER BY updated_at DESC LIMIT 1",
-      ).get(cleanAccount, actionType, cleanTarget);
+        `SELECT * FROM bili_actions WHERE ${accountScope} AND action_type=? AND target_id=? AND status IN ('executing','unknown') ORDER BY updated_at DESC LIMIT 1`,
+      ).get(...accountParams(cleanAccount), actionType, cleanTarget);
       if (pendingSameTarget) {
         this.db.exec('COMMIT');
         return {
@@ -216,8 +225,11 @@ export class BiliActionLedger {
     }
   }
 
-  markConfirmed(id, receiptId = '') {
-    const at = this.now();
+  updateExecutingPayload(id, payload) {
+    this.db.prepare("UPDATE bili_actions SET payload_json=? WHERE id=? AND status='executing'").run(JSON.stringify(payload), id);
+  }
+
+  markConfirmed(id, receiptId = '', at = this.now()) {
     this.db.prepare(
       'UPDATE bili_actions SET status=?, receipt_id=?, error=NULL, updated_at=?, resolved_at=? WHERE id=?',
     ).run('confirmed', receiptId ? String(receiptId) : null, at, at, id);
@@ -240,7 +252,7 @@ export class BiliActionLedger {
     return this.get(id);
   }
 
-  resolveUnknown(id, { status = 'cancelled', receiptId = '', note = '' } = {}) {
+  resolveUnknown(id, { status = 'cancelled', receiptId = '', note = '', legacySelfMid = '', pubTs = null } = {}) {
     if (!['confirmed', 'failed', 'cancelled'].includes(status)) {
       throw new Error(`无效的核销状态：${status}`);
     }
@@ -249,8 +261,30 @@ export class BiliActionLedger {
     try {
       const existing = this.db.prepare('SELECT * FROM bili_actions WHERE id=?').get(id);
       if (!existing) throw Object.assign(new Error(`未找到动作记录：${id}`), { status: 404 });
-      if (existing.status !== 'unknown') {
+      const replay = existing.status === 'confirmed' && status === 'confirmed'
+        && existing.action_type === 'dynamic' && receiptId && receiptId === existing.receipt_id;
+      if (!replay && existing.status !== 'unknown') {
         throw Object.assign(new Error(`仅允许核销 unknown 状态的未决动作（当前为 ${existing.status}）`), { status: 409 });
+      }
+      if (status === 'confirmed' && existing.action_type === 'dynamic') {
+        const p = JSON.parse(existing.payload_json || '{}');
+        if (!p.selfMid && /^[1-9]\d*$/u.test(legacySelfMid)) {
+          const account = 'yuyu:' + legacySelfMid;
+          if (existing.account !== 'yuyu' && existing.account !== account) {
+            throw Object.assign(new Error('作者 UID 与动作账号不一致'), { status: 409 });
+          }
+          p.selfMid = legacySelfMid;
+          this.db.prepare(`UPDATE bili_actions SET account=? WHERE id=? AND account='yuyu'
+            AND NOT EXISTS (SELECT 1 FROM bili_actions WHERE account=? AND action_type=? AND intent_id=?)`)
+            .run(account, id, account, existing.action_type, existing.intent_id);
+        }
+        if (Number.isFinite(pubTs) && pubTs > 0) p.pubTs = pubTs;
+        this.db.prepare('UPDATE bili_actions SET payload_json=? WHERE id=?').run(JSON.stringify(p), id);
+      }
+      if (replay) {
+        const result = this.get(id);
+        this.db.exec('COMMIT');
+        return result;
       }
       const res = this.db.prepare(
         "UPDATE bili_actions SET status=?, receipt_id=COALESCE(?, receipt_id), error=?, updated_at=?, resolved_at=? WHERE id=? AND status='unknown'",
@@ -270,8 +304,8 @@ export class BiliActionLedger {
   hasConfirmedReceipt(account, actionType, receiptId) {
     if (!receiptId) return false;
     return Boolean(this.db.prepare(
-      "SELECT 1 FROM bili_actions WHERE account=? AND action_type=? AND receipt_id=? AND status='confirmed' LIMIT 1",
-    ).get(account === 'owner' ? 'owner' : 'yuyu', actionType, String(receiptId)));
+      `SELECT 1 FROM bili_actions WHERE ${accountScope} AND action_type=? AND receipt_id=? AND status='confirmed' LIMIT 1`,
+    ).get(...accountParams(account), actionType, String(receiptId)));
   }
 
   get(id) {
@@ -349,9 +383,10 @@ export function createBiliStorage({ dataDir, now = Date.now } = {}) {
     writeFileDurableAtomicSync(file, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
   }
 
+  function readStoredSettings() { return readJson(settingsFile, {}) ?? {}; }
+
   function readSettings() {
-    const raw = readJson(settingsFile, {}) ?? {};
-    return deepMerge(DEFAULT_BILI_SETTINGS, raw);
+    return deepMerge(DEFAULT_BILI_SETTINGS, readStoredSettings());
   }
 
   function saveSettings(patch) {
@@ -394,6 +429,7 @@ export function createBiliStorage({ dataDir, now = Date.now } = {}) {
     readJson,
     writeJson,
     readSettings,
+    readStoredSettings,
     saveSettings,
     stateFile,
     readState,

@@ -1,4 +1,4 @@
-# 羽羽 (Yuyu / `yuyu-dsh-v3`) · v5.1.4
+# 羽羽 (Yuyu / `yuyu-dsh-v3`) · v5.1.5
 
 <p align="center">
   <strong>开箱即用、本地优先、零焦点不抢前台的跨端 AI 伴侣 DeepSeek Harness (DSH) 原生插件</strong><br/>
@@ -6,16 +6,23 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-v5.1.4-6d3b54?style=flat-square" />
+  <img alt="Version" src="https://img.shields.io/badge/version-v5.1.5-6d3b54?style=flat-square" />
   <img alt="DSH" src="https://img.shields.io/badge/DSH-0.3.0--rc.5%20%7C%200.4.x-3b6e8c?style=flat-square" />
   <img alt="Node" src="https://img.shields.io/badge/Node.js-%3E%3D24.0-2e7d32?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/offline%20tests-1%2C357%20passed-2e7d32?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/offline%20tests-1%2C410%20passed-2e7d32?style=flat-square" />
   <img alt="License" src="https://img.shields.io/badge/license-MIT-555555?style=flat-square" />
 </p>
 
-> *An out-of-the-box, local-first AI companion plugin for DeepSeek Harness (DSH >= `0.3.0-rc.5`), featuring native SQLite memory with optional multi-provider hybrid vector retrieval, living person dossiers & dual diaries, a Unified Model Center (including zero-API-key DSH multimodal vision), a 3-step no-CLI WeChat setup wizard & 1-step group adder decoupled from `wechatauto-replica` (Apache-2.0), a fail-closed zero-focus Windows UIA transport compatible with WeChat `4.1.x`–`4.2.2+` Redesign UI that never steals focus or touches user drafts, redacted local diagnostic logs with 1-click export, customizable bot name / owner title / 10-slot sprites, Extension Host v2 (Bilibili, Coopanion Desktop Pet, Slay the Spire template), and human-like multi-bubble pacing — verified by 1,357 automated Node & Python offline tests.*
+> *An out-of-the-box, local-first AI companion plugin for DeepSeek Harness (DSH >= `0.3.0-rc.5`), featuring native SQLite memory with optional multi-provider hybrid vector retrieval, living person dossiers & dual diaries, a Unified Model Center (including zero-API-key DSH multimodal vision), a 3-step no-CLI WeChat setup wizard & 1-step group adder decoupled from `wechatauto-replica` (Apache-2.0), a fail-closed zero-focus Windows UIA transport compatible with WeChat `4.1.x`–`4.2.2+` Redesign UI that never steals focus or touches user drafts, redacted local diagnostic logs with 1-click export, customizable bot name / owner title / 10-slot sprites, Extension Host v2 (Bilibili, Coopanion Desktop Pet, Slay the Spire template), and human-like multi-bubble pacing — verified by 1,410 automated Node & Python offline tests.*
 
-> **v5.1.4 重点更新**（经 Claude Opus 5.5 联合架构评审 + `yvyv-reviewer` 独立对抗复审，0 P0）：
+> **v5.1.5 重点更新**（B 站扫码登录根治修复 + 原生自主巡航全链路补齐）：
+> 1. **根治 B 站扫码登录超时与次生问题**：新增 IPv4 优先 B 站 HTTP 适配层（`src/bili/bili-http.js`），彻底解决 Windows / 代理环境下 `passport.bilibili.com` 与 `api.bilibili.com` 走 IPv6 黑洞导致 10 秒超时的问题；同步修复清除凭据后无法换号扫码的死循环及 QR 码生成器 Version 7+ 对齐图形缺陷；
+> 2. **登录态过期（`-101`）真实可见**：核验、收件箱与写操作捕获 `-101` 时自动标红提醒「登录态已过期，请重新扫码」，公共热榜不再洗白过期状态，面板同步展示最近异常；
+> 3. **B 站原生自主巡航全链路补齐**：内置按偏好权重 WBI 选题（排除已看/近期推过/不喜欢）、轻量读懂视频（元信息 + 官方字幕 + 热评）、结构化打分/公开随记/5 判据收藏/主动评论（全走 `bili-public` 与 `actions.sqlite` 防重发）、收件箱回读楼层真实回复正文，以及无固定模板前缀的每日四类定时动态（优先转发视频卡片，无卡自动回退 WBI 文字动态）。
+
+> 4. **评论与动态的离线复审修复**　首次监听按通道只读建立水位，历史评论按年龄过滤。人工核销按发起账号和业务日期回填，手动强制操作仍受暂停与账号变更保护。
+
+> **沿用的微信传输改进**（经 Claude Opus 5.5 联合架构评审 + `yvyv-reviewer` 独立对抗复审，0 P0）：
 > 1. **防弹前台守卫 `FocusGuard` 与 Z 序底层保护**：彻底解决最大化窗口使用电脑时微信偶尔弹出遮挡屏幕的问题——事务起点一次性采集原前台与非置顶参考窗口（跳过任务栏/录屏悬浮条等 `WS_EX_TOPMOST` 窗口），隐藏窗采用原子 `SWP_SHOWWINDOW` 无闪显示，发送全周期 + `0.8s` 尾随连续巡检压回；同时实时识别用户主动点微信 / `Alt+Tab` / Win11 托盘溢出栏切窗并立即让权，绝不跟真人打架；
 > 2. **按会话草稿软挂起与自动补发（`/yuyu/v1/defer`）**：彻底告别「输入框留草稿后回复被永久驳回，或卡死全局 30 秒」——检测到某会话输入框有你的草稿（或你在前台微信他聊正在打字）时，立刻释放全局单飞锁让其他聊天秒回，本会话延后 5 秒自动重排，草稿清空/发出后无缝补发；面板以温和黄色展示等待态，队列排空自动消隐；同时支持高置信度自动清理羽羽自身上次失败残字，严守不误删用户短草稿；
 > 3. **微信 `4.2.2+` 瞬时 UIA 波动自愈与排障增强**：对 `edit-missing` / `compare-error` / 慢回显草稿增加定向短重试，并在脱敏排障报告中新增 `driverVersion`、`media` 与 `vision.stats` 诊断字段，一眼定位驱动版本与识图链路状态。
@@ -69,9 +76,9 @@
 
 市面上的微信机器人或 AI 伴侣往往面临四大痛点：**部署繁琐（改代码配数据库）**、**抢鼠标抢焦点毁掉正常办公体验**、**动辄发重发错把思维链和报错发到群里社死**、**只会拼接死板摘要没有“活人感”和隐私边界**。
 
-**羽羽 v5.1.4** 针对这些痛点做了从底层传输到上层记忆与交互的全栈工程重构：
+**羽羽 v5.1.5** 针对这些痛点做了从底层传输到上层记忆与交互的全栈工程重构：
 
-| 对比维度 | 传统脚本 / 模拟点击机器人 | 普通无记忆 AI 套壳 | **羽羽 (`yuyu-dsh-v3`) v5.1.4** |
+| 对比维度 | 传统脚本 / 模拟点击机器人 | 普通无记忆 AI 套壳 | **羽羽 (`yuyu-dsh-v3`) v5.1.5** |
 | :--- | :--- | :--- | :--- |
 | **安装与上手门槛** | 改配置文件、手动装 Python 环境、敲命令找路径 | 仅限网页/单端聊天 | **安装 `.tgz` 即用**：DSH 内置即开即聊；接入微信全程 **3 步可视化点击，零命令行** |
 | **电脑干扰度（核心优势）** | 抢前台窗口、移动鼠标、覆写剪贴板、误按 `Esc` 甚至把你的草稿发出 | 不支持微信桌面端 | **真·零焦点 ZeroFocusUI**：不抢前台、不移鼠标、不发 `Esc`、**绝不误删你在输入框里打到一半的草稿**；打游戏/写代码全程无感后台回消息 |
@@ -81,7 +88,7 @@
 | **识图与挂机成本控制** | 往往不支持识图，或要到处单独买 Key | 全程贵模型硬扛 | **统一模型中心**：识图默认**直连 DSH 多模态模型（免填 API Key）**自动读图/表情包/长截图；4 项后台轻任务支持**一键套用廉价小模型**大幅降本 |
 | **角色外观与个性化** | 写死在代码里的名字与人设 | 改 Prompt 需重启 | **面板免重启实时改机器人名字、改对主人称呼、6 场景隔离试聊、版本回滚 + 10 槽位自定义立绘与插画** |
 | **生态扩展性** | 单一功能改不动 | 封闭不可扩展 | **Extension Host v2**：内置 B 站 / Coopanion 桌宠 / 杀戮尖塔扩展（全部默认关闭零干扰），支持本机 JS 与零代码 JSON 扩展 |
-| **工程可靠性** | 缺少测试，升级易坏数据 | — | **1,357 项全离线自动化测试**（1,103 Node + 254 Python）+ 本地脱敏排障日志一键导出 + `fsync` 原子落盘防掉电 + 一键隔离沙盒试跑 |
+| **工程可靠性** | 缺少测试，升级易坏数据 | — | **1,410 项全离线自动化测试**（1,156 Node + 254 Python）+ 本地脱敏排障日志一键导出 + `fsync` 原子落盘防掉电 + 一键隔离沙盒试跑 |
 
 ---
 
@@ -222,13 +229,13 @@
 
 ### 方式 1：安装 GitHub Release 发行包（推荐所有用户）
 
-1. 前往本仓库 [Releases](https://github.com/elaina10175/yuyu-dsh-v3/releases) 下载最新 **`yvyv-dsh-plugin-yuyu-5.1.1.tgz`**。
+1. 准备与目标版本匹配的安装包。本版文件名为 **`yvyv-dsh-plugin-yuyu-5.1.5.tgz`**，已发布版本可在 [Releases](https://github.com/elaina10175/yuyu-dsh-v3/releases) 查看。
 2. **完全退出**正在运行的 DeepSeek Harness Desktop（右键托盘图标彻底退出，确保进程不在后台残留）。
 3. 打开 PowerShell 执行以下命令（将 `C:/path/to/...` 替换为你的实际 `.tgz` 路径）：
 
 ```powershell
 $dsh = Join-Path $env:LOCALAPPDATA "Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd"
-& $dsh plugin --profile desktop install "file:C:/path/to/yvyv-dsh-plugin-yuyu-5.1.1.tgz"
+& $dsh plugin --profile desktop install "file:C:/path/to/yvyv-dsh-plugin-yuyu-5.1.5.tgz"
 ```
 
 4. 重新启动 DeepSeek Harness Desktop：
@@ -256,7 +263,7 @@ $dsh = Join-Path $env:LOCALAPPDATA "Programs\DeepSeek Harness\resources\runtime\
 
 1. 在面板 **「设置 → 诊断与备份」** 点一次「暂停并备份」（留好本地备份）。
 2. **彻底退出** DeepSeek Harness Desktop（右键托盘退出）。
-3. 覆盖安装新版 `yvyv-dsh-plugin-yuyu-5.1.1.tgz` 并重新启动 DSH。
+3. 覆盖安装新版 `yvyv-dsh-plugin-yuyu-5.1.5.tgz` 并重新启动 DSH。
 4. 原有的记忆库、人物手帐、自定义立绘、`keys.json` 与 `bridge.local.json` 会**原样保留**，无需重新配置微信向导；如升级前曾暂停微信，在总览页点「恢复微信」即可。
 
 ---
@@ -411,8 +418,8 @@ npm run build:client
 python transport/python/run_tests.py
 ```
 
-- ✅ **1,095 / 1,095** Node.js 自动化测试通过（覆盖记忆与撤回、混合召回、人物手帐、双本日记、模型中心、识图探测、微信向导、投递账本、群闸门、正文防泄漏、扩展宿主、面板渲染）；
-- ✅ **241 / 241** Python 传输层单元测试通过（覆盖微信 4.1–4.2.2+ 新旧输入框识别、UIA 塌缩自愈、零焦点 `WM_CHAR` / UTF-16 非 BMP 过滤 / 自残稿清理、数据库快照校验、撤回检测、草稿保护、消息取证与向导脚本）；
+- ✅ **1,156 / 1,156** Node.js 自动化测试通过（覆盖记忆与撤回、混合召回、人物手帐、双本日记、模型中心、识图探测、微信向导、投递账本、群闸门、正文防泄漏、扩展宿主、面板渲染）；
+- ✅ **254 / 254** Python 传输层单元测试通过（覆盖微信 4.1–4.2.2+ 新旧输入框识别、UIA 塌缩自愈、零焦点 `WM_CHAR` / UTF-16 非 BMP 过滤 / 自残稿清理、数据库快照校验、撤回检测、草稿保护、消息取证与向导脚本）；
 - ✅ 发行包扫描 **`BAD_FILES=0`**、隐私脱敏 **`LEAK_COUNT=0`**。
 
 ---
@@ -438,12 +445,12 @@ yuyu-dsh-v3/
 │   ├── bilibili/       # 官方内置 B 站扩展（默认关闭）
 │   ├── coopanion/      # 官方内置 Coopanion 桌宠接入扩展（默认关闭）
 │   └── sts2/           # 官方内置《杀戮尖塔》联动示例扩展模板（默认关闭）
-├── transport/python/   # Python 零焦点 UIA 传输层、向导辅助脚本与 241 项单元测试
+├── transport/python/   # Python 零焦点 UIA 传输层、向导辅助脚本与 254 项单元测试
 ├── persona/            # 默认初始人设（默认名字：羽羽）、默认 style.json 与分场景指令
 ├── contracts/          # 跨端协议契约
 ├── migrations/         # 数据库结构分类与迁移定义
 ├── scripts/            # build-client.mjs / launch-dsh-sandbox.ps1 / migrate-from-surfcore.mjs
-├── tests/              # 1,095 项 Node 自动化回归测试与脱敏合成夹具
+├── tests/              # 1,156 项 Node 自动化回归测试与脱敏合成夹具
 ├── bridge.example.json # 脱敏本地桥接配置模板
 ├── LICENSE             # MIT License
 └── THIRD_PARTY_NOTICES.md
